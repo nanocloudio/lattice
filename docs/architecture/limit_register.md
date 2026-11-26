@@ -400,6 +400,8 @@ application that swaps one for the other meets the same refusals.
 | Exchange CLI select | Shape | `SELECT_MAX` | modules/app/exchange_cli/mod.rs | 8 | A longer `select` param refuses construction. |
 | Exchange CLI answer | Shape | `ANSWER_MAX` | modules/app/exchange_cli/mod.rs | 8192 | The response credit each request grants: a provider never sends more. |
 | Exchange CLI line | Shape | `LINE_MAX` | modules/app/exchange_cli/mod.rs | — | Derived: a whole record in hex and its label; every line written fits. |
+| Exchange CLI stdin request | Shape | `REQUEST_MAX` | modules/app/exchange_cli/mod.rs | — | Derived: `SELECT_MAX` + one whole exchange record; the longest framed stdin request reassembled. A longer one is skipped whole, answered `413 request too large` when it is this requester's, and the requests after it are still taken. |
+| Exchange CLI stdin buffer | Capacity | `STREAM_MAX` | modules/app/exchange_cli/mod.rs | — | Derived: `REQUEST_MAX` and its 2-byte length; one request held while the rest of it arrives. |
 
 ## Relational and model execution
 
@@ -1165,6 +1167,8 @@ META_MAX | modules/app/exchange_cli/mod.rs | -
 SELECT_MAX | modules/app/exchange_cli/mod.rs | 8
 ANSWER_MAX | modules/app/exchange_cli/mod.rs | 8192
 LINE_MAX | modules/app/exchange_cli/mod.rs | -
+REQUEST_MAX | modules/app/exchange_cli/mod.rs | -
+STREAM_MAX | modules/app/exchange_cli/mod.rs | -
 VALUE_MAX | modules/common/kv_large.rs | 8192
 RENDER_MAX | modules/app/redis_edge_anchor/mod.rs | -
 INLINE_ROOM | modules/app/redis_edge_anchor/mod.rs | 1024

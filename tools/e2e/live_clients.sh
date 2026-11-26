@@ -2,8 +2,8 @@
 # Live protocol tests for Lattice's database clients — proves each client works
 # STANDALONE (no chronicle) against a REAL server. Each case starts the backend,
 # runs the client graph, and asserts the observed effect. The pg, redis and
-# mongo graphs put `exchange_cli` in front of the client: each stdin chunk is
-# one exchange, and each answer prints as its body (200) or `<status> <body>`,
+# mongo graphs put `exchange_cli` in front of the client: each stdin request,
+# framed `[len u16 LE][request]` (`req`), is one exchange, and each answer prints as its body (200) or `<status> <body>`,
 # each LINK record as `LINK DOWN` / `LINK UP`.
 #
 #   ./tools/e2e/live_clients.sh            # all
@@ -16,7 +16,7 @@ fail=0
 ok() { echo "  PASS  $1"; pass=$((pass + 1)); }
 no() { echo "  FAIL  $1: $2"; fail=$((fail + 1)); }
 
-# Run a graph with optional stdin; strip fluxor's compile preamble so only the
+# Run a graph with optional stdin (one request, framed); strip fluxor's compile preamble so only the
 # module's own output is returned.
 # NOTE: the payload is the printf FORMAT string, not a %b argument — bash's
 # `%b` does not interpret \xHH, which the binary RESP frames need.
@@ -29,7 +29,7 @@ trap 'pkill -KILL -f "$PWD/target/.*fluxor-linux" 2>/dev/null' EXIT
 run_graph() {
   local t pid i out
   t=$(mktemp)
-  printf "${2-}" | "$FLX" run "$1" >"$t" 2>/dev/null &
+  { [ -z "${2-}" ] || req "$2"; } | "$FLX" run "$1" >"$t" 2>/dev/null &
   pid=$!
   i=$(( ${3:-8} * 2 ))
   while kill -0 "$pid" 2>/dev/null && [ "$i" -gt 0 ]; do sleep 0.5; i=$((i - 1)); done
@@ -41,6 +41,14 @@ run_graph() {
   printf '%s' "${out#*node.img modules=*$'\n'}"
 }
 want() { case "$1" in *"$2"*) return 0 ;; *) return 1 ;; esac }
+
+# One stdin request, framed as exchange_cli takes it: printf's output for
+# these arguments (a format and its arguments), after its length, u16 LE.
+req() {
+  printf "$@" | python3 -I -c 'import sys
+d = sys.stdin.buffer.read()
+sys.stdout.buffer.write(len(d).to_bytes(2, "little") + d)'
+}
 
 # Run a graph whose stdin is produced over time by the function named $2 (so
 # a case can act on the backend between requests); bounded by $3 seconds.
@@ -89,11 +97,11 @@ redis() {
 
 # SET k one; restart the server; GET-style ECHO two once it is back.
 redis_restart_input() {
-  printf '\x03\x03\x00SET\x01\x00k\x03\x00one'
+  req '\x03\x03\x00SET\x01\x00k\x03\x00one'
   sleep 3
   docker restart lat-redis >/dev/null 2>&1
   sleep 6
-  printf '\x02\x04\x00ECHO\x03\x00two'
+  req '\x02\x04\x00ECHO\x03\x00two'
   sleep 4
 }
 
@@ -131,12 +139,12 @@ pg() {
 }
 
 pg_restart_input() {
-  printf 'SELECT 1'
+  req 'SELECT 1'
   sleep 4
   docker restart lat-pg >/dev/null 2>&1
   timeout 60 bash -c 'until docker exec lat-pg pg_isready -U app -d orders >/dev/null 2>&1; do sleep 1; done'
   sleep 4
-  printf 'SELECT 77'
+  req 'SELECT 77'
   sleep 4
 }
 

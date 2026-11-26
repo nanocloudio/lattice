@@ -65,8 +65,7 @@ done
 # reference keeps it), from an empty store.
 cd "$ROOT"
 rm -rf "$ROOT/kv" && mkdir -p "$ROOT/kv"
-FLUXOR_LINUX_BIN="$ROOT/target/aarch64-unknown-linux-gnu/release/fluxor-linux" \
-  setsid fluxor run configs/single-etcd-watch-disk.yaml >"$D/lattice.log" 2>&1 &
+setsid fluxor run configs/single-etcd-watch-disk.yaml >"$D/lattice.log" 2>&1 &
 LAT_PID=$!
 # The reference.
 setsid etcd --name default --data-dir "$D/ref" \

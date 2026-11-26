@@ -317,22 +317,41 @@ impl Store {
 }
 
 /// Copy `from` (a store directory) into a fresh temporary one.
+/// Copy the store directory to a scratch directory to read it apart from a
+/// running owner. A live store compacts and rotates its files, so one can
+/// vanish between the listing and its copy; the copy is then a mix of two
+/// states, and the whole snapshot is taken again.
 fn scratch_copy(from: &Path) -> PathBuf {
-    let to = std::env::temp_dir().join(format!(
-        "lattice-store-dump-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |d| d.as_nanos())
-    ));
-    fs::create_dir_all(&to).expect("scratch directory");
-    for entry in fs::read_dir(from).expect("the store directory") {
-        let entry = entry.expect("a directory entry");
-        if entry.file_type().is_ok_and(|t| t.is_file()) {
-            fs::copy(entry.path(), to.join(entry.file_name())).expect("copy");
+    const ATTEMPTS: u32 = 20;
+    for attempt in 1..=ATTEMPTS {
+        let to = std::env::temp_dir().join(format!(
+            "lattice-store-dump-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        fs::create_dir_all(&to).expect("scratch directory");
+        match copy_files(from, &to) {
+            Ok(()) => return to,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound && attempt < ATTEMPTS => {
+                let _ = fs::remove_dir_all(&to);
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            Err(e) => panic!("copy the store directory {}: {e}", from.display()),
         }
     }
-    to
+    unreachable!("the last attempt returns or panics")
+}
+
+fn copy_files(from: &Path, to: &Path) -> std::io::Result<()> {
+    for entry in fs::read_dir(from)? {
+        let entry = entry?;
+        if entry.file_type().is_ok_and(|t| t.is_file()) {
+            fs::copy(entry.path(), to.join(entry.file_name()))?;
+        }
+    }
+    Ok(())
 }
 
 fn main() {

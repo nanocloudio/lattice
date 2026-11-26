@@ -386,6 +386,16 @@ wiring:
   - { from: store.sql_response_out, to: app.response_in }
 ```
 
+`exchange_cli`, the requester lattice's examples use, reads its requests
+from standard input (`cli_in.stdin_out` wired to its `body_in`). Standard
+input is a byte stream that keeps the order of the bytes but not where one
+write ended, so each request is framed: `[len u16 LE][request]`, the request
+its `select` prefix (if it has one) and then the exchange's body. A request
+cut across reads is taken whole; one past the requester's bound is answered
+`413 request too large` and skipped, and the requests after it are still
+taken. For example, `printf '\x13\x00sql:SELECT v FROM t'` is one request to
+the requester whose `select` is `sql:`.
+
 `packaging/stack/lattice_store_group3.yaml` (`stack: lattice_store_group3`) is
 the same store as one replica of a three-voter clustor group: the worker
 applies the group's committed log (consensus and durability in place of its

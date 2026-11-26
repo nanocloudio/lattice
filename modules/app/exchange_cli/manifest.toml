@@ -5,10 +5,11 @@ hardware_targets = ["bcm2712", "linux"]
 
 # exchange_cli — a REQUESTER of the fluxor exchange contract for the
 # standalone client examples (examples/*_client/linux.yaml,
-# examples/store_fronts/): each record on `body_in` (one stdin chunk from
-# the linux `cli_in` built-in; with `select`, only the chunks carrying its
-# prefix, the prefix dropped) becomes one request whose body it is, sent
-# whole in the HEAD; each answer is written to `text_out` as text — the
+# examples/store_fronts/): `body_in` is standard input, a byte stream from
+# linux `cli_in`, carrying requests framed `[len u16 LE][request]`; each
+# request (with `select`, only those carrying its prefix, the prefix
+# dropped) is reassembled however it was cut across reads and becomes one
+# exchange whose body it is, sent whole in the HEAD; each answer is written to `text_out` as text — the
 # body and a newline for a 200, else `<status> <body>` and a newline (an
 # answer with no HTTP detail printed with its outcome's canonical status) — and
 # each LINK record as a `LINK DOWN` or `LINK UP` line. One exchange in

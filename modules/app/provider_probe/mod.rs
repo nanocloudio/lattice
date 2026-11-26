@@ -41,6 +41,10 @@ const ENXIO: i32 = -6;
 /// A read's "not yet": the store answers it later, and nothing may be
 /// concluded from it (never absent, never empty, never short).
 const EAGAIN: i32 = -11;
+/// A change count not yet read for the key count beside it, logged as
+/// `changes=?`: a line never pairs this check's keys with an earlier
+/// check's changes.
+const UNCOUNTED: i32 = i32::MIN;
 
 /// A one-shot op's fence trailer.
 const FENCE_CAP: usize = abi::fence::trailer::LEN;
@@ -112,7 +116,8 @@ struct ProbeState {
     /// until it has, and not after: a read is the whole value, expanded
     /// from its chunks in one step).
     whole: u8,
-    /// The key count at the last check, and the change count last read.
+    /// The key count at the last check, and the change count read at it
+    /// (`UNCOUNTED` while the keys move).
     keys_seen: i32,
     changes_seen: i32,
     /// A check a read made wait, resumed next step rather than at the next
@@ -514,6 +519,8 @@ unsafe fn step_verify(s: &mut ProbeState, sys: &SyscallTable) {
             return;
         }
         s.changes_seen = changes;
+    } else if keys != s.keys_seen {
+        s.changes_seen = UNCOUNTED;
     }
     s.changes_done = true;
     let whole = if s.big > 0 {
@@ -552,7 +559,9 @@ unsafe fn step_verify(s: &mut ProbeState, sys: &SyscallTable) {
         put_dec(&mut m, n, keys as u64)
     };
     n = put_bytes(&mut m, n, b" changes=");
-    n = if changes < 0 {
+    n = if changes == UNCOUNTED {
+        put_bytes(&mut m, n, b"?")
+    } else if changes < 0 {
         let k = put_bytes(&mut m, n, b"-");
         put_dec(&mut m, k, u64::from(changes.unsigned_abs()))
     } else {

@@ -1,4 +1,4 @@
-//! exchange_cli — stdin chunks in, exchange requests out, answers as text.
+//! exchange_cli — stdin requests in, exchange requests out, answers as text.
 //!
 //! The requester the standalone client examples put in front of a
 //! provider (`pg_client`, `redis_client`, `mongo_client`, and lattice's
@@ -13,8 +13,20 @@
 //! | 3   | headers     | str  | (empty)  | Request meta as `name: value` lines each ended `\r\n`, up to 256 bytes: each line one meta field, its name lower-cased |
 //! | 4   | hold        | u32  | 0        | 1: send one request at start, with no body, and read a held answer |
 //! | 5   | abort_after | u32  | 0        | With `hold`: ABORT the exchange after this many BODY records (0: never) |
-//! | 6   | select      | str  | (empty)  | Take only stdin chunks that begin with these bytes (up to 8), the prefix dropped from the body — so one stdin can feed several requesters |
-//! | 7   | framed      | u32  | 0        | 1: a chunk is items, `[len u16 LE][item]` each, sent as one request of several records — the first inline in the HEAD, each other a BODY as the provider's request-body CREDIT admits it |
+//! | 6   | select      | str  | (empty)  | Take only stdin requests that begin with these bytes (up to 8), the prefix dropped from the body — so one stdin can feed several requesters |
+//! | 7   | framed      | u32  | 0        | 1: a request's body is items, `[len u16 LE][item]` each, sent as one request of several records — the first inline in the HEAD, each other a BODY as the provider's request-body CREDIT admits it |
+//!
+//! # Stdin requests
+//!
+//! `body_in` is a byte stream (standard input through `cli_in`): it keeps
+//! the order of the bytes, not where one write ended. Each request on it is
+//! therefore framed `[len u16 LE][request]`, the request its `select`
+//! prefix and then its body. The module reassembles a request across as
+//! many reads as it arrives in, and takes several from one read in turn.
+//! A request not carrying its prefix is skipped whole; one longer than the
+//! module can hold (`REQUEST_MAX`) is skipped whole too, and, if it is this
+//! module's, answered `413 request too large`. Neither costs the requests
+//! after it.
 //!
 //! Every request is a CALL. On `request_out` it speaks the `exchange_http`
 //! binding and carries `method` as its verb; on `call_out`, for a provider
@@ -69,6 +81,13 @@ const HEADERS_MAX: usize = 256;
 const META_MAX: usize = HEADERS_MAX;
 /// The longest `select` prefix.
 const SELECT_MAX: usize = 8;
+/// The longest stdin request held for reassembly: a prefix and a body of
+/// one whole record.
+const REQUEST_MAX: usize = SELECT_MAX + ex::RECORD_MAX;
+/// A request's frame header: its length, u16 LE.
+const FRAME_HDR: usize = 2;
+/// The reassembly buffer: one request and its header.
+const STREAM_MAX: usize = FRAME_HDR + REQUEST_MAX;
 /// The longest text line: a whole record in hex, and its label.
 const LINE_MAX: usize = 2 * ex::RECORD_MAX + 16;
 
@@ -92,7 +111,7 @@ struct CliState {
     meta_len: u16,
     /// A string param past its bound: the module refuses to construct.
     bad_param: u8,
-    /// `select` param: the prefix a stdin chunk carries to be this module's.
+    /// `select` param: the prefix a stdin request carries to be this module's.
     select: [u8; SELECT_MAX],
     select_len: u8,
     /// `hold` param: one request at start, its answer read as held.
@@ -129,6 +148,11 @@ struct CliState {
 
     rec: [u8; ex::RECORD_MAX],
     input: [u8; ex::RECORD_MAX],
+    /// Stdin bytes read and not yet taken: whole requests and the start of
+    /// the next; and how much of a request being skipped is still to come.
+    stream: [u8; STREAM_MAX],
+    stream_len: u16,
+    skip: u32,
 }
 
 fluxor_rt::define_params! {
@@ -240,6 +264,8 @@ pub extern "C" fn module_new(
         s.next_id = 1;
         s.answer_len = 0;
         s.line_len = 0;
+        s.stream_len = 0;
+        s.skip = 0;
         parse_tlv(s, params, params_len);
         if s.bad_param == 1 {
             let m =
@@ -325,7 +351,89 @@ fn selected(head: &[u8], select: &[u8]) -> bool {
     true
 }
 
-/// The item at `at` of a framed chunk (`[len u16 LE][item]`): where its
+/// Drop the first `n` bytes of the reassembly buffer.
+fn stream_drop(s: &mut CliState, n: usize) {
+    let have = s.stream_len as usize;
+    s.stream.copy_within(n..have, 0);
+    s.stream_len = (have - n) as u16;
+}
+
+/// Read what `body_in` has into the reassembly buffer's free end; false
+/// when nothing was read.
+unsafe fn stream_fill(s: &mut CliState, sys: &SyscallTable) -> bool {
+    let have = s.stream_len as usize;
+    if have == STREAM_MAX || !readable(sys, s.body_in) {
+        return false;
+    }
+    let n = (sys.channel_read)(
+        s.body_in,
+        s.stream.as_mut_ptr().add(have),
+        STREAM_MAX - have,
+    );
+    if n <= 0 {
+        return false;
+    }
+    s.stream_len = (have + n as usize) as u16;
+    true
+}
+
+/// Take the next whole stdin request that is this module's and stage it;
+/// skip, whole, every request before it that is another's or too long.
+/// Stops once a request or a refusal is staged, or the stream has no
+/// whole request yet.
+unsafe fn take_request(s: &mut CliState, sys: &SyscallTable) {
+    let sel = s.select_len as usize;
+    loop {
+        if s.skip > 0 {
+            let n = (s.skip as usize).min(s.stream_len as usize);
+            stream_drop(s, n);
+            s.skip -= n as u32;
+            if s.skip > 0 {
+                if !stream_fill(s, sys) {
+                    return;
+                }
+                continue;
+            }
+        }
+        let have = s.stream_len as usize;
+        if have >= FRAME_HDR {
+            let len = usize::from(u16::from_le_bytes([s.stream[0], s.stream[1]]));
+            // Whose it is shows once its prefix (or all of it) is here.
+            let decided = have >= FRAME_HDR + len.min(sel);
+            let mine = len >= sel && decided && selected(&s.stream[FRAME_HDR..], &s.select[..sel]);
+            if len > REQUEST_MAX && decided {
+                stream_drop(s, FRAME_HDR);
+                s.skip = len as u32;
+                if mine {
+                    s.answer_len = 0;
+                    let msg = b"request too large";
+                    s.answer[..msg.len()].copy_from_slice(msg);
+                    stage_line(s, http::status::PAYLOAD_TOO_LARGE, msg.len());
+                    return;
+                }
+                continue;
+            }
+            if have >= FRAME_HDR + len {
+                if mine {
+                    let body = len - sel;
+                    let at = FRAME_HDR + sel;
+                    let (stream, input) = (&s.stream, &mut s.input);
+                    input[..body].copy_from_slice(&stream[at..at + body]);
+                    stream_drop(s, FRAME_HDR + len);
+                    stage_request(s, body);
+                    return;
+                }
+                stream_drop(s, FRAME_HDR + len);
+                continue;
+            }
+        }
+        if !stream_fill(s, sys) {
+            return;
+        }
+    }
+}
+
+/// The item at `at` of a framed body (`[len u16 LE][item]`): where its
 /// bytes are and where the next begins; `None` past `end` or cut short.
 fn framed_item(input: &[u8], at: usize, end: usize) -> Option<(usize, usize, usize)> {
     if at + 2 > end {
@@ -607,14 +715,9 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
             return StepReturn::Continue;
         }
 
-        // The next body becomes the next request.
-        if s.hold == 0 && s.phase == 0 && readable(sys, s.body_in) {
-            let n = (sys.channel_read)(s.body_in, s.input.as_mut_ptr(), ex::RECORD_MAX);
-            let sel = s.select_len as usize;
-            if n > 0 && (n as usize) >= sel && selected(&s.input[..sel], &s.select[..sel]) {
-                s.input.copy_within(sel..n as usize, 0);
-                stage_request(s, n as usize - sel);
-            }
+        // The next stdin request becomes the next exchange.
+        if s.hold == 0 && s.phase == 0 {
+            take_request(s, sys);
         }
         if s.phase == 1
             && s.down == 0

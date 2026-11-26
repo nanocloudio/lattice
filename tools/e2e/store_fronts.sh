@@ -8,6 +8,11 @@
 #   kv    SET/GET, an array reply whole, an unknown command as 400 with the
 #         server's error text, a connection command refused 400, a 3072-byte
 #         value SET as chunks and read back whole
+#   frames  stdin is a byte stream, so each request is framed
+#         `[len u16 LE][request]` (exchange_cli): a request cut across
+#         several reads is taken whole; several requests in one read are
+#         each answered, in order; a request past exchange_cli's bound is
+#         refused 413 and the requests after it in the same read answered
 #   cdc   a held subscription receiving the INSERT's change event (the
 #         cdc_pump envelope, decoded and checked), then ended by the
 #         requester's ABORT; after a restart, a resume `after: 0` receiving
@@ -47,6 +52,14 @@ fail=0
 ok() { echo "  PASS  $1"; pass=$((pass + 1)); }
 no() { echo "  FAIL  $1: $2"; fail=$((fail + 1)); }
 want() { case "$1" in *"$2"*) return 0 ;; *) return 1 ;; esac }
+
+# One stdin request, framed as exchange_cli takes it: printf's output for
+# these arguments (a format and its arguments), after its length, u16 LE.
+req() {
+  printf "$@" | python3 -I -c 'import sys
+d = sys.stdin.buffer.read()
+sys.stdout.buffer.write(len(d).to_bytes(2, "little") + d)'
+}
 
 mkdir -p "$ROOT/target"
 SANDBOX=$(mktemp -d "$ROOT/target/e2e-store-fronts.XXXXXX")
@@ -123,15 +136,15 @@ for line in sys.stdin:
 
 sql_input() {
   sleep 3
-  printf 'sql:CREATE TABLE t (id INT PRIMARY KEY, v TEXT)'
+  req 'sql:CREATE TABLE t (id INT PRIMARY KEY, v TEXT)'
   sleep 1
-  printf "sql:INSERT INTO t VALUES (1, 'one'), (2, 'two')"
+  req "sql:INSERT INTO t VALUES (1, 'one'), (2, 'two')"
   sleep 1
-  printf 'sql:SELECT v FROM t ORDER BY id'
+  req 'sql:SELECT v FROM t ORDER BY id'
   sleep 1
-  printf 'sql:SELECT * FROM nope'
+  req 'sql:SELECT * FROM nope'
   sleep 1
-  printf 'sql:'
+  req 'sql:'
   sleep 2
 }
 
@@ -158,21 +171,22 @@ sql() {
 
 kv_input() {
   sleep 3
-  printf 'kv:\x03\x03\x00SET\x08\x00greeting\x02\x00hi'
+  req 'kv:\x03\x03\x00SET\x08\x00greeting\x02\x00hi'
   sleep 1
-  printf 'kv:\x02\x03\x00GET\x08\x00greeting'
+  req 'kv:\x02\x03\x00GET\x08\x00greeting'
   sleep 1
-  printf 'kv:\x03\x04\x00MGET\x08\x00greeting\x04\x00none'
+  req 'kv:\x03\x04\x00MGET\x08\x00greeting\x04\x00none'
   sleep 1
-  printf 'kv:\x01\x04\x00NOPE'
+  req 'kv:\x01\x04\x00NOPE'
   sleep 1
-  printf 'kv:\x02\x06\x00SELECT\x01\x001'
+  req 'kv:\x02\x06\x00SELECT\x01\x001'
   sleep 1
   # A value past one replicated entry: stored as chunks, read back whole.
   python3 -I -c 'import sys; v = b"0123456789abcdef" * 192
-sys.stdout.buffer.write(b"kv:\x03\x03\x00SET\x03\x00big" + len(v).to_bytes(2, "little") + v)'
+r = b"kv:\x03\x03\x00SET\x03\x00big" + len(v).to_bytes(2, "little") + v
+sys.stdout.buffer.write(len(r).to_bytes(2, "little") + r)'
   sleep 1
-  printf 'kv:\x02\x03\x00GET\x03\x00big'
+  req 'kv:\x02\x03\x00GET\x03\x00big'
   sleep 2
 }
 
@@ -207,11 +221,56 @@ kv() {
   fi
 }
 
+# One SET cut into three reads (the cut inside the length header, then
+# inside the body), a pause between them; then, in one write, two SETs, a
+# request no requester selects, a request past exchange_cli's bound, and
+# three GETs.
+frames_input() {
+  sleep 3
+  python3 -I -c '
+import sys, time
+def frame(r):
+    return len(r).to_bytes(2, "little") + r
+def kv(*args):
+    body = bytes([len(args)])
+    for a in args:
+        body += len(a).to_bytes(2, "little") + a
+    return frame(b"kv:" + body)
+w = sys.stdout.buffer
+split = kv(b"SET", b"split", b"x" * 1500)
+for piece in (split[:1], split[1:700], split[700:]):
+    w.write(piece)
+    w.flush()
+    time.sleep(0.5)
+time.sleep(1)
+w.write(kv(b"SET", b"a", b"one") + kv(b"SET", b"b", b"two")
+        + frame(b"none:" + b"y" * 40)
+        + frame(b"kv:" + b"z" * 9000)
+        + kv(b"GET", b"a") + kv(b"GET", b"b") + kv(b"GET", b"split"))
+w.flush()
+time.sleep(3)
+'
+}
+
+frames() {
+  local dir r
+  dir=$(render frames)
+  r=$(run_case "$dir" frames_input 20)
+  if printf '%s' "$r" | python3 -I -c 'import sys
+out = sys.stdin.buffer.read()
+want = b"OK\nOK\nOK\n413 request too large\none\ntwo\n" + b"x" * 1500
+sys.exit(0 if want in out and b"x" * 1501 not in out else 1)'; then
+    ok "frames (a request cut across three reads; seven written at once, several to a read, answered in order: another's skipped, one past the bound refused 413)"
+  else
+    no frames "reply='$r'"
+  fi
+}
+
 cdc_input() {
   sleep 3
-  printf 'sql:CREATE TABLE t (id INT PRIMARY KEY, v TEXT)'
+  req 'sql:CREATE TABLE t (id INT PRIMARY KEY, v TEXT)'
   sleep 1
-  printf "sql:INSERT INTO t VALUES (1, 'one')"
+  req "sql:INSERT INTO t VALUES (1, 'one')"
   sleep 3
 }
 
@@ -222,7 +281,7 @@ writes_input() {
   sleep 3
   local i
   for i in 0 1 2 3 4 5 6 7 8 9 a b; do
-    printf 'kv:\x03\x03\x00SET\x01\x00k\x01\x00%s' "$i"
+    req 'kv:\x03\x03\x00SET\x01\x00k\x01\x00%s' "$i"
     sleep 0.3
   done
   sleep 2
@@ -301,15 +360,15 @@ group_input() {
     sleep 100
     return
   fi
-  printf 'sql:CREATE TABLE t (id INT PRIMARY KEY, v TEXT)'
+  req 'sql:CREATE TABLE t (id INT PRIMARY KEY, v TEXT)'
   sleep 3
-  printf "sql:INSERT INTO t VALUES (1, 'one')"
+  req "sql:INSERT INTO t VALUES (1, 'one')"
   sleep 3
-  printf 'sql:SELECT v FROM t'
+  req 'sql:SELECT v FROM t'
   sleep 2
-  printf 'kv:\x03\x03\x00SET\x01\x00k\x01\x00v'
+  req 'kv:\x03\x03\x00SET\x01\x00k\x01\x00v'
   sleep 2
-  printf 'kv:\x02\x03\x00GET\x01\x00k'
+  req 'kv:\x02\x03\x00GET\x01\x00k'
   sleep 100
 }
 
@@ -365,7 +424,7 @@ group() {
   fi
 }
 
-# The catalogue case's stdin: each request one chunk, a second apart.
+# The catalogue case's stdin: each request framed, two seconds apart.
 catalogue_input() {
   python3 -I -c '
 import hashlib, struct, sys, time
@@ -392,7 +451,7 @@ for chunk in [b"p1:" + gen_items(1, [1, 2]),
               b"p5:" + gen_items(5, [1]),
               b"snap:"]:
     time.sleep(2)
-    w.write(chunk)
+    w.write(struct.pack("<H", len(chunk)) + chunk)
     w.flush()
 time.sleep(3)
 '
@@ -448,7 +507,7 @@ PY
   fi
 }
 
-# The catalogue_pairs case's stdin: each request one chunk, two seconds
+# The catalogue_pairs case's stdin: each request framed, two seconds
 # apart (each answered well within that).
 catalogue_pairs_input() {
   python3 -I -c '
@@ -471,7 +530,7 @@ def gen_items(g, routes):
 w = sys.stdout.buffer
 for chunk in [b"p1:" + gen_items(1, [1, 2]), b"dup:" + gen_items(1, [1, 2]), b"ss:", b"ch:"]:
     time.sleep(2)
-    w.write(chunk)
+    w.write(struct.pack("<H", len(chunk)) + chunk)
     w.flush()
 time.sleep(3)
 '
@@ -525,6 +584,6 @@ PY
   done
 }
 
-for t in ${*:-sql kv cdc group catalogue catalogue_pairs}; do "$t"; done
+for t in ${*:-sql kv frames cdc group catalogue catalogue_pairs}; do "$t"; done
 echo "== $pass passed, $fail failed =="
 [ "$fail" -eq 0 ]
