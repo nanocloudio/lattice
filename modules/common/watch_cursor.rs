@@ -42,11 +42,6 @@
 //! `kv_state_worker_store`), which reaches it as `super::watch_cursor`, and
 //! by the host suite (`tests/harness/tests/contract_watch_cursor.rs`).
 
-#![allow(
-    dead_code,
-    reason = "shared via #[path] into several consumers; each uses a subset of the surface"
-)]
-
 /// The record's magic.
 pub const MAGIC: [u8; 4] = *b"LWC1";
 /// The record's version. A decoder refuses any other.

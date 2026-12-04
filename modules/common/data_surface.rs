@@ -87,10 +87,6 @@
 //! vector.
 
 #![allow(
-    dead_code,
-    reason = "shared via #[path] into multiple modules and host tests; each consumer uses a subset of the surface"
-)]
-#![allow(
     clippy::duplicate_mod,
     reason = "this contract composes three committed contract files (db_context, db_ops, txn) whose own #[path] trees overlap; the alternative — re-declaring RequestContext, TxnStatus and friends locally — would fork committed golden formats, which is strictly worse. See the mount comment below for why the overlap is safe here."
 )]
@@ -116,20 +112,22 @@
 // instead, the same pattern `relational.rs` itself uses for the
 // key-escape constants.
 #[path = "db_context.rs"]
-mod db_context;
+pub mod db_context;
 #[path = "db_ops.rs"]
-mod db_ops;
+pub mod db_ops;
 #[path = "txn.rs"]
-mod txn;
+pub mod txn;
 
 #[allow(
     unused_imports,
-    reason = "re-export surface: the data client and anchor compose this contract without a second #[path] include"
+    reason = "the request context re-exported for the data client and anchor, so they \
+              need no second #[path] mount of db_context"
 )]
 pub use db_context::{Consistency, Durability, RequestContext, RetryClass};
 #[allow(
     unused_imports,
-    reason = "re-export surface: the data client and anchor compose this contract without a second #[path] include"
+    reason = "the range and feed types re-exported for the data client and anchor, so they \
+              need no second #[path] mount of db_ops"
 )]
 pub use db_ops::{
     cursor_is_resumable, Binding, FeedCursor, FeedFailure, Lifecycle, RangeDescriptor,

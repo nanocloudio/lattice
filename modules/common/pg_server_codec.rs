@@ -377,13 +377,18 @@ pub enum Startup<'a> {
     CancelRequest,
 }
 
+/// A frontend message this codec cannot take: its framing is
+/// unrecoverable.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Malformed;
+
 /// Parse a startup-phase message from the front of `buf`.
 ///
 /// `Ok(None)` means "incomplete, read more" — which must be
 /// distinguishable from "malformed", because treating a partial read as
 /// an error would close a perfectly good connection whose bytes were
 /// merely split across packets.
-pub fn parse_startup(buf: &[u8]) -> Result<Option<(Startup<'_>, usize)>, ()> {
+pub fn parse_startup(buf: &[u8]) -> Result<Option<(Startup<'_>, usize)>, Malformed> {
     if buf.len() < 8 {
         return Ok(None);
     }
@@ -391,7 +396,7 @@ pub fn parse_startup(buf: &[u8]) -> Result<Option<(Startup<'_>, usize)>, ()> {
     // The length counts itself, so a value below 8 cannot hold even the
     // protocol field.
     if !(8..=65536).contains(&len) {
-        return Err(());
+        return Err(Malformed);
     }
     let total = len as usize;
     if buf.len() < total {
@@ -440,7 +445,7 @@ pub struct Frontend<'a> {
 
 /// Parse one regular frontend message. Same `Ok(None)` = incomplete
 /// discipline as [`parse_startup`].
-pub fn parse_frontend(buf: &[u8]) -> Result<Option<(Frontend<'_>, usize)>, ()> {
+pub fn parse_frontend(buf: &[u8]) -> Result<Option<(Frontend<'_>, usize)>, Malformed> {
     if buf.len() < 5 {
         return Ok(None);
     }
@@ -449,7 +454,7 @@ pub fn parse_frontend(buf: &[u8]) -> Result<Option<(Frontend<'_>, usize)>, ()> {
     // Length counts itself but not the type byte, so 4 is the minimum
     // and the frame is `1 + len` bytes on the wire.
     if !(4..=(1 << 24)).contains(&len) {
-        return Err(());
+        return Err(Malformed);
     }
     let total = 1 + len as usize;
     if buf.len() < total {

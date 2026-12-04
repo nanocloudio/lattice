@@ -58,11 +58,6 @@
 //! transaction section on `TxnSlot` below.
 
 #![no_std]
-#![allow(
-    dead_code,
-    unreachable_patterns,
-    reason = "dead_code: mounts shared cores from modules/common whole and uses a subset of each; unreachable_patterns: defensive `_ =>` arms are intentional so a new variant cannot silently bypass the error path"
-)]
 use core::ffi::c_void;
 
 use abi::SyscallTable;
@@ -71,24 +66,24 @@ use fluxor_abi as abi;
 use fluxor_rt::*;
 
 #[path = "../../common/types.rs"]
-mod types;
+pub mod types;
 
 #[path = "../../common/wire.rs"]
-mod wire;
+pub mod wire;
 
 // Only `sql_exec` is mounted: it mounts `sql_core`, which mounts
 // `relational`, so all three agree on one set of types. Mounting them
 // separately would give this module two incompatible `relational` trees.
 #[path = "../../common/sql_exec.rs"]
-mod sql_exec;
+pub mod sql_exec;
 
 use sql_exec::sql_core;
 
 #[path = "../../common/telemetry.rs"]
-mod telemetry;
+pub mod telemetry;
 
 #[path = "../../common/envelope.rs"]
-mod envelope;
+pub mod envelope;
 use envelope::{read_envelope, Inbox, ENVELOPE_HDR};
 
 use sql_core::relational::{
@@ -97,7 +92,7 @@ use sql_core::relational::{
 };
 use sql_core::{
     bind_create_table, bind_insert_row, bind_projection, bound_row_key_values, error_code, parse,
-    Access, BoundColumn, Dialect, Statement,
+    Access, BoundColumn, Statement,
 };
 use sql_exec::{
     kv_key, prefix_successor, ResponseBuilder, ERR_BUSY, ERR_CORRUPT, ERR_DUPLICATE_KEY,
@@ -348,16 +343,6 @@ struct Queued {
     buf: [u8; SCRATCH_BUF],
 }
 
-impl Queued {
-    const fn empty() -> Self {
-        Self {
-            len: 0,
-            from_mysql: false,
-            buf: [0; SCRATCH_BUF],
-        }
-    }
-}
-
 /// Concurrent multi-statement transactions the executor can hold open.
 /// Small on purpose: the serial executor is not a high-concurrency
 /// transaction engine, and a transaction opened past this many refuses
@@ -486,7 +471,6 @@ struct ExecState {
     from_mysql: bool,
     corr_id: u64,
     conn_id: u8,
-    dialect: u8,
     tenant_id: u32,
     /// The statement text, owned so it survives across steps.
     sql: [u8; sql_core::MAX_SQL_LEN],
@@ -666,7 +650,7 @@ struct ExecState {
     /// module to check the deadline even when no SQL traffic is arriving —
     /// without it, a wedged, input-starved executor is never stepped and
     /// the watchdog can never fire.
-    timer_fd: i32,
+    timer_handle: i32,
 
     /// A finished statement's response envelope, `env[..out_held]`, that
     /// its connector channel has not yet taken (0: none), and the channel.
@@ -716,7 +700,6 @@ impl ExecState {
         self.from_mysql = false;
         self.corr_id = 0;
         self.conn_id = 0;
-        self.dialect = 0;
         self.tenant_id = 0;
         self.sql_len = 0;
         self.kv_corr = 0;
@@ -782,7 +765,7 @@ impl ExecState {
         self.m_stmt_timeouts = 0;
         self.step_ctr = 0;
         self.inflight_since_ms = 0;
-        self.timer_fd = -1;
+        self.timer_handle = -1;
         self.out_held = 0;
         self.out_held_dest = -1;
         self.rej_held = 0;
@@ -1193,7 +1176,7 @@ fn arm_watchdog(exec: &mut ExecState) {
 
 /// Arm the wake timer for `ms`.
 fn arm_timer(exec: &mut ExecState, ms: u32) {
-    if exec.timer_fd < 0 {
+    if exec.timer_handle < 0 {
         return;
     }
     unsafe {
@@ -1203,7 +1186,7 @@ fn arm_timer(exec: &mut ExecState, ms: u32) {
         }
         let mut ms = ms.to_le_bytes();
         ((*sys).provider_call)(
-            exec.timer_fd,
+            exec.timer_handle,
             TIMER_SET,
             ms.as_mut_ptr(),
             4,
@@ -1218,7 +1201,7 @@ fn arm_timer(exec: &mut ExecState, ms: u32) {
 /// runnable — so cancelling on completion is what stops a fired watchdog
 /// from hot-spinning the executor while it is idle.
 fn disarm_watchdog(exec: &mut ExecState) {
-    if exec.timer_fd < 0 {
+    if exec.timer_handle < 0 {
         return;
     }
     unsafe {
@@ -1227,7 +1210,7 @@ fn disarm_watchdog(exec: &mut ExecState) {
             return;
         }
         ((*sys).provider_call)(
-            exec.timer_fd,
+            exec.timer_handle,
             TIMER_CANCEL,
             core::ptr::null_mut(),
             0,
@@ -1502,7 +1485,6 @@ fn begin_statement(exec: &mut ExecState, from_mysql: bool, len: usize, payload: 
     exec.from_mysql = from_mysql;
     exec.corr_id = req.corr_id;
     exec.conn_id = req.conn_id;
-    exec.dialect = req.dialect;
     exec.tenant_id = req.tenant_id;
     let sl = req.sql.len().min(sql_core::MAX_SQL_LEN);
     exec.sql[..sl].copy_from_slice(&req.sql[..sl]);
@@ -1536,12 +1518,7 @@ fn step_statement(exec: &mut ExecState) {
     let mut text = [0u8; sql_core::MAX_SQL_LEN];
     let n = exec.sql_len as usize;
     text[..n].copy_from_slice(&exec.sql[..n]);
-    let dialect = if exec.dialect == sql_exec::DIALECT_MYSQL {
-        Dialect::MySql
-    } else {
-        Dialect::Postgres
-    };
-    let stmt = match parse(&text[..n], dialect) {
+    let stmt = match parse(&text[..n]) {
         Ok(s) => s,
         Err(e) => {
             reply_simple(exec, error_code(e), TAG_EMPTY, 0);
@@ -1791,14 +1768,6 @@ fn statement_text(exec: &ExecState, text: &mut [u8]) -> usize {
     n
 }
 
-fn dialect_of(exec: &ExecState) -> Dialect {
-    if exec.dialect == sql_exec::DIALECT_MYSQL {
-        Dialect::MySql
-    } else {
-        Dialect::Postgres
-    }
-}
-
 /// The name lookup came back. Every statement kind branches here on
 /// whether the table exists.
 fn after_name(exec: &mut ExecState, result: u8, body: &[u8]) {
@@ -1839,7 +1808,7 @@ fn after_name(exec: &mut ExecState, result: u8, body: &[u8]) {
 
     let mut text = [0u8; sql_core::MAX_SQL_LEN];
     let n = statement_text(exec, &mut text);
-    let stmt = match parse(&text[..n], dialect_of(exec)) {
+    let stmt = match parse(&text[..n]) {
         Ok(s) => s,
         Err(e) => {
             reply_simple(exec, error_code(e), TAG_EMPTY, 0);
@@ -1932,7 +1901,7 @@ fn after_ct_alloc(exec: &mut ExecState, result: u8, body: &[u8]) {
 
     let mut text = [0u8; sql_core::MAX_SQL_LEN];
     let n = statement_text(exec, &mut text);
-    let Ok(Statement::CreateTable(ct)) = parse(&text[..n], dialect_of(exec)) else {
+    let Ok(Statement::CreateTable(ct)) = parse(&text[..n]) else {
         reply_simple(exec, ERR_STORE, TAG_EMPTY, 0);
         return;
     };
@@ -1980,7 +1949,7 @@ fn after_ct_descr(exec: &mut ExecState, result: u8) {
     let mut key = [0u8; MAX_KV_KEY];
     let mut text = [0u8; sql_core::MAX_SQL_LEN];
     let n = statement_text(exec, &mut text);
-    let Ok(Statement::CreateTable(ct)) = parse(&text[..n], dialect_of(exec)) else {
+    let Ok(Statement::CreateTable(ct)) = parse(&text[..n]) else {
         reply_simple(exec, ERR_STORE, TAG_EMPTY, 0);
         return;
     };
@@ -2038,7 +2007,7 @@ fn after_descr(exec: &mut ExecState, result: u8, body: &[u8]) {
 
     let mut text = [0u8; sql_core::MAX_SQL_LEN];
     let n = statement_text(exec, &mut text);
-    let stmt = match parse(&text[..n], dialect_of(exec)) {
+    let stmt = match parse(&text[..n]) {
         Ok(s) => s,
         Err(e) => {
             reply_simple(exec, error_code(e), TAG_EMPTY, 0);
@@ -2712,7 +2681,7 @@ fn after_list(exec: &mut ExecState, result: u8, body: &[u8]) {
     // catalog. Revisit when databases multiply.
     let mut text = [0u8; sql_core::MAX_SQL_LEN];
     let n = statement_text(exec, &mut text);
-    match parse(&text[..n], dialect_of(exec)) {
+    match parse(&text[..n]) {
         Ok(Statement::Insert(_)) => send_insert_row(exec),
         Ok(Statement::Select(sel)) => start_select(exec, &sel),
         Ok(Statement::Delete(del)) => start_delete(exec, &del),
@@ -2937,8 +2906,7 @@ fn after_ci_empty(exec: &mut ExecState, result: u8, body: &[u8]) {
     // follows.)
     let mut text = [0u8; sql_core::MAX_SQL_LEN];
     let n = statement_text(exec, &mut text);
-    let Ok(Statement::CreateIndex { name, column, .. }) = parse(&text[..n], dialect_of(exec))
-    else {
+    let Ok(Statement::CreateIndex { name, column, .. }) = parse(&text[..n]) else {
         reply_simple(exec, ERR_STORE, TAG_EMPTY, 0);
         return;
     };
@@ -2987,7 +2955,7 @@ fn after_ci_descr(exec: &mut ExecState, result: u8) {
     }
     let mut text = [0u8; sql_core::MAX_SQL_LEN];
     let n = statement_text(exec, &mut text);
-    let Ok(Statement::CreateIndex { name, .. }) = parse(&text[..n], dialect_of(exec)) else {
+    let Ok(Statement::CreateIndex { name, .. }) = parse(&text[..n]) else {
         reply_simple(exec, ERR_STORE, TAG_EMPTY, 0);
         return;
     };
@@ -3018,7 +2986,7 @@ fn after_ci_name_w(exec: &mut ExecState, result: u8) {
 fn after_di_name(exec: &mut ExecState, result: u8, body: &[u8]) {
     let mut text = [0u8; sql_core::MAX_SQL_LEN];
     let n = statement_text(exec, &mut text);
-    let Ok(Statement::DropIndex { if_exists, .. }) = parse(&text[..n], dialect_of(exec)) else {
+    let Ok(Statement::DropIndex { if_exists, .. }) = parse(&text[..n]) else {
         reply_simple(exec, ERR_STORE, TAG_EMPTY, 0);
         return;
     };
@@ -3155,7 +3123,7 @@ fn after_di_descr(exec: &mut ExecState, result: u8) {
     } else {
         let mut text = [0u8; sql_core::MAX_SQL_LEN];
         let n = statement_text(exec, &mut text);
-        let Ok(Statement::DropIndex { name, .. }) = parse(&text[..n], dialect_of(exec)) else {
+        let Ok(Statement::DropIndex { name, .. }) = parse(&text[..n]) else {
             reply_simple(exec, ERR_STORE, TAG_EMPTY, 0);
             return;
         };
@@ -3205,7 +3173,7 @@ fn index_id_prefix_user(out: &mut [u8], index_id: u32) -> Option<usize> {
 fn send_insert_row(exec: &mut ExecState) {
     let mut text = [0u8; sql_core::MAX_SQL_LEN];
     let n = statement_text(exec, &mut text);
-    let Ok(Statement::Insert(ins)) = parse(&text[..n], dialect_of(exec)) else {
+    let Ok(Statement::Insert(ins)) = parse(&text[..n]) else {
         reply_simple(exec, ERR_STORE, TAG_EMPTY, 0);
         return;
     };
@@ -5142,7 +5110,7 @@ fn start_delete_scan(exec: &mut ExecState) {
     exec.cursor = 0;
     let mut text = [0u8; sql_core::MAX_SQL_LEN];
     let n = statement_text(exec, &mut text);
-    let Ok(Statement::Delete(d)) = parse(&text[..n], dialect_of(exec)) else {
+    let Ok(Statement::Delete(d)) = parse(&text[..n]) else {
         reply_simple(exec, ERR_STORE, TAG_EMPTY, 0);
         return;
     };
@@ -5443,7 +5411,7 @@ fn start_update(exec: &mut ExecState, _u: &sql_core::Update) {
 fn start_update_scan(exec: &mut ExecState) {
     let mut text = [0u8; sql_core::MAX_SQL_LEN];
     let n = statement_text(exec, &mut text);
-    let Ok(Statement::Update(u)) = parse(&text[..n], dialect_of(exec)) else {
+    let Ok(Statement::Update(u)) = parse(&text[..n]) else {
         reply_simple(exec, ERR_STORE, TAG_EMPTY, 0);
         return;
     };
@@ -5628,7 +5596,7 @@ fn stage_page_update(exec: &mut ExecState, page: &[u8]) -> (usize, u64, u8) {
     // must live for the whole build).
     let mut text = [0u8; sql_core::MAX_SQL_LEN];
     let n = statement_text(exec, &mut text);
-    let Ok(Statement::Update(u)) = parse(&text[..n], dialect_of(exec)) else {
+    let Ok(Statement::Update(u)) = parse(&text[..n]) else {
         return (0, 0, ERR_STORE);
     };
 
@@ -5820,7 +5788,7 @@ fn after_drop_descr(exec: &mut ExecState, result: u8) {
     }
     let mut text = [0u8; sql_core::MAX_SQL_LEN];
     let n = statement_text(exec, &mut text);
-    let Ok(Statement::DropTable { name, .. }) = parse(&text[..n], dialect_of(exec)) else {
+    let Ok(Statement::DropTable { name, .. }) = parse(&text[..n]) else {
         reply_simple(exec, ERR_STORE, TAG_EMPTY, 0);
         return;
     };
@@ -5847,10 +5815,6 @@ fn after_drop_name(exec: &mut ExecState, result: u8) {
 // ── Module ABI ────────────────────────────────────────────────────────
 
 fluxor_rt::module_facts! { state: ExecState }
-
-#[no_mangle]
-#[link_section = ".text.module_init"]
-pub extern "C" fn module_init(_syscalls: *const c_void) {}
 
 #[no_mangle]
 #[link_section = ".text.module_new"]
@@ -5899,12 +5863,13 @@ pub extern "C" fn module_new(
         return -1;
     }
     // Mint the watchdog's wake timer. A platform that refuses one leaves
-    // `timer_fd = -1`; the watchdog then degrades to firing only on
+    // `timer_handle = -1`; the watchdog then degrades to firing only on
     // scheduler-/traffic-driven steps rather than being unreachable-safe,
     // so a missing timer is a soft loss, not a startup failure.
     unsafe {
         let sys = &*sys_ptr;
-        exec.timer_fd = (sys.provider_open)(TIMER_CONTRACT, TIMER_CREATE, core::ptr::null_mut(), 0);
+        exec.timer_handle =
+            (sys.provider_open)(TIMER_CONTRACT, TIMER_CREATE, core::ptr::null_mut(), 0);
     }
     0
 }

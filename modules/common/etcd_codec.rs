@@ -36,11 +36,6 @@
 //! HPACK, gRPC, and the protobuf KV subset each sit behind their own
 //! `mod`-style section below.
 
-#![allow(
-    dead_code,
-    reason = "shared via #[path] into the PIC module and host tests; each consumer uses a subset"
-)]
-
 // ── HTTP/2 connection preface ─────────────────────────────────────────
 //
 // RFC 7540 §3.5: every client connection starts with the literal byte

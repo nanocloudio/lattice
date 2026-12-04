@@ -20,11 +20,6 @@
 //! the host suite (`tests/harness/tests/contract_kv_front.rs`). It does no
 //! I/O.
 
-#![allow(
-    dead_code,
-    reason = "shared via #[path] into the kv_front module and host tests; each consumer uses a subset"
-)]
-
 #[path = "types.rs"]
 pub mod types;
 

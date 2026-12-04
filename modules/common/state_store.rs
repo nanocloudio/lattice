@@ -22,11 +22,6 @@
 //!   memory and disk providers must expose equivalent logical state
 //!   (differentially tested — `tests/contract_state_store.rs`).
 
-#![allow(
-    dead_code,
-    reason = "shared via #[path] into multiple modules and host tests; each consumer uses a subset of the surface"
-)]
-
 /// Monotonic per-range revision (mirrors `types::Revision`).
 pub type Revision = u64;
 /// Logical MVCC timestamp. Assigned before proposal, encoded in

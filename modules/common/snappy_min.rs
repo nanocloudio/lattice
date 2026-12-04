@@ -8,11 +8,6 @@
 //! each a literal run or a back-reference copy. Reference:
 //! google/snappy `format_description.txt`.
 
-#![allow(
-    dead_code,
-    reason = "shared via #[path] into the PIC anchor module and host tests; each consumer uses a subset of the surface"
-)]
-
 /// Decode a Snappy raw block from `src` into `dst`, returning the number of
 /// bytes written. Returns `None` if the input is malformed, references data
 /// before the output start, or would exceed `dst`.

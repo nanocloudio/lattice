@@ -50,14 +50,10 @@
 
 #![no_std]
 #![allow(
-    dead_code,
-    reason = "dead_code: mounts shared cores from modules/common whole and uses a subset of each"
-)]
-#![allow(
     clippy::not_unsafe_ptr_arg_deref,
-    clippy::too_many_arguments,
-    clippy::duplicate_mod,
-    reason = "fluxor module ABI: raw-pointer entry points are the contract, ABI fns carry a fixed arity, and the PIC build #[path]-remounts shared common code"
+    reason = "exchange_cli's module_new and module_step dereference the state, params and \
+              syscall-table pointers the runtime hands them; their validity is the module \
+              ABI's contract, which also fixes their signatures"
 )]
 use core::ffi::c_void;
 
@@ -211,10 +207,6 @@ fluxor_rt::define_params! {
 }
 
 fluxor_rt::module_facts! { state: CliState }
-
-#[no_mangle]
-#[link_section = ".text.module_init"]
-pub extern "C" fn module_init(_syscalls: *const c_void) {}
 
 #[no_mangle]
 #[link_section = ".text.module_new"]

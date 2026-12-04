@@ -23,13 +23,8 @@
 //! KV bodies and call `send_envelope`. Those tie into channel I/O
 //! and slot lifecycle; they can't be host-testable in isolation.
 
-#![allow(
-    dead_code,
-    reason = "shared via #[path] into the PIC anchor and host tests; each consumer uses a subset"
-)]
-
 #[path = "types.rs"]
-mod types;
+pub mod types;
 
 use types::{
     KV_RESULT_CAS_FAILED, KV_RESULT_INTEGER, KV_RESULT_NOT_FOUND, KV_RESULT_OK,

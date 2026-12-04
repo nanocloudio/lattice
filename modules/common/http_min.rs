@@ -10,11 +10,6 @@
 //! error rather than mis-framed; a request without `Content-Length` is
 //! framed as having no body.
 
-#![allow(
-    dead_code,
-    reason = "shared via #[path] into the PIC anchor module and host tests; each consumer uses a subset of the surface"
-)]
-
 /// Result of trying to frame one request from the front of a buffer.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Frame<'a> {

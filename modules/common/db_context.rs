@@ -9,11 +9,6 @@
 //!
 //! Golden vectors: `tests/contract_db_context.rs`.
 
-#![allow(
-    dead_code,
-    reason = "shared via #[path] into multiple modules and host tests; each consumer uses a subset of the surface"
-)]
-
 /// Version of the request-context wire encoding.
 pub const DB_CONTEXT_VERSION: u16 = 1;
 

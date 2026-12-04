@@ -152,16 +152,10 @@
 //! `MSG_KV_REQUEST` frames, the host suite applies it to a store at once.
 //! No allocation, no panic path, no float, SHA-256 from the SDK.
 
-#![allow(
-    dead_code,
-    reason = "shared via #[path] into the front module and the host suite; each uses a subset of the surface"
-)]
-
 #[path = "types.rs"]
 pub mod types;
 
 /// SHA-256 from the SDK.
-#[allow(dead_code, reason = "the SDK hasher is mounted whole")]
 pub mod sha {
     pub use fluxor_sdk::crypto::sha256::*;
 }

@@ -36,14 +36,10 @@
 
 #![no_std]
 #![allow(
-    dead_code,
-    reason = "dead_code: mounts shared cores from modules/common whole and uses a subset of each"
-)]
-#![allow(
     clippy::not_unsafe_ptr_arg_deref,
-    clippy::too_many_arguments,
-    clippy::duplicate_mod,
-    reason = "fluxor module ABI: raw-pointer entry points are the contract, ABI fns carry a fixed arity, and the PIC build #[path]-remounts shared common code"
+    reason = "cdc_front's module_new, module_step and module_drain dereference the state, \
+              params and syscall-table pointers the runtime hands them; their validity is the \
+              module ABI's contract, which also fixes their signatures"
 )]
 use core::ffi::c_void;
 
@@ -53,13 +49,13 @@ use fluxor_abi as abi;
 use fluxor_rt::*;
 
 #[path = "../../common/cdc_subscribe.rs"]
-mod cdc_subscribe;
+pub mod cdc_subscribe;
 use cdc_subscribe::exchange::RECORD_MAX;
 use cdc_subscribe::wire::{FRAME_PAYLOAD_MAX, MSG_KV_RESPONSE};
 use cdc_subscribe::{SubscribeIo, Subscriptions};
 
 #[path = "../../common/envelope.rs"]
-mod envelope;
+pub mod envelope;
 use envelope::{read_envelope, Inbox, ENVELOPE_HDR};
 
 /// The `MSG_KV_RESPONSE` head: corr, conn, result, revision, body length.
@@ -119,10 +115,6 @@ impl SubscribeIo for ShellIo<'_> {
 }
 
 fluxor_rt::module_facts! { state: FrontState }
-
-#[no_mangle]
-#[link_section = ".text.module_init"]
-pub extern "C" fn module_init(_syscalls: *const c_void) {}
 
 #[no_mangle]
 #[link_section = ".text.module_new"]

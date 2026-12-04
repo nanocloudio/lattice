@@ -30,11 +30,6 @@
 //! of the leader tip — so the driver re-issues it (the `AwaitCatchup` action)
 //! rather than assuming success.
 
-#![allow(
-    dead_code,
-    reason = "shared via #[path] into the range_supervisor module and host tests; each consumer uses a subset of the surface"
-)]
-
 #[path = "range_lifecycle.rs"]
 pub mod range_lifecycle;
 

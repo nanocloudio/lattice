@@ -20,11 +20,6 @@
 //! set. Anything outside this — `join`, `mv-expand`, `project`, `extend`,
 //! string operators, non-metric tables — is **refused by name**.
 
-#![allow(
-    dead_code,
-    reason = "shared via #[path] into the PIC anchor module and host tests; each consumer uses a subset of the surface"
-)]
-
 #[path = "tsquery_core.rs"]
 pub mod core;
 

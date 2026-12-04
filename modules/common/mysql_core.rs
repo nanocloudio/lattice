@@ -18,7 +18,6 @@
 // needed — a duplicate definition in the include! case is shadowed by the outer
 // scope, so the mount is inert there.
 #[allow(
-    dead_code,
     unused_imports,
     reason = "shared SDK surface across modules: include! consumers already carry the crypto primitives in the outer scope, so this copy is dead there; the #[path] mod mount is the case that needs it"
 )]

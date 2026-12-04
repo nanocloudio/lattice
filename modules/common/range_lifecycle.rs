@@ -75,11 +75,6 @@
 //! requiring a [`LIFECYCLE_OP_VERSION`] bump plus an explicit
 //! migration — never an update to the vector.
 
-#![allow(
-    dead_code,
-    reason = "shared via #[path] into multiple modules and host tests; each consumer uses a subset of the surface"
-)]
-
 // `pub`: consumers of this contract (the range supervisor) need the
 // map/barrier frame surface through the SAME mount chain — a second
 // `#[path]` mount would produce a non-unifying duplicate type tree.

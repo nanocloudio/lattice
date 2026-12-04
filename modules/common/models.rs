@@ -94,17 +94,12 @@
 //! corresponding version bump plus an explicit migration — never an
 //! update to the vector.
 
-#![allow(
-    dead_code,
-    reason = "shared via #[path] into multiple modules and host tests; each consumer uses a subset of the surface"
-)]
-
 // Only `relational` is mounted. It already mounts `db_ops` (and
 // `internal_key`, `range_lifecycle`, `partition_map`, `db_context`)
 // beneath it, so a second mount here would be the same file in two
 // module paths.
 #[path = "relational.rs"]
-mod relational;
+pub mod relational;
 
 #[allow(
     unused_imports,

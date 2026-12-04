@@ -32,30 +32,25 @@
 //! envelope it emits toward the anchor for that session. Both sides
 //! count the same thing, which is all the contract asks.
 
-#![allow(
-    dead_code,
-    reason = "shared via #[path] into multiple modules; each consumer uses a subset"
-)]
-
 #[path = "session_core.rs"]
 #[allow(
     clippy::duplicate_mod,
-    reason = "dual-target core mounted per consumer; each uses a subset"
+    reason = "the worker's own mount of session_core; the module that mounts it reaches the \
+              core by its own path too"
 )]
 pub mod session_core;
 
 #[path = "session_handoff.rs"]
 #[allow(
     clippy::duplicate_mod,
-    reason = "platform core mounted per consumer; each uses a subset"
+    reason = "the worker's own mount of the SDK handoff core; the module that mounts it \
+              reaches the core by its own path too"
 )]
 pub mod session_handoff;
 
 use session_core::session_ctrl as sc;
 use session_core::{AnchorId, SessionBinding, SessionId, WorkerId, NO_WORKER};
-use session_handoff::{
-    handoff_crc32, HandoffExport, HandoffImport, SessionCursors, CURSOR_PAIR_LEN, HANDOFF_OK,
-};
+use session_handoff::{HandoffExport, HandoffImport, SessionCursors, CURSOR_PAIR_LEN, HANDOFF_OK};
 
 // ── Phases ────────────────────────────────────────────────────────────
 
@@ -542,7 +537,7 @@ impl<const N: usize> SessionWorker<N> {
         }
 
         sc::put_session_header(&mut self.scratch, &sid, epoch);
-        let n = sc::put_u32_after_header(&mut self.scratch, handoff_crc32(blob));
+        let n = sc::put_u32_after_header(&mut self.scratch, fluxor_abi::wire::crc32(blob));
         sink(sc::CMD_SC_EXPORT_END, &self.scratch[..n])
     }
 

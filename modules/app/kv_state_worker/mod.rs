@@ -20,7 +20,7 @@
 //! - `1` (disk): the ordered disk provider (`kv_store::disk_store`)
 //!   over the Fluxor FS contract (`modules/common/fs_run_storage.rs`).
 //!   The module recovers the on-disk materialization before serving
-//!   (E_AGAIN-patient while the FS provider initialises, quarantined —
+//!   (answer::RETRY-patient while the FS provider initialises, quarantined —
 //!   never serving — on a hard storage fault), applies committed
 //!   mutations through the provider's batch contract, and drives
 //!   flush/compaction at step boundaries.
@@ -62,18 +62,21 @@
 
 #![no_std]
 #![allow(
+    clippy::not_unsafe_ptr_arg_deref,
+    reason = "kv_state_worker's module_new, module_step, module_provider_dispatch and \
+              module_provider_selector dereference the state, params and syscall-table \
+              pointers the runtime hands them; their validity is the module ABI's contract, \
+              which also fixes their signatures"
+)]
+#![allow(
+    clippy::duplicate_mod,
+    reason = "kv_state_worker reaches db_context.rs, internal_key.rs, kv_chunks.rs and \
+              types.rs through more than one mount: its own and a mounted core's, which must \
+              agree on one set of types"
+)]
+#![allow(
     unexpected_cfgs,
     reason = "`store_provider` is kv_state_worker_store's feature; this file is also kv_state_worker, whose build declares none"
-)]
-#![allow(
-    dead_code,
-    reason = "dead_code: mounts shared cores from modules/common whole and uses a subset of each"
-)]
-#![allow(
-    clippy::not_unsafe_ptr_arg_deref,
-    clippy::too_many_arguments,
-    clippy::duplicate_mod,
-    reason = "duplicate_mod: a shared core is mounted under more than one path; clippy::not_unsafe_ptr_arg_deref, clippy::too_many_arguments: the module ABI entry points take raw state and syscall pointers whose validity is the runtime's half of the contract"
 )]
 use core::ffi::c_void;
 
@@ -83,58 +86,58 @@ use fluxor_abi as abi;
 use fluxor_rt::*;
 
 #[path = "../../common/types.rs"]
-mod types;
+pub mod types;
 
 #[path = "../../common/wire.rs"]
-mod wire;
+pub mod wire;
 
 #[path = "../../common/kv_store.rs"]
-mod kv_store;
+pub mod kv_store;
 
 #[path = "../../common/fd_cache.rs"]
-mod fd_cache;
+pub mod fd_cache;
 
 #[path = "../../common/fs_run_storage.rs"]
-mod fs_run_storage;
+pub mod fs_run_storage;
 
 #[path = "../../common/telemetry.rs"]
-mod telemetry;
+pub mod telemetry;
 
 #[path = "../../common/command_log.rs"]
-mod command_log;
+pub mod command_log;
 
 #[path = "../../common/envelope.rs"]
-mod envelope;
+pub mod envelope;
 use envelope::{read_envelope, Chan, Inbox, ENVELOPE_HDR};
 
 #[cfg(feature = "store_provider")]
 #[path = "../../common/kv_large.rs"]
-mod kv_large;
+pub mod kv_large;
 
 #[cfg(feature = "store_provider")]
 #[path = "../../common/doc_tree.rs"]
-mod doc_tree;
+pub mod doc_tree;
 
 #[cfg(feature = "store_provider")]
 #[path = "../../common/store_provider.rs"]
-mod store_provider;
+pub mod store_provider;
 
 #[cfg(feature = "store_provider")]
 #[path = "../../common/change_ring.rs"]
-mod change_ring;
+pub mod change_ring;
 
 #[cfg(feature = "store_provider")]
 #[path = "../../common/store_registry.rs"]
-mod store_registry;
+pub mod store_registry;
 
 #[cfg(feature = "store_provider")]
 #[path = "../../common/watch_cursor.rs"]
-mod watch_cursor;
+pub mod watch_cursor;
 
 // Every replica applies a store provider's writes by their origin's
 // record, whether or not it provides the store itself.
 #[path = "../../common/origin.rs"]
-mod origin;
+pub mod origin;
 
 use fs_run_storage::FsRunStorage;
 use kv_store::disk_store::state_store::{
@@ -167,7 +170,7 @@ use wire::{
 };
 
 #[path = "../../common/compaction_floor.rs"]
-mod compaction_floor;
+pub mod compaction_floor;
 use compaction_floor::{
     GcFloorRecord, RetentionClaim, CLAIM_SOURCE_ACTIVE_READ, CLAIM_SOURCE_BACKUP,
     GC_CLAIM_WIRE_LEN, GC_FLOOR_WIRE_LEN,
@@ -225,7 +228,7 @@ const DISK_PHASE_RECOVERING: u8 = 0;
 const DISK_PHASE_SERVING: u8 = 1;
 const DISK_PHASE_QUARANTINED: u8 = 2;
 
-/// Consecutive HARD (non-`E_AGAIN`) flush/compact faults tolerated
+/// Consecutive HARD (non-`answer::RETRY`) flush/compact faults tolerated
 /// before the store quarantines.
 ///
 /// A failed flush or compaction changes NOTHING durable — the manifest
@@ -234,7 +237,7 @@ const DISK_PHASE_QUARANTINED: u8 = 2;
 /// find, and the memtable still holds the unflushed records. Retrying
 /// is therefore free of correctness risk, while quarantining on the
 /// first fault is permanent: nothing ever leaves `QUARANTINED`. A
-/// device-level hiccup (an NVMe status code surfaced as EIO, a poll
+/// device-level hiccup (an NVMe status code surfaced as IO_FAILED, a poll
 /// budget expiring under WAL contention) must not cost the node its
 /// whole store. Recovery validation is NOT covered by this budget:
 /// `recover()` failing hard still quarantines immediately, because
@@ -502,7 +505,7 @@ fluxor_rt::define_params! {
     // TEST ONLY — never in a shipped graph. kv_state_worker_store's store
     // provider makes one store step in N busy: from that worker step to its
     // next, every read it is asked (GET, HEAD, RANGE_GET, LIST, CHANGES)
-    // answers EAGAIN with nothing moved — the board's store while its
+    // answers RETRY with nothing moved — the board's store while its
     // device is taken by a write, reproduced on Linux so an E2E proves its
     // consumers hold a read that waits rather than read it as absent
     // (`store_provider::Fault`). 0 (default): off.
@@ -515,7 +518,7 @@ fluxor_rt::define_params! {
     // store itself — every store op a read applies answers as the worker's
     // store does while its device makes the op wait (`KV_RESULT_INTERNAL`,
     // busy) — instead of ending at dispatch, so the provider's own read
-    // paths must answer EAGAIN. 0 (default): at dispatch.
+    // paths must answer RETRY. 0 (default): at dispatch.
     21, fault_busy_reaches_store, u8, 0
         => |s, d, len| { s.fault_busy_reaches_store = p_u8(d, len, 0, 0); };
     // TEST ONLY: every single-store write the provider applies keeps the
@@ -705,9 +708,12 @@ struct WorkerState {
     /// answering with a stale (or no) position — see
     /// `drain_snapshot_ctl`.
     disk_capture_after_flush: bool,
-    /// The FS errno at the last refusal `log_disk_errno` reported
+    /// The FS answer at the last refusal `log_disk_answer` reported
     /// (telemetry `qe=`).
-    disk_quarantine_errno: i32,
+    disk_quarantine_answer: i32,
+    /// The run storage's own fault at that refusal, as `LocalFault as u8`
+    /// (telemetry `qf=`; 0 = none).
+    disk_quarantine_fault: u8,
     /// The capture path as counts (`cap=` on the disk heartbeat):
     /// requests seen, flushes asked for, markers emitted.
     m_cap_req: u32,
@@ -816,7 +822,7 @@ struct WorkerState {
     /// the bounded pre-quarantine retry budget and the periodic
     /// degraded-state re-log.
     disk_degraded_steps: u32,
-    /// Consecutive HARD (non-`E_AGAIN`) flush/compact faults. Bounded
+    /// Consecutive HARD (non-`answer::RETRY`) flush/compact faults. Bounded
     /// by `DISK_HARD_FAULT_BUDGET` before the store quarantines.
     disk_hard_faults: u32,
 
@@ -1206,7 +1212,8 @@ impl WorkerState {
         self.disk_flush_wanted = false;
         self.disk_flush_active = false;
         self.disk_capture_after_flush = false;
-        self.disk_quarantine_errno = 0;
+        self.disk_quarantine_answer = 0;
+        self.disk_quarantine_fault = 0;
         self.m_cap_req = 0;
         self.m_cap_ask = 0;
         self.m_cap_emit = 0;
@@ -1357,9 +1364,9 @@ unsafe fn drive_command_log(worker: &mut WorkerState) {
                     worker.disk_io_waits = worker.disk_io_waits.wrapping_add(1);
                 }
                 Err(_) => {
-                    log_disk_errno(
+                    log_disk_answer(
                         worker,
-                        b"[kvw] command log recover failed, QUARANTINE errno=",
+                        b"[kvw] command log recover failed, QUARANTINE answer=",
                     );
                     worker.disk_phase = DISK_PHASE_QUARANTINED;
                 }
@@ -1403,7 +1410,7 @@ unsafe fn drive_command_log(worker: &mut WorkerState) {
                         return;
                     }
                     Err(_) => {
-                        log_disk_errno(worker, b"[kvw] command log CORRUPT, QUARANTINE errno=");
+                        log_disk_answer(worker, b"[kvw] command log CORRUPT, QUARANTINE answer=");
                         worker.disk_phase = DISK_PHASE_QUARANTINED;
                         return;
                     }
@@ -1440,7 +1447,7 @@ unsafe fn drive_command_log(worker: &mut WorkerState) {
         _ => {
             // A record the log took and the device has not finished with
             // is asked on every step, so an answer waiting on it (a held
-            // reply, a store write answered EINPROGRESS) is released as
+            // reply, a store write answered IN_PROGRESS) is released as
             // soon as the device allows, whether or not anyone asks.
             if !settle_log(worker) {
                 return;
@@ -2051,6 +2058,7 @@ unsafe fn apply_command_frame(worker: &mut WorkerState, cmd: &[u8]) -> CmdOutcom
             len: 0,
             revision: store_revision(worker),
             paused: false,
+            #[cfg(feature = "store_provider")]
             busy: false,
             changed: false,
             waited: false,
@@ -2440,8 +2448,10 @@ struct Applied {
     /// The engine paused a walk on its step budget: apply the same op
     /// again to continue it.
     paused: bool,
-    /// A write refused for now: the memtable is full while a flush
-    /// drains it (retry; the flush finishes on its own steps).
+    /// The op was refused for now: a write refused part-way by a full
+    /// memtable, or an op undone for a device wait. Only the store
+    /// provider reads it (`store_provider::Backend::busy`).
+    #[cfg(feature = "store_provider")]
     busy: bool,
     /// The store's revision moved (a write may have queued chunk work).
     changed: bool,
@@ -2463,6 +2473,7 @@ impl Applied {
             len: 0,
             revision,
             paused: false,
+            #[cfg(feature = "store_provider")]
             busy: true,
             changed: false,
             waited: true,
@@ -2516,6 +2527,7 @@ unsafe fn apply_to_store(
             len: 0,
             revision: store_revision(worker),
             paused: false,
+            #[cfg(feature = "store_provider")]
             busy: false,
             changed: false,
             waited: false,
@@ -2601,9 +2613,9 @@ unsafe fn scope_end(worker: &mut WorkerState, a: Applied) -> Applied {
         worker.keylog.overflow = worker.scope_keylog_overflow;
         return Applied::waited(worker.disk_revision);
     }
-    log_disk_errno(
+    log_disk_answer(
         worker,
-        b"[kvw] a command the device made wait could not be undone, QUARANTINE errno=",
+        b"[kvw] a command the device made wait could not be undone, QUARANTINE answer=",
     );
     worker.disk_phase = DISK_PHASE_QUARANTINED;
     Applied {
@@ -2611,6 +2623,7 @@ unsafe fn scope_end(worker: &mut WorkerState, a: Applied) -> Applied {
         len: 0,
         revision: worker.disk_revision,
         paused: false,
+        #[cfg(feature = "store_provider")]
         busy: false,
         changed: false,
         waited: false,
@@ -2635,9 +2648,9 @@ unsafe fn settle_log(worker: &mut WorkerState) -> bool {
         Ok(()) => true,
         Err(command_log::LogError::Pending) => false,
         Err(_) => {
-            log_disk_errno(
+            log_disk_answer(
                 worker,
-                b"[kvw] command log append failed, QUARANTINE errno=",
+                b"[kvw] command log append failed, QUARANTINE answer=",
             );
             worker.disk_phase = DISK_PHASE_QUARANTINED;
             false
@@ -2768,6 +2781,7 @@ unsafe fn apply_to_store_once(
                 len: 0,
                 revision: worker.disk_revision,
                 paused: true,
+                #[cfg(feature = "store_provider")]
                 busy: false,
                 changed: false,
                 waited: false,
@@ -2838,7 +2852,7 @@ unsafe fn apply_to_store_once(
             if !worker.fs_storage.last_was_transient() {
                 worker.disk_hard_faults = worker.disk_hard_faults.saturating_add(1);
                 if worker.disk_hard_faults >= DISK_HARD_FAULT_BUDGET {
-                    log_disk_errno(worker, b"[kvw] disk QUARANTINE cmd-flush errno=");
+                    log_disk_answer(worker, b"[kvw] disk QUARANTINE cmd-flush answer=");
                     worker.disk_phase = DISK_PHASE_QUARANTINED;
                 }
             }
@@ -2917,9 +2931,9 @@ unsafe fn apply_to_store_once(
                 return Applied::waited(worker.disk_revision);
             }
             Err(_) => {
-                log_disk_errno(
+                log_disk_answer(
                     worker,
-                    b"[kvw] command log append failed, QUARANTINE errno=",
+                    b"[kvw] command log append failed, QUARANTINE answer=",
                 );
                 worker.disk_phase = DISK_PHASE_QUARANTINED;
                 result = types::KV_RESULT_INTERNAL;
@@ -2945,6 +2959,7 @@ unsafe fn apply_to_store_once(
         len,
         revision,
         paused: false,
+        #[cfg(feature = "store_provider")]
         busy,
         changed: store_revision(worker) != revision_before,
         waited: false,
@@ -3717,8 +3732,8 @@ impl store_provider::Backend for WorkerBackend<'_> {
                 return (KV_RESULT_PAUSED, 0);
             }
             if a.waited {
-                // Undone whole: the caller asks again (EINPROGRESS for a
-                // write, EAGAIN for a read).
+                // Undone whole: the caller asks again (IN_PROGRESS for a
+                // write, RETRY for a read).
                 return (types::KV_RESULT_INTERNAL, 0);
             }
             if a.changed {
@@ -4069,7 +4084,7 @@ unsafe fn provider_new(worker: &mut WorkerState) {
             let on = (*p.state).fault_read_eagain_every(every);
             let mut m = [0u8; 128];
             let what: &[u8] = if on {
-                b"[kvw] FAULT INJECTION ON (test only): one store step in N busy, every read EAGAIN, N="
+                b"[kvw] FAULT INJECTION ON (test only): one store step in N busy, every read RETRY, N="
             } else {
                 b"[kvw] fault injection REFUSED (N=1: every step busy) N="
             };
@@ -4314,7 +4329,7 @@ unsafe fn provider_resync(worker: &mut WorkerState) {
     let pv = &mut *worker.prov.state;
     match rec {
         Ok(r) => store_provider::origin_resync(pv, r.as_ref(), term, index),
-        Err(()) => {
+        Err(origin::Unreadable) => {
             let m = b"[kvw] origin record unreadable after a snapshot install";
             log_line(worker, m, m.len());
         }
@@ -4328,7 +4343,7 @@ const BUSY_ROUNDS: u32 = 1 << 16;
 
 /// And the time it may spend doing so, in microseconds: this runs inside
 /// the CALLER's step, under the caller's step deadline (2 ms by default).
-/// Past it the write answers not-yet (`EINPROGRESS`: asked again with the
+/// Past it the write answers not-yet (`IN_PROGRESS`: asked again with the
 /// same request) and the worker's own steps finish the flush. On a host each round is a page-cache write
 /// and the budget is rarely met; on bare metal the disk only moves when
 /// fat32 and nvme step, which they cannot while this spins, so without the
@@ -4506,9 +4521,9 @@ unsafe fn provider_import(worker: &mut WorkerState) {
                 }
             }
             if at != offset || state != crc {
-                log_disk_errno(
+                log_disk_answer(
                     worker,
-                    b"[kvw] import: store.log is not the log imported (shorter, or rewritten), QUARANTINE errno=",
+                    b"[kvw] import: store.log is not the log imported (shorter, or rewritten), QUARANTINE answer=",
                 );
                 worker.disk_phase = DISK_PHASE_QUARANTINED;
                 return;
@@ -4551,7 +4566,7 @@ unsafe fn import_slice(
             // Not read yet: the same record next step.
             Err(kv_store::disk_store::run_storage::StorageError::Again) => return,
             Err(_) => {
-                log_disk_errno(worker, b"[kvw] import read failed, QUARANTINE errno=");
+                log_disk_answer(worker, b"[kvw] import read failed, QUARANTINE answer=");
                 worker.disk_phase = DISK_PHASE_QUARANTINED;
                 return;
             }
@@ -4567,7 +4582,7 @@ unsafe fn import_slice(
                 // Not read yet: the same record next step.
                 Err(kv_store::disk_store::run_storage::StorageError::Again) => return,
                 Err(_) => {
-                    log_disk_errno(worker, b"[kvw] import read failed, QUARANTINE errno=");
+                    log_disk_answer(worker, b"[kvw] import read failed, QUARANTINE answer=");
                     worker.disk_phase = DISK_PHASE_QUARANTINED;
                     return;
                 }
@@ -4581,9 +4596,9 @@ unsafe fn import_slice(
         // The log's end (or its torn tail, as the host reads it).
         let Some((op, kl, vl)) = rec.filter(|r| r.1 + r.2 <= IMPORT_RECORD_MAX) else {
             if got == head.len() {
-                log_disk_errno(
+                log_disk_answer(
                     worker,
-                    b"[kvw] import: a record past what one holds, QUARANTINE errno=",
+                    b"[kvw] import: a record past what one holds, QUARANTINE answer=",
                 );
                 worker.disk_phase = DISK_PHASE_QUARANTINED;
                 return;
@@ -4606,7 +4621,7 @@ unsafe fn import_slice(
                 // A record that cannot be read is not the log's end: ending
                 // there would serve a store missing everything after it.
                 Err(_) => {
-                    log_disk_errno(worker, b"[kvw] import read failed, QUARANTINE errno=");
+                    log_disk_answer(worker, b"[kvw] import read failed, QUARANTINE answer=");
                     worker.disk_phase = DISK_PHASE_QUARANTINED;
                     return;
                 }
@@ -4657,9 +4672,9 @@ unsafe fn import_slice(
             Ok(()) => {}
             // The store is making room, or the log has not decided it yet:
             // the same record next step.
-            Err(store_provider::EAGAIN | store_provider::EINPROGRESS) => return,
+            Err(answer::RETRY | answer::IN_PROGRESS) => return,
             Err(_) => {
-                log_disk_errno(worker, b"[kvw] import refused a record, QUARANTINE errno=");
+                log_disk_answer(worker, b"[kvw] import refused a record, QUARANTINE answer=");
                 worker.disk_phase = DISK_PHASE_QUARANTINED;
                 return;
             }
@@ -4696,9 +4711,9 @@ unsafe fn import_done(worker: &mut WorkerState, meta: (u32, u32, u32), consisten
             Ok(()) => {}
             Err(command_log::LogError::Pending) => return,
             Err(_) => {
-                log_disk_errno(
+                log_disk_answer(
                     worker,
-                    b"[kvw] import could not make itself durable, QUARANTINE errno=",
+                    b"[kvw] import could not make itself durable, QUARANTINE answer=",
                 );
                 worker.disk_phase = DISK_PHASE_QUARANTINED;
                 return;
@@ -4753,9 +4768,9 @@ unsafe fn import_done(worker: &mut WorkerState, meta: (u32, u32, u32), consisten
         return;
     }
     if a.result != KV_RESULT_OK {
-        log_disk_errno(
+        log_disk_answer(
             worker,
-            b"[kvw] import could not record its end, QUARANTINE errno=",
+            b"[kvw] import could not record its end, QUARANTINE answer=",
         );
         worker.disk_phase = DISK_PHASE_QUARANTINED;
         return;
@@ -4795,8 +4810,8 @@ pub extern "C" fn module_provider_selector(state: *mut u8) -> u32 {
 }
 
 /// A store contract call, answered in the call. Until the disk store has
-/// recovered every call is `EAGAIN` (ask again); a quarantined store
-/// answers `ERROR`.
+/// recovered every call is `RETRY` (ask again); a quarantined store
+/// answers `FAILED`.
 #[cfg(feature = "store_provider")]
 #[no_mangle]
 #[link_section = ".text.module_provider_dispatch"]
@@ -4810,7 +4825,7 @@ pub extern "C" fn module_provider_dispatch(
     data_len: usize,
 ) -> i32 {
     if state.is_null() {
-        return store_provider::EINVAL;
+        return answer::INVALID;
     }
     // SAFETY: the kernel passes this module's own state, initialised by
     // `module_new`; the provider and its buffers are this module's heap,
@@ -4818,17 +4833,17 @@ pub extern "C" fn module_provider_dispatch(
     unsafe {
         let worker = &mut *state.cast::<WorkerState>();
         if worker.syscalls.is_null() || !worker.prov.provides {
-            return store_provider::ENOSYS;
+            return answer::UNKNOWN_OP;
         }
         if op == POOL_SAMPLE {
             // The ledger's question: the subscriptions held, which is what
             // this provider serves of `store_subs`.
             if arg.is_null() || arg_len < 2 {
-                return store_provider::EINVAL;
+                return answer::INVALID;
             }
             let pool = u16::from_le_bytes([*arg, *arg.add(1)]);
             if pool != POOL_STORE_SUBS {
-                return store_provider::ENOSYS;
+                return answer::UNKNOWN_OP;
             }
             return (*worker.prov.state).subscriptions() as i32;
         }
@@ -4859,13 +4874,13 @@ pub extern "C" fn module_provider_dispatch(
         if !provider_ready(worker) && store_provider::needs_store(op, arg, arg_len) {
             worker.prov.m_not_serving = worker.prov.m_not_serving.wrapping_add(1);
             return if worker.disk_phase == DISK_PHASE_QUARANTINED {
-                store_provider::ERROR
+                answer::FAILED
             } else if matches!(op, store_provider::OBJ_PUT | store_provider::OBJ_DELETE) {
                 // Not taken yet: asked again, it is taken once the store
-                // serves (`EAGAIN` would say an etag was lost).
-                store_provider::EINPROGRESS
+                // serves (`RETRY` would say an etag was lost).
+                answer::IN_PROGRESS
             } else {
-                store_provider::EAGAIN
+                answer::RETRY
             };
         }
         let pv = &mut *worker.prov.state;
@@ -4889,19 +4904,19 @@ pub extern "C" fn module_provider_dispatch(
         // (absent, exists, moved, no such op) is the store failing a
         // consumer, which the consumer sees only as a failure of its own:
         // said here, with what was asked. A change read whose batch
-        // outgrows the reader's buffer (`ENOMEM` on CHANGES) is the
+        // outgrows the reader's buffer (`NO_MEMORY` on CHANGES) is the
         // contract's answer too: the reader grows its buffer and asks
         // again, so it is not said.
-        let changes_grow = rc == store_provider::ENOMEM && op == store_provider::NS_CHANGES;
+        let changes_grow = rc == answer::NO_MEMORY && op == store_provider::NS_CHANGES;
         if rc < 0
             && !changes_grow
             && !matches!(
                 rc,
-                store_provider::ENXIO
-                    | store_provider::EEXIST
-                    | store_provider::EAGAIN
-                    | store_provider::EINPROGRESS
-                    | store_provider::ENOSYS
+                answer::NOT_FOUND
+                    | answer::EXISTS
+                    | answer::RETRY
+                    | answer::IN_PROGRESS
+                    | answer::UNKNOWN_OP
             )
         {
             worker.prov.m_refused = worker.prov.m_refused.wrapping_add(1);
@@ -4919,10 +4934,6 @@ pub extern "C" fn module_provider_dispatch(
 }
 
 // ── Module ABI ────────────────────────────────────────────────────────
-
-#[no_mangle]
-#[link_section = ".text.module_init"]
-pub extern "C" fn module_init(_syscalls: *const c_void) {}
 
 #[no_mangle]
 #[link_section = ".text.module_new"]
@@ -5628,7 +5639,7 @@ unsafe fn emit_effective_config_gauges(
 
 /// One bounded disk-provider storage action per step (disk mode only):
 ///
-/// - `RECOVERING`: attempt `DiskStore::recover()`. E_AGAIN-patient —
+/// - `RECOVERING`: attempt `DiskStore::recover()`. answer::RETRY-patient —
 ///   while the FS provider is still initialising the attempt repeats
 ///   next step (the WAL's wait idiom); any hard fault QUARANTINES the
 ///   store (fail closed — never serve over a store that failed
@@ -5668,7 +5679,7 @@ unsafe fn disk_maintenance(worker: &mut WorkerState) {
                         Err(_) => {
                             worker.disk_degraded_steps =
                                 worker.disk_degraded_steps.saturating_add(1);
-                            log_disk_errno(worker, b"[kvw] disk QUARANTINE prepare errno=");
+                            log_disk_answer(worker, b"[kvw] disk QUARANTINE prepare answer=");
                             worker.disk_phase = DISK_PHASE_QUARANTINED;
                             return;
                         }
@@ -5730,7 +5741,7 @@ unsafe fn disk_maintenance(worker: &mut WorkerState) {
                 worker.disk_io_waits = worker.disk_io_waits.wrapping_add(1);
                 worker.disk_degraded_steps = worker.disk_degraded_steps.saturating_add(1);
             } else {
-                log_disk_errno(worker, b"[kvw] disk QUARANTINE recover errno=");
+                log_disk_answer(worker, b"[kvw] disk QUARANTINE recover answer=");
                 worker.disk_phase = DISK_PHASE_QUARANTINED;
             }
         }
@@ -5877,7 +5888,7 @@ unsafe fn disk_maintenance(worker: &mut WorkerState) {
                         worker.disk_degraded_steps = worker.disk_degraded_steps.saturating_add(1);
                         worker.disk_hard_faults = worker.disk_hard_faults.saturating_add(1);
                         if worker.disk_hard_faults >= DISK_HARD_FAULT_BUDGET {
-                            log_disk_errno(worker, b"[kvw] disk QUARANTINE compact errno=");
+                            log_disk_answer(worker, b"[kvw] disk QUARANTINE compact answer=");
                             worker.disk_phase = DISK_PHASE_QUARANTINED;
                         }
                     }
@@ -6041,7 +6052,7 @@ unsafe fn disk_maintenance(worker: &mut WorkerState) {
                         worker.disk_degraded_steps = worker.disk_degraded_steps.saturating_add(1);
                         worker.disk_hard_faults = worker.disk_hard_faults.saturating_add(1);
                         if worker.disk_hard_faults >= DISK_HARD_FAULT_BUDGET {
-                            log_disk_errno(worker, b"[kvw] disk QUARANTINE flush errno=");
+                            log_disk_answer(worker, b"[kvw] disk QUARANTINE flush answer=");
                             worker.disk_phase = DISK_PHASE_QUARANTINED;
                         }
                     }
@@ -6216,11 +6227,11 @@ unsafe fn disk_observe(worker: &mut WorkerState) {
                 u64::from(worker.disk_phase),
                 u64::from(worker.disk_degraded_steps),
                 u64::from(worker.disk_hard_faults),
-                // Metrics are unsigned and every errno here is <= 0, so
+                // Metrics are unsigned and every answer here is <= 0, so
                 // the magnitude is emitted and the sign is implied.
-                // 0 = none, 11 = E_AGAIN, 2 = ENOENT, 5 = EIO,
-                // 28 = ENOSPC, 38 = ENOSYS.
-                errno_magnitude(worker.fs_storage.last_errno()),
+                // 0 = none, 11 = answer::RETRY, 2 = NOT_FOUND, 5 = IO_FAILED,
+                // 28 = NO_SPACE, 38 = UNKNOWN_OP.
+                answer_magnitude(worker.fs_storage.last_answer()),
                 u64::from(worker.disk_state.mem_count),
                 u64::from(worker.disk_state.run_count),
             ],
@@ -6270,7 +6281,9 @@ unsafe fn disk_observe(worker: &mut WorkerState) {
     }
     worker.disk_heartbeat_ms = now;
     // ph=phase fw=flush_wanted ca=compact_active deg=degraded_steps
-    // hard=hard_faults errno=last_errno mem=memtable runs=run_files
+    // hard=hard_faults answer=last_answer fault=last_fault (LocalFault as u8:
+    // 0 none, 1 list overflow, 2 fence lost, 3 past seek range)
+    // mem=memtable runs=run_files
     // fa/fc/ff/fb=flush attempts/completions/failures/backpressure
     let mut buf = [0u8; 448];
     // `ss`/`rp` are the EFFECTIVE params — repeated on
@@ -6290,8 +6303,10 @@ unsafe fn disk_observe(worker: &mut WorkerState) {
     n = write_dec(&mut buf, n, u64::from(worker.disk_degraded_steps));
     n = write_prefix(&mut buf, n, b" hard=");
     n = write_dec(&mut buf, n, u64::from(worker.disk_hard_faults));
-    n = write_prefix(&mut buf, n, b" errno=");
-    n = write_signed(&mut buf, n, worker.fs_storage.last_errno());
+    n = write_prefix(&mut buf, n, b" answer=");
+    n = write_signed(&mut buf, n, worker.fs_storage.last_answer());
+    n = write_prefix(&mut buf, n, b" fault=");
+    n = write_dec(&mut buf, n, u64::from(worker.fs_storage.last_fault() as u8));
     n = write_prefix(&mut buf, n, b" mem=");
     n = write_dec(&mut buf, n, u64::from(worker.disk_state.mem_count));
     n = write_prefix(&mut buf, n, b" runs=");
@@ -6374,11 +6389,14 @@ unsafe fn disk_observe(worker: &mut WorkerState) {
     n = write_prefix(&mut buf, n, b" hr=");
     n = write_dec(&mut buf, n, worker.m_scan_hold_refusals);
     //   rr   = the recover step refused at (0 = recovered; DiskState docs)
-    //   qe   = the FS errno at the last quarantine-class refusal logged
+    //   qe   = the FS answer at the last quarantine-class refusal logged
+    //   qf   = the run storage's own fault there (as `fault=` above)
     n = write_prefix(&mut buf, n, b" rr=");
     n = write_dec(&mut buf, n, u64::from(worker.disk_state.recover_refusal));
     n = write_prefix(&mut buf, n, b" qe=");
-    n = write_signed(&mut buf, n, worker.disk_quarantine_errno);
+    n = write_signed(&mut buf, n, worker.disk_quarantine_answer);
+    n = write_prefix(&mut buf, n, b" qf=");
+    n = write_dec(&mut buf, n, u64::from(worker.disk_quarantine_fault));
     //   rm/rl/rf = recovery: the run a manifest named but the listing
     //   lacked, runs listed, fallbacks to the other manifest slot
     n = write_prefix(&mut buf, n, b" rm=");
@@ -6426,8 +6444,8 @@ unsafe fn disk_observe(worker: &mut WorkerState) {
     dev_log(sys, DISK_LOG_LEVEL, buf.as_ptr(), n);
 }
 
-/// Magnitude of a (non-positive) errno for unsigned metric transport.
-fn errno_magnitude(e: i32) -> u64 {
+/// Magnitude of a (non-positive) answer for unsigned metric transport.
+fn answer_magnitude(e: i32) -> u64 {
     if e < 0 {
         (-(e as i64)) as u64
     } else {
@@ -6498,7 +6516,7 @@ fn write_dec(buf: &mut [u8], at: usize, v: u64) -> usize {
     n
 }
 
-/// Append a possibly-negative errno in decimal; returns the new length.
+/// Append a possibly-negative answer in decimal; returns the new length.
 fn write_signed(buf: &mut [u8], at: usize, v: i32) -> usize {
     let mut n = at;
     let mag = if v < 0 {
@@ -6513,8 +6531,6 @@ fn write_signed(buf: &mut [u8], at: usize, v: i32) -> usize {
     write_dec(buf, n, mag)
 }
 
-/// Log a static prefix plus the storage backend's last raw errno
-/// (decimal, possibly negative) — quarantine diagnostics.
 /// Monotonic MICROseconds, or 0 when the syscall table is unset. The
 /// drain budget needs sub-millisecond resolution — at ms granularity a
 /// 1500 us bound is unmeasurable.
@@ -6543,16 +6559,22 @@ unsafe fn log_line(worker: &WorkerState, buf: &[u8], n: usize) {
     dev_log(&*worker.syscalls, DISK_LOG_LEVEL, buf.as_ptr(), n);
 }
 
-unsafe fn log_disk_errno(worker: &mut WorkerState, prefix: &[u8]) {
-    // Kept for the heartbeat (`qe=`): the line itself is emitted once,
-    // at boot, before a rig's capture attaches.
-    worker.disk_quarantine_errno = worker.fs_storage.last_errno();
+/// Log a static prefix plus the storage backend's last answer (decimal,
+/// possibly negative) and its own fault (` fault=`, `LocalFault as u8`) —
+/// quarantine diagnostics.
+unsafe fn log_disk_answer(worker: &mut WorkerState, prefix: &[u8]) {
+    // Kept for the heartbeat (`qe=`/`qf=`): the line itself is emitted
+    // once, at boot, before a rig's capture attaches.
+    worker.disk_quarantine_answer = worker.fs_storage.last_answer();
+    worker.disk_quarantine_fault = worker.fs_storage.last_fault() as u8;
     if worker.syscalls.is_null() {
         return;
     }
-    let mut buf = [0u8; 96];
+    let mut buf = [0u8; 160];
     let mut n = write_prefix(&mut buf, 0, prefix);
-    n = write_signed(&mut buf, n, worker.fs_storage.last_errno());
+    n = write_signed(&mut buf, n, worker.disk_quarantine_answer);
+    n = write_prefix(&mut buf, n, b" fault=");
+    n = write_dec(&mut buf, n, u64::from(worker.disk_quarantine_fault));
     dev_log(&*worker.syscalls, DISK_LOG_LEVEL, buf.as_ptr(), n);
 }
 

@@ -17,10 +17,6 @@
 //!     `decision`: 0 = deny, 1 = allow.
 
 #![no_std]
-#![allow(
-    dead_code,
-    reason = "dead_code: mounts shared cores from modules/common whole and uses a subset of each"
-)]
 
 use core::ffi::c_void;
 
@@ -30,22 +26,22 @@ use fluxor_abi as abi;
 use fluxor_rt::*;
 
 #[path = "../../common/types.rs"]
-mod types;
+pub mod types;
 
 #[path = "../../common/wire.rs"]
-mod wire;
+pub mod wire;
 
 use wire::{MSG_AUTH_DECISION, MSG_AUTH_REQUEST};
 
 #[path = "../../common/auth_table.rs"]
-mod auth_table;
+pub mod auth_table;
 use auth_table::{decide, AuthTable};
 
 #[path = "../../common/telemetry.rs"]
-mod telemetry;
+pub mod telemetry;
 
 #[path = "../../common/envelope.rs"]
-mod envelope;
+pub mod envelope;
 use envelope::{read_envelope, Inbox, ENVELOPE_HDR};
 
 #[repr(C)]
@@ -100,10 +96,6 @@ unsafe fn write_envelope(sys: &SyscallTable, chan: i32, mt: u8, body: &[u8]) -> 
 }
 
 fluxor_rt::module_facts! { state: AuthState }
-
-#[no_mangle]
-#[link_section = ".text.module_init"]
-pub extern "C" fn module_init(_syscalls: *const c_void) {}
 
 #[no_mangle]
 #[link_section = ".text.module_new"]

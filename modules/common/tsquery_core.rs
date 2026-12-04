@@ -31,11 +31,6 @@
 //! consumer sizes its buffers against; the shipped anchor enforces its own
 //! (smaller) live caps at series-resolution time.
 
-#![allow(
-    dead_code,
-    reason = "shared via #[path] into the PIC anchor module and host tests; each consumer uses a subset of the surface"
-)]
-
 // ── Bounds ────────────────────────────────────────────────────────────
 //
 // Fixed caps make evaluation bounded work per call. They are generous for

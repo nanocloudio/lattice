@@ -32,14 +32,10 @@
 
 #![no_std]
 #![allow(
-    dead_code,
-    reason = "dead_code: mounts shared cores from modules/common whole and uses a subset of each"
-)]
-#![allow(
     clippy::not_unsafe_ptr_arg_deref,
-    clippy::too_many_arguments,
-    clippy::duplicate_mod,
-    reason = "fluxor module ABI: raw-pointer entry points are the contract, ABI fns carry a fixed arity, and the PIC build #[path]-remounts shared common code"
+    reason = "compaction_coordinator's module_new and module_step dereference the state, \
+              params and syscall-table pointers the runtime hands them; their validity is the \
+              module ABI's contract, which also fixes their signatures"
 )]
 use core::ffi::c_void;
 
@@ -49,10 +45,10 @@ use fluxor_abi as abi;
 use fluxor_rt::*;
 
 #[path = "../../common/types.rs"]
-mod types;
+pub mod types;
 
 #[path = "../../common/wire.rs"]
-mod wire;
+pub mod wire;
 
 use wire::{
     LATTICE_RECORD_TAG, MSG_CLIENT_PROPOSAL, MSG_COMPACTION_FLOOR, MSG_GC_FLOOR_COMMITTED,
@@ -60,7 +56,7 @@ use wire::{
 };
 
 #[path = "../../common/compaction_floor.rs"]
-mod compaction_floor;
+pub mod compaction_floor;
 use compaction_floor::{
     apply, ClaimTable, CompactionTable, FloorBlocked, GcFloorRecord, RetentionClaim,
     CLAIM_SOURCE_OPERATOR, DEFAULT_REQUIRED_SOURCES, GC_CLAIM_WIRE_LEN, GC_FLOOR_WIRE_LEN,
@@ -70,14 +66,14 @@ use compaction_floor::{
 // the high water this module clamps against. `mvcc.rs` is the authority
 // for that layout; decoding it anywhere else would fork the format.
 #[path = "../../common/mvcc.rs"]
-mod mvcc;
+pub mod mvcc;
 use mvcc::{TimestampLease, LEASE_WIRE_LEN, MSG_TS_LEASE};
 
 #[path = "../../common/telemetry.rs"]
-mod telemetry;
+pub mod telemetry;
 
 #[path = "../../common/envelope.rs"]
-mod envelope;
+pub mod envelope;
 use envelope::{read_envelope, Inbox, ENVELOPE_HDR};
 
 /// Steps between GC-floor evaluations. The floor is a slow control
@@ -220,10 +216,6 @@ unsafe fn write_envelope(sys: &SyscallTable, chan: i32, mt: u8, body: &[u8]) -> 
 }
 
 fluxor_rt::module_facts! { state: CompState }
-
-#[no_mangle]
-#[link_section = ".text.module_init"]
-pub extern "C" fn module_init(_syscalls: *const c_void) {}
 
 #[no_mangle]
 #[link_section = ".text.module_new"]

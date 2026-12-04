@@ -12,10 +12,6 @@
 //!   out MSG_QUOTA_DISCONNECT `[conn_id:u8][reason:u8]`
 
 #![no_std]
-#![allow(
-    dead_code,
-    reason = "dead_code: mounts shared cores from modules/common whole and uses a subset of each"
-)]
 
 use core::ffi::c_void;
 
@@ -25,10 +21,10 @@ use fluxor_abi as abi;
 use fluxor_rt::*;
 
 #[path = "../../common/types.rs"]
-mod types;
+pub mod types;
 
 #[path = "../../common/wire.rs"]
-mod wire;
+pub mod wire;
 
 use wire::{MSG_QUOTA_DISCONNECT, MSG_QUOTA_THROTTLE};
 
@@ -38,14 +34,14 @@ const THROTTLE_REASON_RATE: u8 = 1;
 const DISCONNECT_REASON_NOISY: u8 = 1;
 
 #[path = "../../common/quota_bucket.rs"]
-mod quota_bucket;
+pub mod quota_bucket;
 use quota_bucket::{consume, refill_all, QuotaTable};
 
 #[path = "../../common/telemetry.rs"]
-mod telemetry;
+pub mod telemetry;
 
 #[path = "../../common/envelope.rs"]
-mod envelope;
+pub mod envelope;
 use envelope::{read_envelope, Inbox, ENVELOPE_HDR};
 
 #[repr(C)]
@@ -97,10 +93,6 @@ unsafe fn write_envelope(sys: &SyscallTable, chan: i32, mt: u8, body: &[u8]) -> 
 }
 
 fluxor_rt::module_facts! { state: QuotaState }
-
-#[no_mangle]
-#[link_section = ".text.module_init"]
-pub extern "C" fn module_init(_syscalls: *const c_void) {}
 
 #[no_mangle]
 #[link_section = ".text.module_new"]

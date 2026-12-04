@@ -43,15 +43,10 @@
 
 #![no_std]
 #![allow(
-    dead_code,
-    unreachable_patterns,
-    reason = "dead_code: mounts shared cores from modules/common whole and uses a subset of each; unreachable_patterns: defensive `_ =>` arms are intentional so a new variant cannot silently bypass the error path"
-)]
-#![allow(
     clippy::not_unsafe_ptr_arg_deref,
-    clippy::too_many_arguments,
-    clippy::duplicate_mod,
-    reason = "fluxor module ABI: raw-pointer entry points are the contract, ABI fns carry a fixed arity, and the PIC build #[path]-remounts shared common code"
+    reason = "pg_edge_anchor's module_new and module_step dereference the state, params and \
+              syscall-table pointers the runtime hands them; their validity is the module \
+              ABI's contract, which also fixes their signatures"
 )]
 use core::ffi::c_void;
 
@@ -61,20 +56,20 @@ use fluxor_abi as abi;
 use fluxor_rt::*;
 
 #[path = "../../common/wire.rs"]
-mod wire;
+pub mod wire;
 
 // Only `pg_server_codec` is mounted: it mounts `sql_exec`, which mounts
 // `sql_core` and `relational`, so this module sees exactly one of each.
 #[path = "../../common/pg_server_codec.rs"]
-mod pg;
+pub mod pg;
 
 #[path = "../../common/telemetry.rs"]
-mod telemetry;
+pub mod telemetry;
 
 #[path = "../../common/envelope.rs"]
-mod envelope;
+pub mod envelope;
 #[path = "../../common/secret_param.rs"]
-mod secret_param;
+pub mod secret_param;
 use envelope::{read_envelope, Inbox, ENVELOPE_HDR};
 
 use abi::contracts::net::net_proto::{
@@ -381,7 +376,7 @@ fn feed_startup(anchor: &mut AnchorState, idx: usize) -> usize {
     buf[..n].copy_from_slice(&anchor.slots[idx].recv[..n]);
 
     match pg::parse_startup(&buf[..n]) {
-        Err(()) => {
+        Err(pg::Malformed) => {
             anchor.slots[idx].state = S_CLOSING;
             n
         }
@@ -496,7 +491,7 @@ fn feed_ready(anchor: &mut AnchorState, idx: usize) -> usize {
     buf[..n].copy_from_slice(&anchor.slots[idx].recv[..n]);
 
     let (msg_kind, used, payload_at, payload_len) = match pg::parse_frontend(&buf[..n]) {
-        Err(()) => {
+        Err(pg::Malformed) => {
             anchor.slots[idx].state = S_CLOSING;
             return n;
         }
@@ -549,7 +544,7 @@ fn feed_password(anchor: &mut AnchorState, idx: usize) -> usize {
     let n = anchor.slots[idx].recv_len;
     buf[..n].copy_from_slice(&anchor.slots[idx].recv[..n]);
     let (kind, payload_len, used) = match pg::parse_frontend(&buf[..n]) {
-        Err(()) => {
+        Err(pg::Malformed) => {
             anchor.slots[idx].state = S_CLOSING;
             return n;
         }
@@ -1059,10 +1054,6 @@ fluxor_rt::module_facts! {
     state: AnchorState,
     records: [in 0 NET_IN_ACCEPTS_RECORD = SCRATCH_BUF, out 0 NET_OUT_MAX_RECORD = NET_FRAME_HDR + CONN_ID_LEN + NET_CHUNK],
 }
-
-#[no_mangle]
-#[link_section = ".text.module_init"]
-pub extern "C" fn module_init(_syscalls: *const c_void) {}
 
 #[no_mangle]
 #[link_section = ".text.module_new"]

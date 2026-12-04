@@ -19,10 +19,6 @@
 //! machine consume Raft-committed entries unchanged.
 
 #![no_std]
-#![allow(
-    dead_code,
-    reason = "dead_code: mounts shared cores from modules/common whole and uses a subset of each"
-)]
 
 use core::ffi::c_void;
 
@@ -32,17 +28,17 @@ use fluxor_abi as abi;
 use fluxor_rt::*;
 
 #[path = "../../common/types.rs"]
-mod types;
+pub mod types;
 
 #[path = "../../common/wire.rs"]
-mod wire;
+pub mod wire;
 
 #[path = "../../common/envelope.rs"]
-mod envelope;
+pub mod envelope;
 use envelope::{read_envelope, Inbox, ENVELOPE_HDR};
 
 #[path = "../../common/telemetry.rs"]
-mod telemetry;
+pub mod telemetry;
 
 use wire::{
     LATTICE_ENTRY_TAG, LATTICE_RECORD_TAG, MSG_APP_APPLIED_POS, MSG_KV_COMMAND, MSG_LEASE_TICK,
@@ -266,10 +262,6 @@ unsafe fn flush_pending(s: &mut BridgeState) -> bool {
 }
 
 fluxor_rt::module_facts! { state: BridgeState }
-
-#[no_mangle]
-#[link_section = ".text.module_init"]
-pub extern "C" fn module_init(_syscalls: *const c_void) {}
 
 #[no_mangle]
 #[link_section = ".text.module_new"]

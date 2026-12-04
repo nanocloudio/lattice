@@ -41,13 +41,8 @@
 //!    `RetryClass::IndeterminateDelivery` — the client re-presents its
 //!    idempotency identity rather than guessing.
 
-#![allow(
-    dead_code,
-    reason = "shared via #[path] into the coordinator module and host tests; each consumer uses a subset"
-)]
-
 #[path = "txn.rs"]
-mod txn;
+pub mod txn;
 
 pub use txn::{
     may_commit, ObservedParticipant, Participant, TransactionRecord, TxnError, TxnOutcome,

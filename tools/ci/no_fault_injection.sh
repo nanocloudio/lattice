@@ -3,7 +3,7 @@
 # `fault_busy_reaches_store`, `fault_log_hold_steps` (kv_state_worker_store)
 # and `fault_slow_write_ms`/`fault_slow_write_every` (every state worker;
 # docs/architecture/limit_register.md "Test-only fault injection") make the
-# store answer reads EAGAIN, hold its writes' log records, or keep its
+# store answer reads RETRY, hold its writes' log records, or keep its
 # writes waiting as a slow device, on purpose. A graph config outside tests/
 # that sets any of them — copied from a test, or left in after a debugging
 # session — fails CI here rather than slowing a deployment's reads and

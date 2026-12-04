@@ -17,11 +17,6 @@
 //! not these constants. Numeric ids and payload field orders may change
 //! without notice.
 
-#![allow(
-    dead_code,
-    reason = "shared via #[path] into multiple modules; each consumer uses a subset of the surface so single-module rustc invocations see unused items"
-)]
-
 // ── Envelope header ────────────────────────────────────────────────────
 
 /// 3-byte envelope header: `[msg_type:u8][len:u16 LE]`. Total wire

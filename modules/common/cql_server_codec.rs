@@ -16,11 +16,6 @@
 //! differential: requests built with the client side, parsed with
 //! this one.
 
-#![allow(
-    dead_code,
-    reason = "shared via #[path] into the anchor module and host tests; each consumer uses a subset"
-)]
-
 #[path = "cql_core.rs"]
 pub mod cql_core;
 
@@ -113,24 +108,29 @@ pub fn result_void(stream: i16, out: &mut [u8]) -> Option<usize> {
     frame_response(cql_op::RESULT, stream, &body, out)
 }
 
+/// A QUERY body or CQL text this codec does not take: malformed, or
+/// outside the subset it serves. The anchor answers it with a CQL error.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Refused;
+
 /// The QUERY body: `[long string cql][consistency:u16][flags:u8]…`.
 /// Only the text matters to this capability; parameters/paging flags
 /// refuse (named — a silently ignored page size returns wrong pages).
-pub fn parse_query(body: &[u8]) -> Result<&[u8], ()> {
+pub fn parse_query(body: &[u8]) -> Result<&[u8], Refused> {
     if body.len() < 4 {
-        return Err(());
+        return Err(Refused);
     }
-    let n = i32::from_be_bytes(body[0..4].try_into().map_err(|_| ())?) as usize;
-    let text = body.get(4..4 + n).ok_or(())?;
+    let n = i32::from_be_bytes(body[0..4].try_into().map_err(|_| Refused)?) as usize;
+    let text = body.get(4..4 + n).ok_or(Refused)?;
     let rest = &body[4 + n..];
     if rest.len() < 3 {
-        return Err(());
+        return Err(Refused);
     }
     let flags = rest[2];
     // 0x01 values, 0x04 page size, 0x08 paging state, 0x10 serial
     // consistency: all unsupported in this slice — refuse, never drop.
     if flags & 0x1D != 0 {
-        return Err(());
+        return Err(Refused);
     }
     Ok(text)
 }
@@ -144,6 +144,8 @@ pub struct RowsResult<'a> {
     rows: u32,
     row_count_at: usize,
     columns: u16,
+    /// Values pushed for the row being built.
+    row_values: u16,
 }
 
 impl<'a> RowsResult<'a> {
@@ -177,24 +179,38 @@ impl<'a> RowsResult<'a> {
             rows: 0,
             row_count_at,
             columns: columns.len() as u16,
+            row_values: 0,
         })
     }
 
     /// One value of the current row: `Some(bytes)` or `None` (null,
-    /// encoded as length -1).
+    /// encoded as length -1). `None` back when the row already holds
+    /// one value per column, or the body is full.
     pub fn value(&mut self, v: Option<&[u8]>) -> Option<()> {
+        if self.row_values >= self.columns {
+            return None;
+        }
         match v {
             Some(b) => {
                 put(self.out, &mut self.pos, &(b.len() as i32).to_be_bytes())?;
-                put(self.out, &mut self.pos, b)
+                put(self.out, &mut self.pos, b)?;
             }
-            None => put(self.out, &mut self.pos, &(-1i32).to_be_bytes()),
+            None => put(self.out, &mut self.pos, &(-1i32).to_be_bytes())?,
         }
+        self.row_values += 1;
+        Some(())
     }
 
-    /// Mark one row complete (values must have been pushed).
-    pub fn end_row(&mut self) {
+    /// Mark one row complete. `None` back, and the row not counted,
+    /// unless it holds exactly one value per column: a short row would
+    /// shift every later cell into the wrong column.
+    pub fn end_row(&mut self) -> Option<()> {
+        if self.row_values != self.columns {
+            return None;
+        }
+        self.row_values = 0;
         self.rows += 1;
+        Some(())
     }
 
     /// Patch the row count and return the body length.
@@ -328,7 +344,7 @@ impl<'a> Lexer<'a> {
     fn new(s: &'a [u8]) -> Self {
         Self { s, at: 0 }
     }
-    fn next(&mut self) -> Result<Option<Tok<'a>>, ()> {
+    fn next(&mut self) -> Result<Option<Tok<'a>>, Refused> {
         while self.at < self.s.len() && self.s[self.at].is_ascii_whitespace() {
             self.at += 1;
         }
@@ -343,7 +359,7 @@ impl<'a> Lexer<'a> {
                 i += 1;
             }
             if i >= self.s.len() {
-                return Err(()); // unterminated
+                return Err(Refused); // unterminated
             }
             self.at = i + 1;
             return Ok(Some(Tok::Str(&self.s[start..i])));
@@ -361,9 +377,9 @@ impl<'a> Lexer<'a> {
             for &d in &self.s[if neg { start + 1 } else { start }..self.at] {
                 v = v
                     .checked_mul(10)
-                    .ok_or(())?
+                    .ok_or(Refused)?
                     .checked_add((d - b'0') as i64)
-                    .ok_or(())?;
+                    .ok_or(Refused)?;
             }
             return Ok(Some(Tok::Int(if neg { -v } else { v })));
         }
@@ -380,24 +396,24 @@ impl<'a> Lexer<'a> {
             self.at += 1;
             return Ok(Some(Tok::Punct(c)));
         }
-        Err(())
+        Err(Refused)
     }
-    fn expect_word(&mut self, kw: &[u8]) -> Result<(), ()> {
+    fn expect_word(&mut self, kw: &[u8]) -> Result<(), Refused> {
         match self.next()? {
             Some(Tok::Word(w)) if eq_kw(w, kw) => Ok(()),
-            _ => Err(()),
+            _ => Err(Refused),
         }
     }
-    fn expect_punct(&mut self, p: u8) -> Result<(), ()> {
+    fn expect_punct(&mut self, p: u8) -> Result<(), Refused> {
         match self.next()? {
             Some(Tok::Punct(c)) if c == p => Ok(()),
-            _ => Err(()),
+            _ => Err(Refused),
         }
     }
-    fn word(&mut self) -> Result<&'a [u8], ()> {
+    fn word(&mut self) -> Result<&'a [u8], Refused> {
         match self.next()? {
             Some(Tok::Word(w)) if w.len() <= CQL_NAME_MAX => Ok(w),
-            _ => Err(()),
+            _ => Err(Refused),
         }
     }
 }
@@ -406,7 +422,7 @@ fn eq_kw(a: &[u8], b: &[u8]) -> bool {
     a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.to_ascii_lowercase() == *y)
 }
 
-fn cql_type(w: &[u8]) -> Result<LogicalType, ()> {
+fn cql_type(w: &[u8]) -> Result<LogicalType, Refused> {
     if eq_kw(w, b"int") {
         Ok(LogicalType::Int)
     } else if eq_kw(w, b"bigint") {
@@ -420,22 +436,22 @@ fn cql_type(w: &[u8]) -> Result<LogicalType, ()> {
     } else if eq_kw(w, b"double") {
         Ok(LogicalType::Double)
     } else {
-        Err(()) // counter, uuid, collections…: named refusals
+        Err(Refused) // counter, uuid, collections…: named refusals
     }
 }
 
-fn literal<'a>(t: Option<Tok<'a>>) -> Result<CqlLit<'a>, ()> {
+fn literal<'a>(t: Option<Tok<'a>>) -> Result<CqlLit<'a>, Refused> {
     match t {
         Some(Tok::Int(v)) => Ok(CqlLit::Int(v)),
         Some(Tok::Str(s)) => Ok(CqlLit::Str(s)),
         Some(Tok::Word(w)) if eq_kw(w, b"true") => Ok(CqlLit::Bool(true)),
         Some(Tok::Word(w)) if eq_kw(w, b"false") => Ok(CqlLit::Bool(false)),
-        _ => Err(()),
+        _ => Err(Refused),
     }
 }
 
 /// Parse one CQL statement of the supported subset.
-pub fn parse_cql(text: &[u8]) -> Result<CqlStatement<'_>, ()> {
+pub fn parse_cql(text: &[u8]) -> Result<CqlStatement<'_>, Refused> {
     let mut lx = Lexer::new(text);
     match lx.next()? {
         Some(Tok::Word(w)) if eq_kw(w, b"create") => {
@@ -457,7 +473,7 @@ pub fn parse_cql(text: &[u8]) -> Result<CqlStatement<'_>, ()> {
                         lx.expect_word(b"key")?;
                         lx.expect_punct(b'(')?;
                         if c.pk != usize::MAX {
-                            return Err(());
+                            return Err(Refused);
                         }
                         // First key column is the partition key; the rest are
                         // clustering columns, in declared order.
@@ -467,14 +483,14 @@ pub fn parse_cql(text: &[u8]) -> Result<CqlStatement<'_>, ()> {
                             let Some(i) =
                                 c.cols[..c.col_count].iter().position(|(n, _)| *n == name)
                             else {
-                                return Err(());
+                                return Err(Refused);
                             };
                             if first {
                                 c.pk = i;
                                 first = false;
                             } else {
                                 if c.clustering_count >= CQL_MAX_CLUSTERING {
-                                    return Err(());
+                                    return Err(Refused);
                                 }
                                 c.clustering[c.clustering_count] = i;
                                 c.clustering_count += 1;
@@ -482,18 +498,18 @@ pub fn parse_cql(text: &[u8]) -> Result<CqlStatement<'_>, ()> {
                             match lx.next()? {
                                 Some(Tok::Punct(b',')) => continue,
                                 Some(Tok::Punct(b')')) => break,
-                                _ => return Err(()),
+                                _ => return Err(Refused),
                             }
                         }
                         match lx.next()? {
                             Some(Tok::Punct(b')')) => break,
                             Some(Tok::Punct(b',')) => continue,
-                            _ => return Err(()),
+                            _ => return Err(Refused),
                         }
                     }
                     Some(Tok::Word(name)) => {
                         if c.col_count >= CQL_MAX_COLS || name.len() > CQL_NAME_MAX {
-                            return Err(());
+                            return Err(Refused);
                         }
                         let ty = cql_type(lx.word()?)?;
                         c.cols[c.col_count] = (name, ty);
@@ -503,26 +519,26 @@ pub fn parse_cql(text: &[u8]) -> Result<CqlStatement<'_>, ()> {
                             Some(Tok::Word(w)) if eq_kw(w, b"primary") => {
                                 lx.expect_word(b"key")?;
                                 if c.pk != usize::MAX {
-                                    return Err(());
+                                    return Err(Refused);
                                 }
                                 c.pk = c.col_count - 1;
                                 match lx.next()? {
                                     Some(Tok::Punct(b')')) => break,
                                     Some(Tok::Punct(b',')) => continue,
-                                    _ => return Err(()),
+                                    _ => return Err(Refused),
                                 }
                             }
                             Some(Tok::Punct(b')')) => break,
                             Some(Tok::Punct(b',')) => continue,
-                            _ => return Err(()),
+                            _ => return Err(Refused),
                         }
                     }
-                    _ => return Err(()),
+                    _ => return Err(Refused),
                 }
             }
             end(&mut lx)?;
             if c.pk == usize::MAX || c.col_count == 0 {
-                return Err(());
+                return Err(Refused);
             }
             Ok(CqlStatement::Create(c))
         }
@@ -539,14 +555,14 @@ pub fn parse_cql(text: &[u8]) -> Result<CqlStatement<'_>, ()> {
             loop {
                 let name = lx.word()?;
                 if ins.count >= CQL_MAX_COLS {
-                    return Err(());
+                    return Err(Refused);
                 }
                 ins.cols[ins.count] = name;
                 ins.count += 1;
                 match lx.next()? {
                     Some(Tok::Punct(b',')) => continue,
                     Some(Tok::Punct(b')')) => break,
-                    _ => return Err(()),
+                    _ => return Err(Refused),
                 }
             }
             lx.expect_word(b"values")?;
@@ -557,7 +573,7 @@ pub fn parse_cql(text: &[u8]) -> Result<CqlStatement<'_>, ()> {
                 match sep {
                     Some(Tok::Punct(b',')) if i + 1 < ins.count => {}
                     Some(Tok::Punct(b')')) if i + 1 == ins.count => {}
-                    _ => return Err(()),
+                    _ => return Err(Refused),
                 }
             }
             end(&mut lx)?;
@@ -583,17 +599,17 @@ pub fn parse_cql(text: &[u8]) -> Result<CqlStatement<'_>, ()> {
                         match lx.next()? {
                             Some(Tok::Punct(b',')) => {
                                 if sel.col_count >= CQL_MAX_COLS {
-                                    return Err(());
+                                    return Err(Refused);
                                 }
                                 sel.cols[sel.col_count] = lx.word()?;
                                 sel.col_count += 1;
                             }
                             Some(Tok::Word(w)) if eq_kw(w, b"from") => break,
-                            _ => return Err(()),
+                            _ => return Err(Refused),
                         }
                     }
                 }
-                _ => return Err(()),
+                _ => return Err(Refused),
             }
             sel.table = lx.word()?;
             match lx.next()? {
@@ -608,7 +624,7 @@ pub fn parse_cql(text: &[u8]) -> Result<CqlStatement<'_>, ()> {
                     sel.where_ck = ck;
                     sel.where_ck_count = ckn;
                 }
-                _ => return Err(()),
+                _ => return Err(Refused),
             }
             Ok(CqlStatement::Select(sel))
         }
@@ -620,7 +636,7 @@ pub fn parse_cql(text: &[u8]) -> Result<CqlStatement<'_>, ()> {
             let mut count = 0usize;
             loop {
                 if count >= CQL_MAX_COLS {
-                    return Err(());
+                    return Err(Refused);
                 }
                 cols[count] = lx.word()?;
                 lx.expect_punct(b'=')?;
@@ -629,7 +645,7 @@ pub fn parse_cql(text: &[u8]) -> Result<CqlStatement<'_>, ()> {
                 match lx.next()? {
                     Some(Tok::Punct(b',')) => continue,
                     Some(Tok::Word(w)) if eq_kw(w, b"where") => break,
-                    _ => return Err(()),
+                    _ => return Err(Refused),
                 }
             }
             let col = lx.word()?;
@@ -661,7 +677,7 @@ pub fn parse_cql(text: &[u8]) -> Result<CqlStatement<'_>, ()> {
                 where_ck_count,
             }))
         }
-        _ => Err(()),
+        _ => Err(Refused),
     }
 }
 
@@ -673,7 +689,7 @@ pub fn parse_cql(text: &[u8]) -> Result<CqlStatement<'_>, ()> {
 )]
 fn where_and_chain<'a>(
     lx: &mut Lexer<'a>,
-) -> Result<([(&'a [u8], CqlLit<'a>); CQL_MAX_CLUSTERING], usize), ()> {
+) -> Result<([(&'a [u8], CqlLit<'a>); CQL_MAX_CLUSTERING], usize), Refused> {
     let mut ck = [(b"".as_slice(), CqlLit::Int(0)); CQL_MAX_CLUSTERING];
     let mut n = 0usize;
     loop {
@@ -685,7 +701,7 @@ fn where_and_chain<'a>(
             }
             Some(Tok::Word(w)) if eq_kw(w, b"and") => {
                 if n >= CQL_MAX_CLUSTERING {
-                    return Err(());
+                    return Err(Refused);
                 }
                 let col = lx.word()?;
                 lx.expect_punct(b'=')?;
@@ -693,23 +709,23 @@ fn where_and_chain<'a>(
                 ck[n] = (col, lit);
                 n += 1;
             }
-            _ => return Err(()),
+            _ => return Err(Refused),
         }
     }
 }
 
-fn end(lx: &mut Lexer<'_>) -> Result<(), ()> {
+fn end(lx: &mut Lexer<'_>) -> Result<(), Refused> {
     match lx.next()? {
         None => Ok(()),
         Some(Tok::Punct(b';')) => end_after_semi(lx),
-        _ => Err(()),
+        _ => Err(Refused),
     }
 }
 
-fn end_after_semi(lx: &mut Lexer<'_>) -> Result<(), ()> {
+fn end_after_semi(lx: &mut Lexer<'_>) -> Result<(), Refused> {
     match lx.next()? {
         None => Ok(()),
-        _ => Err(()),
+        _ => Err(Refused),
     }
 }
 

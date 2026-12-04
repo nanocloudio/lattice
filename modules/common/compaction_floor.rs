@@ -43,8 +43,6 @@
 //!    promised — the reserve can be lost by a leadership change, the
 //!    reclamation cannot.
 
-#![allow(dead_code, reason = "consumed by both PIC and host paths")]
-
 pub const MAX_SOURCES: usize = 4;
 pub const MAX_KPG: usize = 32;
 

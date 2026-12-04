@@ -28,14 +28,10 @@
 
 #![no_std]
 #![allow(
-    dead_code,
-    clippy::duplicate_mod,
-    reason = "dead_code: mounts shared cores from modules/common whole and uses a subset of each; duplicate_mod: a shared core is mounted under more than one path"
-)]
-#![allow(
     clippy::not_unsafe_ptr_arg_deref,
-    clippy::too_many_arguments,
-    reason = "fluxor module ABI: raw-pointer entry points are the contract, and ABI fns carry a fixed arity"
+    reason = "lease_manager's module_new and module_step dereference the state, params and \
+              syscall-table pointers the runtime hands them; their validity is the module \
+              ABI's contract, which also fixes their signatures"
 )]
 
 use core::ffi::c_void;
@@ -46,22 +42,22 @@ use fluxor_abi as abi;
 use fluxor_rt::*;
 
 #[path = "../../common/types.rs"]
-mod types;
+pub mod types;
 
 #[path = "../../common/wire.rs"]
-mod wire;
+pub mod wire;
 
 #[path = "../../common/ttl_scheduler.rs"]
-mod ttl_scheduler;
+pub mod ttl_scheduler;
 
 #[path = "../../common/session_worker.rs"]
-mod session_worker;
+pub mod session_worker;
 
 #[path = "../../common/telemetry.rs"]
-mod telemetry;
+pub mod telemetry;
 
 #[path = "../../common/envelope.rs"]
-mod envelope;
+pub mod envelope;
 use envelope::{read_envelope, Inbox, ENVELOPE_HDR};
 
 use session_worker::session_core::session_ctrl as sc;
@@ -583,10 +579,6 @@ fn handle_epoch_event(_mgr: &mut LeaseManagerState, msg_type: u8, payload: &[u8]
 // ── Module ABI ────────────────────────────────────────────────────────
 
 fluxor_rt::module_facts! { state: LeaseManagerState }
-
-#[no_mangle]
-#[link_section = ".text.module_init"]
-pub extern "C" fn module_init(_syscalls: *const c_void) {}
 
 #[no_mangle]
 #[link_section = ".text.module_new"]

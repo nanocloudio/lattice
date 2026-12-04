@@ -36,14 +36,15 @@
 
 #![no_std]
 #![allow(
-    dead_code,
-    reason = "dead_code: mounts shared cores from modules/common whole and uses a subset of each"
+    clippy::not_unsafe_ptr_arg_deref,
+    reason = "memcached_stream_anchor's module_new and module_step dereference the state, \
+              params and syscall-table pointers the runtime hands them; their validity is the \
+              module ABI's contract, which also fixes their signatures"
 )]
 #![allow(
-    clippy::not_unsafe_ptr_arg_deref,
-    clippy::too_many_arguments,
     clippy::duplicate_mod,
-    reason = "fluxor module ABI: raw-pointer entry points are the contract, ABI fns carry a fixed arity, and the PIC build #[path]-remounts shared common code"
+    reason = "memcached_stream_anchor reaches types.rs through more than one mount: its own \
+              and a mounted core's, which must agree on one set of types"
 )]
 use core::ffi::c_void;
 
@@ -53,25 +54,25 @@ use fluxor_abi as abi;
 use fluxor_rt::*;
 
 #[path = "../../common/types.rs"]
-mod types;
+pub mod types;
 
 #[path = "../../common/kv_large.rs"]
-mod kv_large;
+pub mod kv_large;
 
 #[path = "../../common/wire.rs"]
-mod wire;
+pub mod wire;
 
 #[path = "../../common/telemetry.rs"]
-mod telemetry;
+pub mod telemetry;
 
 #[path = "../../common/collections.rs"]
-mod collections;
+pub mod collections;
 
 #[path = "../../common/memcached_codec.rs"]
-mod memcached_codec;
+pub mod memcached_codec;
 
 #[path = "../../common/envelope.rs"]
-mod envelope;
+pub mod envelope;
 use envelope::{read_envelope, Inbox, ENVELOPE_HDR};
 
 use memcached_codec::{
@@ -261,7 +262,6 @@ enum AnchorPhase {
     Init = 0,
     WaitBound = 1,
     Listening = 2,
-    Error = 0xFF,
 }
 
 #[repr(C)]
@@ -1686,11 +1686,10 @@ unsafe fn dispatch_net_frame(anchor: &mut AnchorState, msg_type: u8, payload: &[
             // MSG_ERROR is BROADCAST to every anchor sharing linux_net's
             // net_out, so it also carries errors for conns we don't own
             // (notably peer_router's outbound-dial failures on a
-            // Raft-dialing node). A blanket `phase = Error` let one such
-            // foreign error permanently stop this anchor from serving —
-            // dead on every dialing node, fine on pure acceptors. Only
-            // react to an error for a conn WE own: free that slot, keep
-            // listening. See redis_edge_anchor for the same fix + trace.
+            // Raft-dialing node). Reacting to a foreign error would stop
+            // this anchor from serving on every dialing node, so only an
+            // error for a conn this anchor owns is handled: free that
+            // slot and keep listening, as redis_edge_anchor does.
             if payload.len() >= CONN_ID_LEN {
                 let conn_id = conn_id(payload);
                 if let Some(idx) = anchor.find_slot(conn_id) {
@@ -1838,10 +1837,6 @@ fluxor_rt::module_facts! {
 }
 
 #[no_mangle]
-#[link_section = ".text.module_init"]
-pub extern "C" fn module_init(_syscalls: *const c_void) {}
-
-#[no_mangle]
 #[link_section = ".text.module_new"]
 pub extern "C" fn module_new(
     in_chan: i32,
@@ -1898,7 +1893,6 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
             }
         },
         AnchorPhase::WaitBound | AnchorPhase::Listening => {}
-        AnchorPhase::Error => return StepReturn::error(-1),
     }
     unsafe {
         poll_net_in(anchor);

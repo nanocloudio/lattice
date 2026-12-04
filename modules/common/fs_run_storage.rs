@@ -4,9 +4,9 @@
 //! (`disk_store.rs`).
 //!
 //! Every call is bounded and never waits on the device: the FS
-//! provider answers each opcode now, with `EAGAIN` (-11, nothing moved,
+//! provider answers each opcode now, with `RETRY` (-11, nothing moved,
 //! ask again) or — for the multi-step operations (`OPEN_CREATE`,
-//! `UNLINK`, `FSYNC`) — `EINPROGRESS` (-36, taken; re-ask the
+//! `UNLINK`, `FSYNC`) — `IN_PROGRESS` (-36, taken; re-ask the
 //! byte-identical request, a later answer decides), and `READ`/`WRITE`
 //! may move a short count (see the fs contract,
 //! `fluxor_abi::contracts::storage::fs`). This backend
@@ -16,7 +16,7 @@
 //!
 //! - a write part-way keeps `(at, len, done)` on its write slot and the
 //!   repeated ask writes `data[done..]` at `at + done`;
-//! - an `EINPROGRESS` operation keeps `(op, kind, id)` in `inflight`, and
+//! - an `IN_PROGRESS` operation keeps `(op, kind, id)` in `inflight`, and
 //!   the repeated ask re-issues exactly the same opcode and arg bytes
 //!   (skipping any preamble — the existence probe — that would make it a
 //!   different request);
@@ -24,8 +24,8 @@
 //!   repeated ask (with the caller's `out` intact) reads on.
 //!
 //! No call loops on the provider waiting for progress — the device only
-//! moves between steps. `ENFILE` (the provider's open-file table
-//! momentarily full) and `EBUSY` on `UNLINK` move nothing either and are
+//! moves between steps. `TOO_MANY_OPEN` (the provider's open-file table
+//! momentarily full) and `BUSY` on `UNLINK` move nothing either and are
 //! answered as `Again` too.
 //!
 //! ## Write slots and fences
@@ -74,16 +74,13 @@
 //!
 //! ## Error mapping
 //!
-//! Negative errnos map onto the typed `StorageError` set, always failing
-//! closed; the waits above map to `Again`. The raw errno of the last
-//! failure is retained in `last_errno`, and every `Again` answered is
+//! Negative answers map onto the typed `StorageError` set, always failing
+//! closed; the waits above map to `Again`. The raw answer of the last
+//! failure is retained in `last_answer` (a failure this backend found itself,
+//! with no provider answer behind it, in `last_fault` instead), and every
+//! `Again` answered is
 //! counted ([`FsRunStorage::agains`]) so the hosting module can tell "the
 //! device made this command wait" from a fault.
-
-#![allow(
-    dead_code,
-    reason = "shared via #[path] into the PIC module; each consumer uses a subset of the surface"
-)]
 
 // Like `telemetry.rs`, this file is `#[path]`-mounted into a module
 // crate that has already mounted `abi` and (via `kv_store.rs`) the
@@ -119,12 +116,6 @@ const FS_CAPS: u32 = crate::abi::registry::fs::CAPS;
 const FS_SEEK_ARG_LEN: usize = 8;
 /// `FS_STAT`'s answer: exactly `[size u64][mtime u64][ino u64][nlink u32][0 u32]`.
 const FS_STAT_LEN: usize = 32;
-/// `last_errno` after `list` overflowed its table: a sentinel, not a
-/// provider errno (those are small negatives).
-const FS_E_LIST_OVERFLOW: i32 = -1000;
-/// `last_errno` when a fence is asked for a file whose unfenced writes
-/// (or outstanding ticket) went with a closed descriptor: a sentinel.
-const FS_E_FENCE_LOST: i32 = -1001;
 const FS_CAP_OPEN_CREATE: u32 = 1 << 2;
 const FS_CAP_WRITE: u32 = 1 << 3;
 const FS_CAP_UNLINK: u32 = 1 << 5;
@@ -143,32 +134,45 @@ const FS_CAP_FSYNC_ASYNC: u32 = 1 << 10;
 const FS_FENCE_DURABLE: i32 = 0;
 const FS_FENCE_PENDING: i32 = 1;
 
-/// EAGAIN: not now, nothing moved — ask again on a later step.
-pub const FS_E_AGAIN: i32 = -11;
-/// EINPROGRESS: the provider took the operation; re-ask the
-/// byte-identical request on a later step, a later answer decides.
-pub const FS_E_INPROGRESS: i32 = -36;
-/// ENOENT from the provider.
-const FS_E_NOENT: i32 = -2;
-/// EBUSY: `FS_UNLINK` against a file some handle still has open.
-const FS_E_BUSY: i32 = -16;
-/// ENFILE: the provider's fixed open-file table is momentarily full.
-const FS_E_NFILE: i32 = -23;
-/// The linux FS provider reports a missing file on `FS_OPEN` as
-/// ENODEV (its documented "loud on missing" policy predates a
-/// distinct ENOENT there); fat32 reports ENOENT. Both mean "no such
-/// file" for an open-by-path probe. The kernel's no-provider reply is
-/// ENOSYS, so the ambiguity is harmless.
-const FS_E_NODEV: i32 = -19;
+// The provider's answers this backend decides on, by their registry names.
+// `NO_DEVICE` too: the linux FS provider reports a missing file on `FS_OPEN`
+// as `NO_DEVICE` (its documented "loud on missing" policy predates a distinct
+// `NOT_FOUND` there); fat32 reports `NOT_FOUND`. Both mean "no such file" for
+// an open-by-path probe. The kernel's no-provider reply is `UNKNOWN_OP`, so the
+// ambiguity is harmless.
+use crate::abi::registry::answer::{
+    BUSY, IN_PROGRESS, IO_FAILED, NOT_FOUND, NO_DEVICE, RETRY, TOO_MANY_OPEN, UNKNOWN_OP,
+};
 
-/// `FS_OPEN` errno that means "the file does not exist".
+/// An `FS_OPEN` answer that means "the file does not exist".
 fn open_says_missing(rc: i32) -> bool {
-    rc == FS_E_NOENT || rc == FS_E_NODEV
+    rc == NOT_FOUND || rc == NO_DEVICE
 }
 
 /// An answer that moved nothing decisive: ask again later.
 fn is_wait(rc: i32) -> bool {
-    rc == FS_E_AGAIN || rc == FS_E_INPROGRESS
+    rc == RETRY || rc == IN_PROGRESS
+}
+
+/// A failure this backend found itself, with no provider answer behind it.
+/// Kept apart from [`FsRunStorage::last_answer`], which only ever holds an
+/// answer the provider gave (or 0).
+///
+/// `repr(u8)` with `None = 0`: an arena-zeroed instance reads as no fault, and
+/// the hosting module logs the fault as its number.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum LocalFault {
+    /// The most recent call did not fail here.
+    None = 0,
+    /// `list` outgrew the caller's table, or a `READDIR` cursor never
+    /// advanced.
+    ListOverflow,
+    /// A fence was asked for a file whose unfenced writes (or outstanding
+    /// ticket) went with a closed descriptor.
+    FenceLost,
+    /// A write would reach past the `u64` range `FS_SEEK` takes.
+    PastSeekRange,
 }
 
 /// A named store directory, when one is set ([`FsRunStorage::set_dir`]).
@@ -256,7 +260,7 @@ struct Lost {
     id: u32,
 }
 
-/// The `EINPROGRESS` operation the provider has taken for this backend:
+/// The `IN_PROGRESS` operation the provider has taken for this backend:
 /// asked again, it is re-issued byte for byte.
 const OP_NONE: u8 = 0;
 /// `OPEN_CREATE` of a file the existence probe found missing.
@@ -342,12 +346,15 @@ pub struct FsRunStorage {
     slots: [WriteSlot; 2],
     /// Files whose fences can no longer be proven, per slot.
     lost: [Lost; 2],
-    /// The provider operation part-way (`EINPROGRESS`, or an
-    /// `OPEN_CREATE` that answered `EAGAIN` after the probe said missing).
+    /// The provider operation part-way (`IN_PROGRESS`, or an
+    /// `OPEN_CREATE` that answered `RETRY` after the probe said missing).
     inflight: Inflight,
-    /// Raw errno of the most recent provider failure (0 = none).
+    /// The provider's answer to the most recent failed call (0 = none).
     /// `Cell` because read-side methods take `&self` per the contract.
-    last_errno: Cell<i32>,
+    last_answer: Cell<i32>,
+    /// The most recent failure found here rather than answered by the
+    /// provider ([`LocalFault::None`] when the last call did not fail here).
+    last_fault: Cell<LocalFault>,
     /// `Again` answers given since `init` (monotonic).
     agains: Cell<u64>,
     /// The directory walk part-way, if any.
@@ -408,7 +415,8 @@ impl FsRunStorage {
             id: 0,
         }; 2];
         self.inflight = Inflight::none();
-        self.last_errno = Cell::new(0);
+        self.last_answer = Cell::new(0);
+        self.last_fault = Cell::new(LocalFault::None);
         self.agains = Cell::new(0);
         self.walk = Cell::new(ListWalk::idle());
         self.reads = Cell::new(0);
@@ -425,16 +433,12 @@ impl FsRunStorage {
     /// of `kv/`. `false` for a directory on the FAT32 root layout, or one
     /// longer than [`DIR_MAX`], or holding a NUL.
     #[must_use]
-    #[allow(
-        clippy::manual_contains,
-        reason = "slice::contains links core's memchr, which PIC modules cannot resolve"
-    )]
     pub fn set_dir(&mut self, dir: &[u8]) -> bool {
         let dir = dir.strip_suffix(b"/").unwrap_or(dir);
         if self.root_path != 0
             || dir.is_empty()
             || dir.len() > DIR_MAX
-            || dir.iter().any(|b| *b == 0)
+            || fluxor_rt::has_byte(dir, 0)
         {
             return false;
         }
@@ -479,9 +483,9 @@ impl FsRunStorage {
         self.agains.get()
     }
 
-    /// Answer `Again` for provider errno `rc`: counted, errno kept.
+    /// Answer `Again` for provider answer `rc`: counted, answer kept.
     fn again<T>(&self, rc: i32) -> Result<T, StorageError> {
-        self.last_errno.set(rc);
+        self.note(rc);
         self.agains.set(self.agains.get().wrapping_add(1));
         Err(StorageError::Again)
     }
@@ -496,17 +500,6 @@ impl FsRunStorage {
         let victim = c.drop_entry(kind_code(kind), id);
         self.read_fds.set(c);
         if let Some(fd) = victim {
-            self.close_fd(fd);
-        }
-    }
-
-    /// Close and forget every cached read descriptor.
-    fn read_fd_drop_all(&self) {
-        let mut c = self.read_fds.get();
-        let mut fds = [0i32; FD_SLOTS];
-        let n = c.take_all(&mut fds);
-        self.read_fds.set(c);
-        for &fd in fds.iter().take(n) {
             self.close_fd(fd);
         }
     }
@@ -551,39 +544,56 @@ impl FsRunStorage {
         };
     }
 
-    /// Raw errno of the most recent failed provider call (0 if the
-    /// last call succeeded).
-    pub fn last_errno(&self) -> i32 {
-        self.last_errno.get()
+    /// The provider's answer to the most recent failed call (0 if the last
+    /// call succeeded, or failed here: see [`Self::last_fault`]).
+    pub fn last_answer(&self) -> i32 {
+        self.last_answer.get()
     }
 
-    /// True when the most recent failure was a wait (`EAGAIN` or
-    /// `EINPROGRESS`): the call answered `Again`.
+    /// The most recent failure found here, with no provider answer behind it.
+    pub fn last_fault(&self) -> LocalFault {
+        self.last_fault.get()
+    }
+
+    /// Record the provider's answer to this call (0: it succeeded).
+    fn note(&self, answer: i32) {
+        self.last_answer.set(answer);
+        self.last_fault.set(LocalFault::None);
+    }
+
+    /// Record a failure found here: no provider answer is latched.
+    fn note_local(&self, fault: LocalFault) {
+        self.last_answer.set(0);
+        self.last_fault.set(fault);
+    }
+
+    /// True when the most recent failure was a wait (`RETRY` or
+    /// `IN_PROGRESS`): the call answered `Again`.
     pub fn last_was_again(&self) -> bool {
-        is_wait(self.last_errno.get())
+        is_wait(self.last_answer.get())
     }
 
     /// True when the most recent failure is one that a later step can
     /// reasonably expect to succeed — "wait", not "this store is
     /// broken". The hosting module must not quarantine on these.
     ///
-    /// Every such errno is answered as `Again` now (the call keeps its
+    /// Every such answer is answered as `Again` now (the call keeps its
     /// progress and is asked again); this stays wider than
-    /// [`last_was_again`] because `EBUSY` and `ENFILE` are self-clearing
+    /// [`last_was_again`] because `BUSY` and `TOO_MANY_OPEN` are self-clearing
     /// too. On bare-metal FAT32 the KV engine is the *second* client of
     /// one provider instance whose resources durability is also
     /// consuming:
     ///
-    /// - `EBUSY` — `FS_UNLINK` refuses while any open handle still
+    /// - `BUSY` — `FS_UNLINK` refuses while any open handle still
     ///   references that file. Clears as soon as the other handle closes.
-    /// - `ENFILE` — the provider's fixed open-file table (8 slots on
+    /// - `TOO_MANY_OPEN` — the provider's fixed open-file table (8 slots on
     ///   fat32) is momentarily exhausted; durability holds several
     ///   across a segment rotation or snapshot persist. Clears as soon
     ///   as one is released.
     pub fn last_was_transient(&self) -> bool {
         matches!(
-            self.last_errno.get(),
-            FS_E_AGAIN | FS_E_INPROGRESS | FS_E_BUSY | FS_E_NFILE
+            self.last_answer.get(),
+            RETRY | IN_PROGRESS | BUSY | TOO_MANY_OPEN
         )
     }
 
@@ -632,7 +642,7 @@ impl FsRunStorage {
     /// manages its own file set, so a backend that can't delete can't
     /// honour the manifest-publish contract. Fail closed if absent.
     ///
-    /// `EAGAIN` (the volume not attached yet) is "ask again", never a
+    /// `RETRY` (the volume not attached yet) is "ask again", never a
     /// bitmap: nothing is latched until the provider has answered.
     fn require_write_tier(&mut self) -> Result<(), StorageError> {
         if self.caps_probe & CAPS_PROBED == 0 {
@@ -647,21 +657,21 @@ impl FsRunStorage {
                 return self.again(rc);
             }
             if rc < 0 {
-                self.last_errno.set(rc);
+                self.note(rc);
                 return Err(StorageError::IoFault);
             }
             self.caps_probe = u32::from_le_bytes(buf) | CAPS_PROBED;
         }
         let need = FS_CAP_OPEN_CREATE | FS_CAP_WRITE | FS_CAP_UNLINK | FS_CAP_FSYNC_NAME;
         if self.caps_probe & need != need {
-            self.last_errno.set(-38); // ENOSYS-shaped: hard, not again
+            self.note(UNKNOWN_OP); // the provider cannot serve the write tier: hard, not again
             return Err(StorageError::IoFault);
         }
         Ok(())
     }
 
     /// FS_OPEN existence probe. `Ok(true)` = exists (fd closed again),
-    /// `Ok(false)` = ENOENT, `Again` = the provider cannot say yet,
+    /// `Ok(false)` = NOT_FOUND, `Again` = the provider cannot say yet,
     /// `Err` = any other failure.
     fn exists(&self, kind: FileKind, id: u32) -> Result<bool, StorageError> {
         let mut path = [0u8; PATH_MAX];
@@ -686,10 +696,10 @@ impl FsRunStorage {
         if open_says_missing(fd) {
             return Ok(false);
         }
-        if is_wait(fd) || fd == FS_E_NFILE {
+        if is_wait(fd) || fd == TOO_MANY_OPEN {
             return self.again(fd);
         }
-        self.last_errno.set(fd);
+        self.note(fd);
         Err(StorageError::IoFault)
     }
 
@@ -725,10 +735,10 @@ impl FsRunStorage {
             )
         };
         if fd < 0 {
-            if is_wait(fd) || fd == FS_E_NFILE {
+            if is_wait(fd) || fd == TOO_MANY_OPEN {
                 return self.again(fd);
             }
-            self.last_errno.set(fd);
+            self.note(fd);
             return Err(if open_says_missing(fd) {
                 StorageError::NotFound
             } else {
@@ -765,7 +775,7 @@ impl FsRunStorage {
             return self.again(n);
         }
         if n < 0 {
-            self.last_errno.set(n);
+            self.note(n);
             return Err(StorageError::IoFault);
         }
         Ok(n as usize)
@@ -871,15 +881,15 @@ impl FsRunStorage {
                     0,
                 )
             };
-            if is_wait(fd) || fd == FS_E_NFILE {
-                if fd == FS_E_INPROGRESS {
+            if is_wait(fd) || fd == TOO_MANY_OPEN {
+                if fd == IN_PROGRESS {
                     self.inflight = me;
                 }
                 return self.again(fd);
             }
             self.inflight_clear(me);
             if fd < 0 {
-                self.last_errno.set(fd);
+                self.note(fd);
                 return Err(StorageError::IoFault);
             }
             if let Some(w) = self.slots.get_mut(i) {
@@ -915,7 +925,7 @@ impl FsRunStorage {
                     stat[0], stat[1], stat[2], stat[3], stat[4], stat[5], stat[6], stat[7],
                 ]),
                 _ => {
-                    self.last_errno.set(if rc < 0 { rc } else { -5 });
+                    self.note(if rc < 0 { rc } else { IO_FAILED });
                     self.close_slot(i);
                     return Err(StorageError::IoFault);
                 }
@@ -969,8 +979,8 @@ impl RunStorage for FsRunStorage {
         self.require_write_tier()?;
         let code = kind_code(kind);
         let i = slot_of(kind);
-        // A create the provider has taken (`EINPROGRESS`), or whose
-        // OPEN_CREATE answered `EAGAIN` once the probe had said the file
+        // A create the provider has taken (`IN_PROGRESS`), or whose
+        // OPEN_CREATE answered `RETRY` once the probe had said the file
         // is missing, is asked again as it is: another lookup in between
         // would be a different request, and on fat32 would discard the
         // directory scan the provider is carrying across steps.
@@ -978,7 +988,7 @@ impl RunStorage for FsRunStorage {
         // Only THAT create is resumed: the one for the same file. Any
         // other create keeps its existence check — at boot, while fat32
         // is still mounting, the store's first calls all answer
-        // `EAGAIN`, and a create that skipped the check there would hand
+        // `RETRY`, and a create that skipped the check there would hand
         // back an existing manifest slot as new.
         let me = Inflight {
             op: OP_CREATE,
@@ -1014,18 +1024,18 @@ impl RunStorage for FsRunStorage {
                 0,
             )
         };
-        if is_wait(fd) || fd == FS_E_NFILE {
+        if is_wait(fd) || fd == TOO_MANY_OPEN {
             // The probe said missing and nothing else creates our names,
-            // so the create asked again skips it (see above). ENFILE moved
+            // so the create asked again skips it (see above). TOO_MANY_OPEN moved
             // nothing: the probe is simply repeated.
-            if fd != FS_E_NFILE {
+            if fd != TOO_MANY_OPEN {
                 self.inflight = me;
             }
             return self.again(fd);
         }
         self.inflight_clear(me);
         if fd < 0 {
-            self.last_errno.set(fd);
+            self.note(fd);
             return Err(StorageError::IoFault);
         }
         if let Some(w) = self.slots.get_mut(i) {
@@ -1035,7 +1045,7 @@ impl RunStorage for FsRunStorage {
             w.id = id;
             w.sized = 1;
         }
-        self.last_errno.set(0);
+        self.note(0);
         Ok(())
     }
 
@@ -1057,7 +1067,7 @@ impl RunStorage for FsRunStorage {
         self.require_write_tier()?;
         let code = kind_code(kind);
         if self.take_lost(slot_of(kind), code, id) {
-            self.last_errno.set(FS_E_FENCE_LOST);
+            self.note_local(LocalFault::FenceLost);
             return Err(StorageError::NotDurable);
         }
         let i = self.open_for_write(kind, id)?;
@@ -1070,7 +1080,7 @@ impl RunStorage for FsRunStorage {
         };
         let sys = self.sys();
         // SAFETY: fd from open_for_write; FSYNC takes no arg. Asked again
-        // after EINPROGRESS this is the byte-identical request.
+        // after IN_PROGRESS this is the byte-identical request.
         let rc = unsafe {
             (sys.provider_call)(
                 fd,
@@ -1082,7 +1092,7 @@ impl RunStorage for FsRunStorage {
             )
         };
         if is_wait(rc) {
-            if rc == FS_E_INPROGRESS {
+            if rc == IN_PROGRESS {
                 self.inflight = me;
             }
             return self.again(rc);
@@ -1092,14 +1102,14 @@ impl RunStorage for FsRunStorage {
             // The barrier failed: those bytes are unprovable, and stay so
             // — the file is LOST, and a later fence on a fresh descriptor
             // answers `NotDurable` rather than vouching for them.
-            self.last_errno.set(rc);
+            self.note(rc);
             self.fence_failed(i);
             return Err(StorageError::NotDurable);
         }
         if let Some(w) = self.slots.get_mut(i) {
             w.unfenced = 0;
         }
-        self.last_errno.set(0);
+        self.note(0);
         Ok(())
     }
 
@@ -1115,7 +1125,7 @@ impl RunStorage for FsRunStorage {
         let plen = self.encode_path(kind, id, &mut path);
         let sys = self.sys();
         // SAFETY: valid path buffer; FSYNC_NAME reads it. Asked again after
-        // EINPROGRESS this is the byte-identical request.
+        // IN_PROGRESS this is the byte-identical request.
         let rc = unsafe {
             (sys.provider_call)(
                 -1,
@@ -1127,7 +1137,7 @@ impl RunStorage for FsRunStorage {
             )
         };
         if is_wait(rc) {
-            if rc == FS_E_INPROGRESS {
+            if rc == IN_PROGRESS {
                 self.inflight = me;
             }
             return self.again(rc);
@@ -1135,15 +1145,15 @@ impl RunStorage for FsRunStorage {
         self.inflight_clear(me);
         match rc {
             0 => {
-                self.last_errno.set(0);
+                self.note(0);
                 Ok(())
             }
-            FS_E_NOENT => {
-                self.last_errno.set(rc);
+            NOT_FOUND => {
+                self.note(rc);
                 Err(StorageError::NotFound)
             }
             e => {
-                self.last_errno.set(e);
+                self.note(e);
                 Err(StorageError::NotDurable)
             }
         }
@@ -1167,7 +1177,7 @@ impl RunStorage for FsRunStorage {
         }
         let code = kind_code(kind);
         if self.take_lost(slot_of(kind), code, id) {
-            self.last_errno.set(FS_E_FENCE_LOST);
+            self.note_local(LocalFault::FenceLost);
             return Err(StorageError::NotDurable);
         }
         let i = self.open_for_write(kind, id)?;
@@ -1192,7 +1202,7 @@ impl RunStorage for FsRunStorage {
             return self.again(rc);
         }
         if rc != 0 {
-            self.last_errno.set(rc);
+            self.note(rc);
             self.fence_failed(i);
             return Err(StorageError::NotDurable);
         }
@@ -1200,7 +1210,7 @@ impl RunStorage for FsRunStorage {
             w.unfenced = 0;
             w.ticket_open = 1;
         }
-        self.last_errno.set(0);
+        self.note(0);
         Ok(FsyncTicket::from_le_bytes(tb))
     }
 
@@ -1221,7 +1231,7 @@ impl RunStorage for FsRunStorage {
         // closed (never a false durable, never a poll on another fd).
         if !self.slots.get(i).is_some_and(|w| w.holds(code, id)) {
             self.take_lost(i, code, id);
-            self.last_errno.set(FS_E_FENCE_LOST);
+            self.note_local(LocalFault::FenceLost);
             return Err(StorageError::NotDurable);
         }
         let fd = self.slot_fd(i);
@@ -1244,16 +1254,16 @@ impl RunStorage for FsRunStorage {
                 if let Some(w) = self.slots.get_mut(i) {
                     w.ticket_open = 0;
                 }
-                self.last_errno.set(0);
+                self.note(0);
                 Ok(FsyncState::Durable)
             }
-            FS_FENCE_PENDING | FS_E_AGAIN => Ok(FsyncState::Pending),
+            FS_FENCE_PENDING | RETRY => Ok(FsyncState::Pending),
             _ => {
                 // A fenced write FAILED. Fail closed exactly as a failed
                 // synchronous fsync does — the caller abandons the
                 // unpublished run rather than retrying in a way that
                 // masks the gap.
-                self.last_errno.set(rc);
+                self.note(rc);
                 self.fence_failed(i);
                 Err(StorageError::NotDurable)
             }
@@ -1294,7 +1304,7 @@ impl RunStorage for FsRunStorage {
                 };
                 self.opens.set(self.opens.get().wrapping_add(1));
                 if fd < 0 {
-                    if is_wait(fd) || fd == FS_E_NFILE {
+                    if is_wait(fd) || fd == TOO_MANY_OPEN {
                         // Not up yet, or the provider's 8-entry table
                         // (shared with the WAL) momentarily full: ask
                         // again. The cache never makes the latter worse —
@@ -1302,7 +1312,7 @@ impl RunStorage for FsRunStorage {
                         // its own before opening another.
                         return self.again(fd);
                     }
-                    self.last_errno.set(fd);
+                    self.note(fd);
                     return Err(if open_says_missing(fd) {
                         StorageError::NotFound
                     } else {
@@ -1360,12 +1370,12 @@ impl RunStorage for FsRunStorage {
             // The handle is suspect: close it and forget it rather than
             // caching a descriptor we just failed on.
             self.read_fd_drop(kind, id);
-            self.last_errno.set(n);
+            self.note(n);
             return Err(StorageError::IoFault);
         }
         self.read_bytes
             .set(self.read_bytes.get().wrapping_add(n as u64));
-        self.last_errno.set(0);
+        self.note(0);
         Ok(n as usize)
     }
 
@@ -1378,7 +1388,7 @@ impl RunStorage for FsRunStorage {
         // BEFORE the unlink, for two reasons: run ids are reused after
         // compaction retires a run, so a surviving descriptor would
         // later read another run's bytes; and the provider returns
-        // EBUSY for an unlink against a file some handle still holds
+        // BUSY for an unlink against a file some handle still holds
         // open.
         self.read_fd_drop(kind, id);
         let me = Inflight {
@@ -1392,7 +1402,7 @@ impl RunStorage for FsRunStorage {
         let plen = self.encode_path(kind, id, &mut path);
         let sys = self.sys();
         // SAFETY: valid path buffer; UNLINK removes by path. Asked again
-        // after EINPROGRESS this is the byte-identical request.
+        // after IN_PROGRESS this is the byte-identical request.
         let rc = unsafe {
             (sys.provider_call)(
                 -1,
@@ -1403,8 +1413,8 @@ impl RunStorage for FsRunStorage {
                 0,
             )
         };
-        if is_wait(rc) || rc == FS_E_BUSY {
-            if rc == FS_E_INPROGRESS {
+        if is_wait(rc) || rc == BUSY {
+            if rc == IN_PROGRESS {
                 self.inflight = me;
             }
             return self.again(rc);
@@ -1412,23 +1422,23 @@ impl RunStorage for FsRunStorage {
         self.inflight_clear(me);
         match rc {
             0 => {
-                self.last_errno.set(0);
+                self.note(0);
                 Ok(())
             }
             // The unlink this backend started was decided while nobody
             // was asking, and that decision was dropped for another
             // client's operation: the name is gone because it was
             // removed. Not "it never existed".
-            FS_E_NOENT if resuming => {
-                self.last_errno.set(0);
+            NOT_FOUND if resuming => {
+                self.note(0);
                 Ok(())
             }
-            FS_E_NOENT => {
-                self.last_errno.set(rc);
+            NOT_FOUND => {
+                self.note(rc);
                 Err(StorageError::NotFound)
             }
             e => {
-                self.last_errno.set(e);
+                self.note(e);
                 Err(StorageError::IoFault)
             }
         }
@@ -1457,7 +1467,7 @@ impl RunStorage for FsRunStorage {
             let mut dpath = [0u8; PATH_MAX];
             let dlen = self.dir_path(&mut dpath);
             // SAFETY: valid path buffer; OPENDIR returns a dir fd.
-            let dir_fd = unsafe {
+            let dir_file = unsafe {
                 (sys.provider_call)(
                     -1,
                     FS_OPENDIR,
@@ -1467,18 +1477,18 @@ impl RunStorage for FsRunStorage {
                     0,
                 )
             };
-            if is_wait(dir_fd) || dir_fd == FS_E_NFILE {
-                return self.again(dir_fd);
+            if is_wait(dir_file) || dir_file == TOO_MANY_OPEN {
+                return self.again(dir_file);
             }
-            if dir_fd < 0 {
-                self.last_errno.set(dir_fd);
+            if dir_file < 0 {
+                self.note(dir_file);
                 // A missing directory (`kv/` not created on linux) is a
                 // deployment fault, not an empty store — fail loudly
                 // rather than reporting healthy emptiness.
                 return Err(StorageError::IoFault);
             }
             walk = ListWalk {
-                fd: dir_fd,
+                fd: dir_file,
                 kind: code,
                 _pad: [0; 3],
                 count: 0,
@@ -1486,7 +1496,7 @@ impl RunStorage for FsRunStorage {
                 out_len: out.len(),
             };
         }
-        let dir_fd = walk.fd;
+        let dir_file = walk.fd;
         let mut count = walk.count as usize;
         let mut overflow = false;
         let mut buf = [0u8; READDIR_BUF];
@@ -1495,7 +1505,7 @@ impl RunStorage for FsRunStorage {
             // bytes; the provider fills whole entries only.
             let n = unsafe {
                 (sys.provider_call)(
-                    dir_fd,
+                    dir_file,
                     FS_READDIR,
                     core::ptr::null_mut(),
                     0,
@@ -1513,8 +1523,8 @@ impl RunStorage for FsRunStorage {
             }
             if n <= 0 {
                 if n < 0 {
-                    self.last_errno.set(n);
-                    self.close_fd(dir_fd);
+                    self.note(n);
+                    self.close_fd(dir_file);
                     self.walk.set(ListWalk::idle());
                     return Err(StorageError::IoFault);
                 }
@@ -1553,15 +1563,15 @@ impl RunStorage for FsRunStorage {
                 break;
             }
         }
-        self.close_fd(dir_fd);
+        self.close_fd(dir_file);
         self.walk.set(ListWalk::idle());
         if overflow {
-            // Not the provider's errno: a listing that outgrew the
+            // Not the provider's answer: a listing that outgrew the
             // caller's table, or a READDIR whose cursor never advances.
-            self.last_errno.set(FS_E_LIST_OVERFLOW);
+            self.note_local(LocalFault::ListOverflow);
             return Err(StorageError::Overflow);
         }
-        self.last_errno.set(0);
+        self.note(0);
         Ok(count)
     }
 }
@@ -1626,7 +1636,7 @@ impl FsRunStorage {
         };
         if start.checked_add(len as u64).is_none() {
             // A write past the u64 FS_SEEK range: fail closed.
-            self.last_errno.set(-27); // EFBIG-shaped: hard
+            self.note_local(LocalFault::PastSeekRange);
             return Err(StorageError::IoFault);
         }
         let fd = w.fd;
@@ -1667,13 +1677,13 @@ impl FsRunStorage {
                 // Nothing more moved now. What did move is the
                 // provider's; the same write asked again continues.
                 self.note_pending(i, start, len, done, print);
-                return self.again(if moved == 0 { FS_E_AGAIN } else { moved });
+                return self.again(if moved == 0 { RETRY } else { moved });
             }
             if moved < 0 {
                 // A torn tail the caller treats as unusable until
                 // recovery revalidates it. Drop the slot so the stale
                 // cursor can't mask the tear.
-                self.last_errno.set(moved);
+                self.note(moved);
                 if let Some(s) = self.slots.get_mut(i) {
                     s.pend_len = 0;
                 }
@@ -1689,7 +1699,7 @@ impl FsRunStorage {
                 // Short: backpressure. Not asked again inside this call —
                 // the device moves between steps.
                 self.note_pending(i, start, len, done, print);
-                return self.again(FS_E_AGAIN);
+                return self.again(RETRY);
             }
         }
         if let Some(s) = self.slots.get_mut(i) {
@@ -1697,7 +1707,7 @@ impl FsRunStorage {
             s.pend_done = 0;
             s.len = s.len.max(start + len as u64);
         }
-        self.last_errno.set(0);
+        self.note(0);
         Ok(())
     }
 

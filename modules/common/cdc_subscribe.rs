@@ -68,12 +68,9 @@
 //! [`POLL_MS`] after an empty one.
 
 #![allow(
-    dead_code,
-    reason = "shared via #[path] into the cdc_front module and host tests; each consumer uses a subset of the surface"
-)]
-#![allow(
     clippy::duplicate_mod,
-    reason = "dual-target facade: consumers #[path]-remount the shared common code"
+    reason = "cdc_subscribe mounts types, wire and cdc_wire, which cdc_front also mounts \
+              by its own path"
 )]
 
 #[path = "types.rs"]

@@ -7,16 +7,11 @@
 //! body parsing, the deterministic state machine, and typed result
 //! body generation.
 
-#![allow(
-    dead_code,
-    reason = "shared via #[path] into the PIC module and host tests; each consumer uses a subset"
-)]
-
 #[path = "kv_chunks.rs"]
 pub mod kv_chunks;
 
 #[path = "types.rs"]
-mod types;
+pub mod types;
 
 #[path = "disk_store.rs"]
 pub mod disk_store;
@@ -26,7 +21,7 @@ pub mod db_context;
 
 use disk_store::internal_key::{self, ValueKind};
 #[path = "txn.rs"]
-mod txn;
+pub mod txn;
 
 use disk_store::run_storage::RunStorage;
 use disk_store::state_store::{KvStateStore, Progress, StoreError};

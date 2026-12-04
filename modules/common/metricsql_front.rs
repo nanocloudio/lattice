@@ -10,11 +10,6 @@
 //! then lowers with the PromQL parser — same `TsQuery`, same evaluator. A
 //! PromQL query with an explicit range passes through unchanged.
 
-#![allow(
-    dead_code,
-    reason = "shared via #[path] into the PIC anchor module and host tests; each consumer uses a subset of the surface"
-)]
-
 #[path = "promql_front.rs"]
 pub mod promql;
 

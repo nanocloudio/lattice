@@ -354,14 +354,9 @@ pub fn decimal_text_is_valid(t: &[u8]) -> bool {
     i == t.len()
 }
 
-/// Does `b` hold a NUL byte? A loop rather than slice `contains`, which
-/// lowers to `memchr` — a symbol a module image cannot link.
-#[allow(
-    clippy::manual_contains,
-    reason = "slice::contains links core's memchr, which PIC modules cannot resolve"
-)]
+/// Does `b` hold a NUL byte?
 pub fn has_nul(b: &[u8]) -> bool {
-    b.iter().any(|c| *c == 0)
+    fluxor_rt::has_byte(b, 0)
 }
 
 /// Is `b` well-formed UTF-8 (RFC 3629: no overlong forms, no surrogates,

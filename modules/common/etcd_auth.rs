@@ -21,13 +21,7 @@
 //! of the password under `salt`. A permission's `type` is etcd's
 //! `authpb.Permission.Type`: READ 0, WRITE 1, READWRITE 2.
 
-#![allow(
-    dead_code,
-    reason = "exported surface is consumed by both PIC and host test paths"
-)]
-
 /// SHA-256 from the SDK, for the password hash.
-#[allow(dead_code, reason = "the SDK hasher is mounted whole")]
 pub mod sha {
     pub use fluxor_sdk::crypto::sha256::*;
 }

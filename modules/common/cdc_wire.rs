@@ -85,11 +85,6 @@
 //! ordering maps onto partitioned backends without the provider
 //! understanding lattice keys.
 
-#![allow(
-    dead_code,
-    reason = "shared via #[path] into multiple modules and host tests; each consumer uses a subset of the surface"
-)]
-
 /// Envelope layout version. Bumped on ANY layout change; consumers
 /// refuse unknown versions rather than guessing offsets.
 pub const CDC_ENVELOPE_FORMAT: u16 = 1;

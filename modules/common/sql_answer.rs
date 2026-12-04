@@ -15,11 +15,6 @@
 //! the host suite (`tests/harness/tests/contract_sql_front.rs`). It does no
 //! I/O.
 
-#![allow(
-    dead_code,
-    reason = "shared via #[path] into the sql_front module and host tests; each consumer uses a subset"
-)]
-
 // `pg_server_codec` mounts `sql_exec`, which mounts `sql_core` and
 // `relational`: one tree, so the types the codec renders are the types the
 // response walk hands back.

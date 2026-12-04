@@ -67,14 +67,15 @@
 
 #![no_std]
 #![allow(
-    dead_code,
-    reason = "dead_code: mounts shared cores from modules/common whole and uses a subset of each"
+    clippy::not_unsafe_ptr_arg_deref,
+    reason = "lattice_data_client's module_new and module_step dereference the state, params \
+              and syscall-table pointers the runtime hands them; their validity is the module \
+              ABI's contract, which also fixes their signatures"
 )]
 #![allow(
-    clippy::not_unsafe_ptr_arg_deref,
-    clippy::too_many_arguments,
     clippy::duplicate_mod,
-    reason = "fluxor module ABI: raw-pointer entry points are the contract, ABI fns carry a fixed arity, and the PIC build #[path]-remounts shared common code"
+    reason = "lattice_data_client reaches db_context.rs and internal_key.rs through more than \
+              one mount: its own and a mounted core's, which must agree on one set of types"
 )]
 use core::ffi::c_void;
 
@@ -84,22 +85,22 @@ use fluxor_abi as abi;
 use fluxor_rt::*;
 
 #[path = "../../common/types.rs"]
-mod types;
+pub mod types;
 
 #[path = "../../common/wire.rs"]
-mod wire;
+pub mod wire;
 
 #[path = "../../common/telemetry.rs"]
-mod telemetry;
+pub mod telemetry;
 
 #[path = "../../common/data_surface.rs"]
-mod data_surface;
+pub mod data_surface;
 
 #[path = "../../common/authority.rs"]
-mod authority;
+pub mod authority;
 
 #[path = "../../common/envelope.rs"]
-mod envelope;
+pub mod envelope;
 use envelope::{read_envelope, Inbox, ENVELOPE_HDR};
 
 use abi::contracts::net::net_proto::{
@@ -624,6 +625,10 @@ unsafe fn handle_kv_request(client: &mut ClientState) -> bool {
 // ── Storage → compute ─────────────────────────────────────────────────
 
 /// Emit a `MSG_KV_RESPONSE` back to compute.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "MSG_KV_RESPONSE carries each of these fields; this writes them in wire order"
+)]
 unsafe fn reply(
     client: &mut ClientState,
     corr_id: u64,
@@ -1090,10 +1095,6 @@ fluxor_rt::module_facts! {
 }
 
 #[no_mangle]
-#[link_section = ".text.module_init"]
-pub extern "C" fn module_init(_syscalls: *const c_void) {}
-
-#[no_mangle]
 #[link_section = ".text.module_new"]
 pub extern "C" fn module_new(
     in_chan: i32,
@@ -1154,9 +1155,6 @@ pub extern "C" fn module_new(
     }
     0
 }
-
-/// Scheduler re-step signal (see fluxor `StepOutcome::Burst`).
-const STEP_BURST: i32 = 2;
 
 #[no_mangle]
 #[link_section = ".text.module_step"]

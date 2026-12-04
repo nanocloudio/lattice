@@ -60,14 +60,15 @@
 
 #![no_std]
 #![allow(
-    dead_code,
-    reason = "dead_code: mounts shared cores from modules/common whole and uses a subset of each"
+    clippy::not_unsafe_ptr_arg_deref,
+    reason = "watch_registry's module_new and module_step dereference the state, params and \
+              syscall-table pointers the runtime hands them; their validity is the module \
+              ABI's contract, which also fixes their signatures"
 )]
 #![allow(
     clippy::duplicate_mod,
-    clippy::not_unsafe_ptr_arg_deref,
-    clippy::too_many_arguments,
-    reason = "raw-pointer ABI entry points are the contract; the PIC build #[path]-remounts shared code"
+    reason = "watch_registry reaches session_core.rs through more than one mount: its own and \
+              a mounted core's, which must agree on one set of types"
 )]
 use core::ffi::c_void;
 
@@ -77,22 +78,22 @@ use fluxor_abi as abi;
 use fluxor_rt::*;
 
 #[path = "../../common/types.rs"]
-mod types;
+pub mod types;
 
 #[path = "../../common/wire.rs"]
-mod wire;
+pub mod wire;
 
 #[path = "../../common/watch_hub.rs"]
-mod watch_hub;
+pub mod watch_hub;
 
 #[path = "../../common/session_worker.rs"]
-mod session_worker;
+pub mod session_worker;
 
 #[path = "../../common/telemetry.rs"]
-mod telemetry;
+pub mod telemetry;
 
 #[path = "../../common/envelope.rs"]
-mod envelope;
+pub mod envelope;
 use envelope::{read_envelope, Chan, Inbox, ENVELOPE_HDR};
 
 use session_worker::session_core::session_ctrl as sc;
@@ -1023,10 +1024,6 @@ fn handle_epoch_event(reg: &mut RegistryState, msg_type: u8, payload: &[u8]) {
 // ── Module ABI ────────────────────────────────────────────────────────
 
 fluxor_rt::module_facts! { state: RegistryState }
-
-#[no_mangle]
-#[link_section = ".text.module_init"]
-pub extern "C" fn module_init(_syscalls: *const c_void) {}
 
 #[no_mangle]
 #[link_section = ".text.module_new"]

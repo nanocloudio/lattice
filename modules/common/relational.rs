@@ -95,18 +95,13 @@
 //! version bump plus an explicit migration — never an update to the
 //! vector.
 
-#![allow(
-    dead_code,
-    reason = "shared via #[path] into multiple modules and host tests; each consumer uses a subset of the surface"
-)]
-
 // Only `db_ops` is mounted. It already mounts `internal_key` (and
 // `range_lifecycle` → `partition_map` → `db_context`) beneath it, so a
 // second mount here would be the same file in two module paths. The
 // escape/terminator constants this file needs are re-declared below
 // with a documented byte-identity requirement instead.
 #[path = "db_ops.rs"]
-mod db_ops;
+pub mod db_ops;
 
 #[allow(
     unused_imports,

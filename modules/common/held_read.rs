@@ -2,7 +2,7 @@
 //! `RANGE_GET` until the value ends, held across steps whenever the store
 //! answers "not yet".
 //!
-//! `storage.object` lets `GET` and `RANGE_GET` answer `EAGAIN` while the
+//! `storage.object` lets `GET` and `RANGE_GET` answer `RETRY` while the
 //! value is not available yet (a board's store whose device is busy with a
 //! write). That is "ask again", never "absent" and never "short": a read
 //! that waits decides nothing. The contract asks a consumer to hold the
@@ -21,8 +21,7 @@
 pub const OBJ_GET: u32 = crate::abi::registry::storage_object::GET;
 pub const OBJ_RANGE_GET: u32 = crate::abi::registry::storage_object::RANGE_GET;
 pub const OBJ_CLOSE: u32 = crate::abi::registry::storage_object::CLOSE;
-pub const EAGAIN: i32 = -11;
-pub const EINVAL: i32 = -22;
+use crate::abi::registry::answer::{INVALID, RETRY};
 /// The longest key a `GET` names (`handle::STORAGE_KEY_MAX`).
 pub const KEY_MAX: usize = 255;
 
@@ -35,7 +34,7 @@ pub const RANGE_ASK_MAX: u32 = 1048576;
 pub enum Read {
     /// The value, whole (or as much of it as the buffer holds): its length.
     Done(usize),
-    /// Decided without a value: the errno (`ENXIO` for an absent key).
+    /// Decided without a value: the answer (`NOT_FOUND` for an absent key).
     Failed(i32),
     /// Not yet: nothing may be concluded. Asked again on a later step.
     Pending,
@@ -79,12 +78,12 @@ impl HeldRead {
             // `[key_len u16][key]`.
             let mut arg = [0u8; 2 + KEY_MAX];
             if key.len() > KEY_MAX {
-                return Read::Failed(EINVAL);
+                return Read::Failed(INVALID);
             }
             put(&mut arg, 0, &(key.len() as u16).to_le_bytes());
             put(&mut arg, 2, key);
             let h = call(-1, OBJ_GET, &mut arg[..2 + key.len()], &mut []);
-            if h == EAGAIN {
+            if h == RETRY {
                 return Read::Pending;
             }
             if h < 0 {
@@ -106,7 +105,7 @@ impl HeldRead {
             // `[offset u64]`, the range into `data`.
             let mut arg = (got as u64).to_le_bytes();
             let n = call(self.handle, OBJ_RANGE_GET, &mut arg, out);
-            if n == EAGAIN {
+            if n == RETRY {
                 // Held: the same range of the same handle, next step.
                 return Read::Pending;
             }

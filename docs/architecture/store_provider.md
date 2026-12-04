@@ -10,7 +10,7 @@ lattice's own surfaces and the document executor alike. Each call is
 answered synchronously, inside the calling module's provider call; the wire
 is fluxor's host store's (`fluxor/src/platform/linux/store.rs`) wherever a
 consumer can observe it, and stricter where the host is lax: a short
-argument is `EINVAL`, never a panic, and a LIST cursor is the key the next
+argument is `INVALID`, never a panic, and a LIST cursor is the key the next
 page starts at, stable across writes.
 
 Every contract operation is one or more KV operations applied exactly as
@@ -56,25 +56,25 @@ writes as `[fence_len u16][fence]`.
 |---|---|---|---|
 | `PUT` | `0x0f20` | `[key_len u16][key][ct_len u8][ct][precondition][kept]` and the trailer; `data` is the value | 0, and the write's fence |
 | `GET` | `0x0f21` | `[key_len u16][key]` | a read slot's index on the value as it is now |
-| `HEAD` | `0x0f22` | `[key_len u16][key]`, room for the answer, and the trailer | the 60-byte record `[size u64][mtime u64][ct_len u8][etag_len u8][etag][kept]` written over `arg` from byte 0; `ENOMEM` when the room before the trailer cannot hold it, `ENXIO` before `ENOMEM` for a key that is not there |
+| `HEAD` | `0x0f22` | `[key_len u16][key]`, room for the answer, and the trailer | the 60-byte record `[size u64][mtime u64][ct_len u8][etag_len u8][etag][kept]` written over `arg` from byte 0; `NO_MEMORY` when the room before the trailer cannot hold it, `NOT_FOUND` before `NO_MEMORY` for a key that is not there |
 | `RANGE_GET` | `0x0f23` | on a read slot: `[off u64]`; `data` receives the bytes | bytes copied; 0 at or past the end |
 | `DELETE` | `0x0f24` | `[key_len u16][key][precondition]` and the trailer | 0, and the write's fence |
 | `CLOSE` | `0x0f25` | on a read slot | 0 |
 | `CAPS` | `0x0fff` | a 4-byte `arg` | 0; the word `WRITE \| IF_ABSENT \| IF_ETAG` |
 | `LIST` | `0x0e02` | `[prefix_len u16][prefix][cursor_len u16][cursor]` and the trailer; `data` receives the page | a page of `[len u8][kind 0][key]` entries, then `[FF][FF][cursor_len u8][cursor]`: the last key on the page, which the next page resumes strictly after; none at the end |
 | `SUBSCRIBE` | `0x0e05` | `[prefix_len u16][prefix][flags u8]` (bit 0: ring now; bit 1: durable, then `[shard u16][owner_len u8][owner]`) | a subscription's index; the kernel mints its handle and hands its doorbell over with `BIND_DOORBELL` |
-| `BIND_DOORBELL` | `0x0054` | on a subscription: `[doorbell u32][contract u16][0 u16]` | 0; `EBADF` for another owner's subscription or one already bound |
+| `BIND_DOORBELL` | `0x0054` | on a subscription: `[doorbell u32][contract u16][0 u16]` | 0; `BAD_HANDLE` for another owner's subscription or one already bound |
 | `CLOSE` | `0x0e06` | on a subscription | 0 |
-| `CHANGES` | `0x0e07` | on the subscription it serves, or `-1`: `[prefix_len u16][prefix][token_len u16][token]` and the trailer; `data` receives the page | one page (below); `EBADF` for a subscription that is not the caller's |
+| `CHANGES` | `0x0e07` | on the subscription it serves, or `-1`: `[prefix_len u16][prefix][token_len u16][token]` and the trailer; `data` receives the page | one page (below); `BAD_HANDLE` for a subscription that is not the caller's |
 | `CAPS` | `0x0eff` | a 4-byte `arg` | 0; the word `SUBSCRIBE \| CHANGES` |
 | fence query | `0x00FE` | on a read slot or subscription | the `ViewConsistent` fence of what it observed |
 
 A precondition is `[kind u8][len u8][bytes]`: 0 any, 1 the key must be
 absent, 2 an etag (its first eight bytes, the revision it names). The kept
 block is `[key_ref_len u8][key_ref][retain_until_ms u64][legal_hold u8]`. This
-store keeps none of it: a `PUT` asking for any of it is refused `ENOSYS`, a
+store keeps none of it: a `PUT` asking for any of it is refused `UNKNOWN_OP`, a
 `HEAD` record's block is empty, and `RETAIN` and the `PUT_STREAMED_*` sequence
-are not served (`ENOSYS`). Keys are
+are not served (`UNKNOWN_OP`). Keys are
 1..=255 bytes (`KEY_MAX`). Read slots are indices `0..SLOTS`; subscriptions
 are `SUB_BAND + ordinal` (the subscription's place among the registry's
 subscription pages), so a fence query or `CLOSE` names one thing; the kernel
@@ -85,34 +85,34 @@ caller it is as if it were not open, as the host stores answer.
 
 | Answer | Meaning |
 |---|---|
-| `EINVAL` | a malformed or short argument, an `arg` without its fence trailer on `PUT`, `HEAD`, `DELETE`, `LIST` or `CHANGES` (refused before the op acts: nothing written, no page or fence delivered, even while the store would otherwise wait), a key past `KEY_MAX`, a durable subscription's owner name outside 1..=32 printable bytes or holding `/` |
-| `ENXIO` | `GET` or `HEAD` of a key that is not there |
-| `EEXIST` | a create-if-absent `PUT` lost to an existing key |
-| `EAGAIN` on a read | the store cannot answer now — its device is busy, it is still recovering, a walk is still paused, or this step's history budget is spent; a durable `SUBSCRIBE` whose cursor read the store refuses waits the same way. Nothing moved (no handle opened or closed, no page or fence written); ask again with the same request on a later step, never within the same one |
-| `EAGAIN` on a write | the etag precondition failed: the key moved |
-| `EINPROGRESS` | the write is not decided yet, or not taken yet; ask again with the same request |
-| `ENOMEM` | no heap for another read slot, subscription or answer; a subscription past the owner's quota; an output buffer too small for one entry |
-| `EOVERFLOW` | a value or page larger than the call's lengths can carry |
-| `ENOSYS` | an unknown op, a handle this caller did not open, or a durable `SUBSCRIBE` on a replica |
+| `INVALID` | a malformed or short argument, an `arg` without its fence trailer on `PUT`, `HEAD`, `DELETE`, `LIST` or `CHANGES` (refused before the op acts: nothing written, no page or fence delivered, even while the store would otherwise wait), a key past `KEY_MAX`, a durable subscription's owner name outside 1..=32 printable bytes or holding `/` |
+| `NOT_FOUND` | `GET` or `HEAD` of a key that is not there |
+| `EXISTS` | a create-if-absent `PUT` lost to an existing key |
+| `RETRY` on a read | the store cannot answer now — its device is busy, it is still recovering, a walk is still paused, or this step's history budget is spent; a durable `SUBSCRIBE` whose cursor read the store refuses waits the same way. Nothing moved (no handle opened or closed, no page or fence written); ask again with the same request on a later step, never within the same one |
+| `RETRY` on a write | the etag precondition failed: the key moved |
+| `IN_PROGRESS` | the write is not decided yet, or not taken yet; ask again with the same request |
+| `NO_MEMORY` | no heap for another read slot, subscription or answer; a subscription past the owner's quota; an output buffer too small for one entry |
+| `OVERFLOW` | a value or page larger than the call's lengths can carry |
+| `UNKNOWN_OP` | an unknown op, a handle this caller did not open, or a durable `SUBSCRIBE` on a replica |
 | `ERROR` | the store failed or is quarantined |
 
 ## Writes
 
 A write's answer is kept for its caller, keyed by `(caller, request
-bytes)`, so the re-ask after `EINPROGRESS` finds the same write and is
+bytes)`, so the re-ask after `IN_PROGRESS` finds the same write and is
 never applied twice, and another caller's write between a decision and its
 re-ask cannot take its answer. A re-ask that matches the caller's last
 request field for field and by a per-provider checksum of the value is not
 hashed again, so a large value is not rehashed on every ask.
 
 On a single node one write is in the log at a time: while the log is
-finishing a record no write is taken (`EINPROGRESS`). A write is applied
+finishing a record no write is taken (`IN_PROGRESS`). A write is applied
 only once every record before it is durable, so writes reach the store and
 its log in the order they are taken and each answer's revision is exactly
 its own. An answer goes when its caller collects it, when that caller asks
 a different write, or after `IDLE_STEPS` steps unasked; the write stands
 either way. With the heap spent on other callers' answers, a new write is
-not taken (`EINPROGRESS`) — another caller's answer is never dropped. A
+not taken (`IN_PROGRESS`) — another caller's answer is never dropped. A
 large value's upload resumes where it stopped when the store refuses a
 chunk for now: the chunks before it are neither built nor sent again.
 
@@ -170,7 +170,7 @@ either, or a revision this provider never reached, answers status 1,
 LOST. Each call is bounded (`LOG_SCAN_MAX` log entries,
 `HIST_VISIT_MAX` history versions, `WALK_STEP_BUDGET` versions across all
 callers per step); a page cut short ends with a token, and a read refused
-for the step's budget answers `EAGAIN` and rings its subscription again
+for the step's budget answers `RETRY` and rings its subscription again
 next step.
 
 ### Durable subscriptions
@@ -209,7 +209,7 @@ page, idempotent by key) but never lead. Each subscription made under an
 owner key writes the `subscription_generation` it read plus one, so the
 record names the subscription that last advanced it. On a replica, where
 the provider's own writes are not the group's, a durable `SUBSCRIBE` is
-`ENOSYS`.
+`UNKNOWN_OP`.
 
 The token `[T_CURSOR]` (one byte, 4) asks to go on from the cursor. The
 provider decides as [`watch_cursor::resume`] does — the change log answers
@@ -256,7 +256,7 @@ its own files (disk recovery, the command log's replay, a configured
 `snapshot_import`: a request pipeline that ends at the router
 and the store (an HTTP chain staging bodies here, in nanocloud's planes)
 feeds it without deadlocking it. A single-node worker answers a write in
-the call; a replica's write is answered `EINPROGRESS` until its own
+the call; a replica's write is answered `IN_PROGRESS` until its own
 proposal returns applied and its quorum fence arrives on `durability`,
 which the store's own proposal produces, not the feeding pipeline. An
 install that begins on `snapshot_import` pauses serving until its stream

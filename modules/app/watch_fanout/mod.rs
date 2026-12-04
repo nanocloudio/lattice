@@ -63,10 +63,6 @@
 //! drains it, and its plan closes only once its last frame is out.
 
 #![no_std]
-#![allow(
-    dead_code,
-    reason = "dead_code: mounts shared cores from modules/common whole and uses a subset of each"
-)]
 
 use core::ffi::c_void;
 
@@ -76,19 +72,19 @@ use fluxor_abi as abi;
 use fluxor_rt::*;
 
 #[path = "../../common/types.rs"]
-mod types;
+pub mod types;
 
 #[path = "../../common/wire.rs"]
-mod wire;
+pub mod wire;
 
 #[path = "../../common/telemetry.rs"]
-mod telemetry;
+pub mod telemetry;
 
 #[path = "../../common/watch_replay.rs"]
-mod watch_replay;
+pub mod watch_replay;
 
 #[path = "../../common/envelope.rs"]
-mod envelope;
+pub mod envelope;
 use envelope::{read_envelope, Chan, Inbox, ENVELOPE_HDR};
 
 use types::{
@@ -856,14 +852,6 @@ fn fill_answer(fanout: &mut FanoutState, result: u8, body: &[u8]) {
     next_fill(fanout);
 }
 
-/// A frame's revision: `[watch_id:8][kpg:2][rev:8]…`.
-fn frame_rev(f: &[u8]) -> u64 {
-    match f.get(10..18) {
-        Some(b) => u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]),
-        None => 0,
-    }
-}
-
 /// Order the gathered window by revision (stable: a revision's frames
 /// keep the order the provider gave them).
 fn sort_window(fanout: &mut FanoutState) {
@@ -969,10 +957,6 @@ fn send_window(fanout: &mut FanoutState) -> bool {
 }
 
 fluxor_rt::module_facts! { state: FanoutState }
-
-#[no_mangle]
-#[link_section = ".text.module_init"]
-pub extern "C" fn module_init(_syscalls: *const c_void) {}
 
 #[no_mangle]
 #[link_section = ".text.module_new"]

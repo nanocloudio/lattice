@@ -9,7 +9,7 @@ hardware_targets = ["bcm2712", "linux"]
 # provider (`kv_state_worker_store`). On a replicated store each node runs
 # one: it writes `writes` keys of its own (and, with `big`, one large
 # value, under `/probe-big/`), asking again while a write answers
-# EINPROGRESS, then checks the store holds as many changes under `/probe/`
+# IN_PROGRESS, then checks the store holds as many changes under `/probe/`
 # as keys — every write applied once, wherever it was proposed — and that
 # every node's large value reads back whole. `[probe]` lines in the boot
 # log are what the suites read.

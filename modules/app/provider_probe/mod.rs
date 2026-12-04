@@ -7,14 +7,10 @@
 
 #![no_std]
 #![allow(
-    dead_code,
-    reason = "dead_code: mounts shared cores from modules/common whole and uses a subset of each"
-)]
-#![allow(
     clippy::not_unsafe_ptr_arg_deref,
-    clippy::too_many_arguments,
-    clippy::duplicate_mod,
-    reason = "fluxor module ABI: raw-pointer entry points are the contract, ABI fns carry a fixed arity, and the PIC build #[path]-remounts shared common code"
+    reason = "provider_probe's module_new and module_step dereference the state, params and \
+              syscall-table pointers the runtime hands them; their validity is the module \
+              ABI's contract, which also fixes their signatures"
 )]
 use core::ffi::c_void;
 
@@ -24,23 +20,18 @@ use fluxor_abi as abi;
 use fluxor_rt::*;
 
 #[path = "../../common/held_read.rs"]
-mod held_read;
+pub mod held_read;
 use held_read::{HeldRead, Read};
 
 use abi::contracts::storage::object::{write_answer, WriteAnswer};
 use abi::contracts::storage::{namespace, object};
 
 const OBJ_PUT: u32 = abi::registry::storage_object::PUT;
-const OBJ_GET: u32 = abi::registry::storage_object::GET;
-const OBJ_RANGE_GET: u32 = abi::registry::storage_object::RANGE_GET;
-const OBJ_CLOSE: u32 = abi::registry::storage_object::CLOSE;
 const NS_LIST: u32 = abi::registry::storage_namespace::LIST;
 const NS_CHANGES: u32 = abi::registry::storage_namespace::CHANGES;
-const EINVAL: i32 = -22;
-const ENXIO: i32 = -6;
-/// A read's "not yet": the store answers it later, and nothing may be
-/// concluded from it (never absent, never empty, never short).
-const EAGAIN: i32 = -11;
+// `RETRY` is a read's "not yet": the store answers it later, and nothing may
+// be concluded from it (never absent, never empty, never short).
+use abi::kernel_abi::answer::{INVALID, RETRY};
 /// A change count not yet read for the key count beside it, logged as
 /// `changes=?`: a line never pairs this check's keys with an earlier
 /// check's changes.
@@ -109,7 +100,7 @@ struct ProbeState {
     /// only when it changes.
     last: u64,
     /// Each node's large value as last read here: its length, or the
-    /// errno; and the nodes whose bytes were not its pattern.
+    /// answer; and the nodes whose bytes were not its pattern.
     reads: [i32; MAX_NODES],
     wrong: u8,
     /// The nodes whose large values have read back whole (each is read
@@ -232,7 +223,7 @@ unsafe fn put(
         kept: object::Kept::none(),
     };
     let Some(n) = object::put::encode(&mut arg, &req) else {
-        return WriteAnswer::Decided(EINVAL);
+        return WriteAnswer::Decided(INVALID);
     };
     let answer = write_answer((sys.provider_call)(
         -1,
@@ -261,7 +252,7 @@ fn caller(sys: &SyscallTable) -> impl FnMut(i32, u32, &mut [u8], &mut [u8]) -> i
 }
 
 /// The keys under `prefix` (one LIST page into `page`), or a negative
-/// errno.
+/// answer.
 unsafe fn count_keys(sys: &SyscallTable, prefix: &[u8], page: &mut [u8]) -> i32 {
     let mut arg = [0u8; 64 + FENCE_CAP];
     let req = namespace::list::Request {
@@ -269,7 +260,7 @@ unsafe fn count_keys(sys: &SyscallTable, prefix: &[u8], page: &mut [u8]) -> i32 
         cursor: &[],
     };
     let Some(p) = namespace::list::encode_request(&mut arg, &req) else {
-        return EINVAL;
+        return INVALID;
     };
     let n = (sys.provider_call)(
         -1,
@@ -301,7 +292,7 @@ unsafe fn count_keys(sys: &SyscallTable, prefix: &[u8], page: &mut [u8]) -> i32 
 }
 
 /// The keys changed under `prefix` after revision `since` (CHANGES, paged
-/// to its end), or a negative errno.
+/// to its end), or a negative answer.
 unsafe fn count_changes(sys: &SyscallTable, prefix: &[u8], since: u64, page: &mut [u8]) -> i32 {
     let mut token = [0u8; 320];
     let mut tlen = 8usize;
@@ -314,7 +305,7 @@ unsafe fn count_changes(sys: &SyscallTable, prefix: &[u8], since: u64, page: &mu
             token: &token[..tlen],
         };
         let Some(p) = namespace::changes::encode_request(&mut arg, &req) else {
-            return EINVAL;
+            return INVALID;
         };
         let n = (sys.provider_call)(
             -1,
@@ -495,13 +486,13 @@ unsafe fn step_verify(s: &mut ProbeState, sys: &SyscallTable) {
     if (!s.resume && !s.step.is_multiple_of(VERIFY_EVERY)) || s.page.is_null() {
         return;
     }
-    // A read that answers EAGAIN decides nothing: the check is held where
+    // A read that answers RETRY decides nothing: the check is held where
     // it stopped (what it has read kept) and resumed next step.
     s.resume = true;
     let page = core::slice::from_raw_parts_mut(s.page, page_bytes(s.big as usize));
     if !s.keys_done {
         let keys = count_keys(sys, b"/probe/", page);
-        if keys == EAGAIN {
+        if keys == RETRY {
             return;
         }
         s.pass_keys = keys;
@@ -515,7 +506,7 @@ unsafe fn step_verify(s: &mut ProbeState, sys: &SyscallTable) {
     // call here, so it is made once the keys have stopped arriving.
     if !s.changes_done && keys == s.keys_seen && keys > 0 {
         let changes = count_changes(sys, b"/probe/", 1, page);
-        if changes == EAGAIN {
+        if changes == RETRY {
             return;
         }
         s.changes_seen = changes;
@@ -587,10 +578,6 @@ unsafe fn step_verify(s: &mut ProbeState, sys: &SyscallTable) {
     }
     log(sys, &m, n);
 }
-
-#[no_mangle]
-#[link_section = ".text.module_init"]
-pub extern "C" fn module_init(_syscalls: *const c_void) {}
 
 #[no_mangle]
 #[link_section = ".text.module_new"]

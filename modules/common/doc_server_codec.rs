@@ -25,11 +25,6 @@
 //! (`mongo_dialect.rs`). This file frames and reads BSON and builds the
 //! reply shapes; it decides nothing about a document.
 
-#![allow(
-    dead_code,
-    reason = "shared via #[path] into the anchor module and host tests; each consumer uses a subset"
-)]
-
 // One mount chain: the BSON primitives are the client connector's, so
 // the two sides share one encoding by construction.
 #[path = "mongo_core.rs"]
@@ -56,42 +51,46 @@ pub struct Request<'a> {
     pub body: &'a [u8],
 }
 
+/// An OP_MSG this codec cannot take: its framing is unrecoverable.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Malformed;
+
 /// Parse one complete OP_MSG from `buf`. `Ok(None)` = incomplete,
 /// `Err` = malformed (close the connection: framing is unrecoverable).
-pub fn parse_op_msg(buf: &[u8]) -> Result<Option<(Request<'_>, usize)>, ()> {
+pub fn parse_op_msg(buf: &[u8]) -> Result<Option<(Request<'_>, usize)>, Malformed> {
     if buf.len() < 4 {
         return Ok(None);
     }
-    let len = i32::from_le_bytes(buf[0..4].try_into().map_err(|_| ())?) as usize;
+    let len = i32::from_le_bytes(buf[0..4].try_into().map_err(|_| Malformed)?) as usize;
     if !(21..=MAX_BSON + 21).contains(&len) {
-        return Err(()); // header(16) + flags(4) + kind(1) + minimal doc
+        return Err(Malformed); // header(16) + flags(4) + kind(1) + minimal doc
     }
     if buf.len() < len {
         return Ok(None);
     }
-    let request_id = i32::from_le_bytes(buf[4..8].try_into().map_err(|_| ())?);
-    let opcode = i32::from_le_bytes(buf[12..16].try_into().map_err(|_| ())?);
+    let request_id = i32::from_le_bytes(buf[4..8].try_into().map_err(|_| Malformed)?);
+    let opcode = i32::from_le_bytes(buf[12..16].try_into().map_err(|_| Malformed)?);
     if opcode != OP_MSG {
-        return Err(());
+        return Err(Malformed);
     }
-    let flags = u32::from_le_bytes(buf[16..20].try_into().map_err(|_| ())?);
+    let flags = u32::from_le_bytes(buf[16..20].try_into().map_err(|_| Malformed)?);
     // checksumPresent / moreToCome / exhaustAllowed are the defined
     // bits; anything REQUIRED (bit 16..) refuses. moreToCome from a
     // client is a fire-and-forget write — refuse rather than silently
     // not replying (unsupported, not approximated).
     if flags & 0xFFFF_0002 != 0 {
-        return Err(());
+        return Err(Malformed);
     }
     if buf[20] != 0 {
-        return Err(()); // kind-1 document sequences: not accepted yet
+        return Err(Malformed); // kind-1 document sequences: not accepted yet
     }
     let doc = &buf[21..len];
     if doc.len() < 5 {
-        return Err(());
+        return Err(Malformed);
     }
-    let dlen = i32::from_le_bytes(doc[0..4].try_into().map_err(|_| ())?) as usize;
+    let dlen = i32::from_le_bytes(doc[0..4].try_into().map_err(|_| Malformed)?) as usize;
     if dlen != doc.len() {
-        return Err(());
+        return Err(Malformed);
     }
     Ok(Some((
         Request {

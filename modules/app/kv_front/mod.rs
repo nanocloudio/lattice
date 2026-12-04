@@ -60,14 +60,15 @@
 
 #![no_std]
 #![allow(
-    dead_code,
-    reason = "dead_code: mounts shared cores from modules/common whole and uses a subset of each"
+    clippy::not_unsafe_ptr_arg_deref,
+    reason = "kv_front's module_new, module_step and module_drain dereference the state, \
+              params and syscall-table pointers the runtime hands them; their validity is the \
+              module ABI's contract, which also fixes their signatures"
 )]
 #![allow(
-    clippy::not_unsafe_ptr_arg_deref,
-    clippy::too_many_arguments,
     clippy::duplicate_mod,
-    reason = "fluxor module ABI: raw-pointer entry points are the contract, ABI fns carry a fixed arity, and the PIC build #[path]-remounts shared common code"
+    reason = "kv_front reaches types.rs through more than one mount: its own and a mounted \
+              core's, which must agree on one set of types"
 )]
 use core::ffi::c_void;
 
@@ -77,15 +78,15 @@ use fluxor_abi as abi;
 use fluxor_rt::*;
 
 #[path = "../../common/wire.rs"]
-mod wire;
+pub mod wire;
 use wire::{FRAME_PAYLOAD_MAX, MSG_KV_REQUEST, MSG_KV_RESPONSE};
 
 #[path = "../../common/envelope.rs"]
-mod envelope;
+pub mod envelope;
 use envelope::{read_envelope, Inbox, ENVELOPE_HDR};
 
 #[path = "../../common/kv_front_core.rs"]
-mod kv_front_core;
+pub mod kv_front_core;
 use kv_front_core::kv_large::{self, Act, LargeError, Session};
 use kv_front_core::types::{
     KV_RESULT_INTERNAL, KV_RESULT_TOO_LARGE, PROTO_REDIS, REQ_SERIALIZABLE,
@@ -95,7 +96,7 @@ use kv_front_core::{
 };
 
 #[path = "../../common/query_exchange.rs"]
-mod query_exchange;
+pub mod query_exchange;
 use query_exchange::exchange::{op, outcome, RECORD_MAX};
 use query_exchange::QueryDesk;
 
@@ -168,10 +169,6 @@ struct FrontState {
 }
 
 fluxor_rt::module_facts! { state: FrontState }
-
-#[no_mangle]
-#[link_section = ".text.module_init"]
-pub extern "C" fn module_init(_syscalls: *const c_void) {}
 
 #[no_mangle]
 #[link_section = ".text.module_new"]

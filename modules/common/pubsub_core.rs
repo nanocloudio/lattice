@@ -12,11 +12,6 @@
 //! lifecycle around it. Dual-target: host-tested here, compiled into the
 //! `pubsub_worker` module.
 
-#![allow(
-    dead_code,
-    reason = "shared via #[path] into the pubsub_worker module; host tests use the rest"
-)]
-
 /// Subscriptions per session (exact + pattern combined).
 pub const MAX_SUBS_PER_SESSION: usize = 16;
 /// Bytes per channel or pattern name.

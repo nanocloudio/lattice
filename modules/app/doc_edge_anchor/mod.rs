@@ -41,14 +41,10 @@
 
 #![no_std]
 #![allow(
-    dead_code,
-    reason = "dead_code: mounts shared cores from modules/common whole and uses a subset of each"
-)]
-#![allow(
     clippy::not_unsafe_ptr_arg_deref,
-    clippy::too_many_arguments,
-    clippy::duplicate_mod,
-    reason = "fluxor module ABI: raw-pointer entry points are the contract, ABI fns carry a fixed arity, and the PIC build #[path]-remounts shared common code"
+    reason = "doc_edge_anchor's module_new and module_step dereference the state, params and \
+              syscall-table pointers the runtime hands them; their validity is the module \
+              ABI's contract, which also fixes their signatures"
 )]
 use core::ffi::c_void;
 
@@ -58,21 +54,21 @@ use fluxor_abi as abi;
 use fluxor_rt::*;
 
 #[path = "../../common/types.rs"]
-mod types;
+pub mod types;
 
 #[path = "../../common/wire.rs"]
-mod wire;
+pub mod wire;
 
 // One mount chain: the dialect mounts the OP_MSG codec and the document
 // wire beneath it.
 #[path = "../../common/mongo_dialect.rs"]
-mod mongo;
+pub mod mongo;
 
 #[path = "../../common/telemetry.rs"]
-mod telemetry;
+pub mod telemetry;
 
 #[path = "../../common/envelope.rs"]
-mod envelope;
+pub mod envelope;
 use envelope::{read_envelope, Inbox, ENVELOPE_HDR};
 
 use abi::contracts::net::net_proto::{
@@ -178,22 +174,6 @@ struct Cursor {
     remaining: u32,
     coll_len: u8,
     coll: [u8; NAME_MAX],
-}
-
-impl Cursor {
-    const fn free() -> Self {
-        Cursor {
-            id: 0,
-            slot: 0,
-            req_len: 0,
-            req: [0; DOC_REQUEST_MAX],
-            cont_len: 0,
-            cont: [0; 16 + MAX_CONTINUE_KEY],
-            remaining: 0,
-            coll_len: 0,
-            coll: [0; NAME_MAX],
-        }
-    }
 }
 
 fluxor_rt::define_params! {
@@ -931,24 +911,6 @@ fn cmd_kill_cursors(anchor: &mut AnchorState, body: &[u8]) {
             b"malformed killCursors",
         ),
     }
-}
-
-fn fmt_index(i: usize, out: &mut [u8; 20]) -> usize {
-    let mut tmp = [0u8; 20];
-    let mut v = i;
-    let mut k = 0;
-    loop {
-        tmp[k] = b'0' + (v % 10) as u8;
-        v /= 10;
-        k += 1;
-        if v == 0 {
-            break;
-        }
-    }
-    for j in 0..k {
-        out[j] = tmp[k - 1 - j];
-    }
-    k
 }
 
 // ── update / delete: one statement at a time ─────────────────────────
@@ -1717,7 +1679,7 @@ fn drain_slot(anchor: &mut AnchorState, idx: usize) {
         buf[..len].copy_from_slice(&anchor.slots[idx].recv[..len]);
         match codec::parse_op_msg(&buf[..len]) {
             Ok(None) => return,
-            Err(()) => {
+            Err(codec::Malformed) => {
                 anchor.slots[idx].state = S_CLOSING;
                 return;
             }
@@ -1812,10 +1774,6 @@ fluxor_rt::module_facts! {
     state: AnchorState,
     records: [in 0 NET_IN_ACCEPTS_RECORD = ENVELOPE_HDR + RECV_BUF + 16, out 0 NET_OUT_MAX_RECORD = NET_FRAME_HDR + CONN_ID_LEN + NET_CHUNK],
 }
-
-#[no_mangle]
-#[link_section = ".text.module_init"]
-pub extern "C" fn module_init(_syscalls: *const c_void) {}
 
 #[no_mangle]
 #[link_section = ".text.module_new"]

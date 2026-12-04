@@ -31,14 +31,15 @@
 
 #![no_std]
 #![allow(
-    dead_code,
-    clippy::duplicate_mod,
-    reason = "dead_code: mounts shared cores from modules/common whole and uses a subset of each; duplicate_mod: a shared core is mounted under more than one path"
+    clippy::not_unsafe_ptr_arg_deref,
+    reason = "prometheus_edge_anchor's module_new and module_step dereference the state, \
+              params and syscall-table pointers the runtime hands them; their validity is the \
+              module ABI's contract, which also fixes their signatures"
 )]
 #![allow(
-    clippy::not_unsafe_ptr_arg_deref,
-    clippy::too_many_arguments,
-    reason = "fluxor module ABI: raw-pointer entry points are the contract and ABI fns carry a fixed arity"
+    clippy::duplicate_mod,
+    reason = "prometheus_edge_anchor reaches tsquery_core.rs through more than one mount: its \
+              own and a mounted core's, which must agree on one set of types"
 )]
 use core::ffi::c_void;
 
@@ -48,30 +49,30 @@ use fluxor_abi as abi;
 use fluxor_rt::*;
 
 #[path = "../../common/envelope.rs"]
-mod envelope;
+pub mod envelope;
 #[path = "../../common/http_min.rs"]
-mod http_min;
+pub mod http_min;
 #[path = "../../common/models.rs"]
-mod models;
+pub mod models;
 #[path = "../../common/prom_remote_write.rs"]
-mod prom_remote_write;
+pub mod prom_remote_write;
 #[path = "../../common/snappy_min.rs"]
-mod snappy_min;
+pub mod snappy_min;
 #[path = "../../common/telemetry.rs"]
-mod telemetry;
+pub mod telemetry;
 #[path = "../../common/types.rs"]
-mod types;
+pub mod types;
 #[path = "../../common/wire.rs"]
-mod wire;
+pub mod wire;
 use envelope::{read_envelope, Inbox, ENVELOPE_HDR};
 // MetricsQL carries the PromQL front-end and re-exports its core
 // (`metricsql_front::core`); the anchor uses that one copy (`tq`).
 #[path = "../../common/kql_front.rs"]
-mod kql_front;
+pub mod kql_front;
 #[path = "../../common/metricsql_front.rs"]
-mod metricsql_front;
+pub mod metricsql_front;
 #[path = "../../common/prom_result.rs"]
-mod prom_result;
+pub mod prom_result;
 
 use abi::contracts::net::net_proto::{
     conn_id, CMD_BIND as NET_CMD_BIND, CMD_CLOSE as NET_CMD_CLOSE, CMD_SEND as NET_CMD_SEND,
@@ -2168,10 +2169,6 @@ fluxor_rt::module_facts! {
     state: AnchorState,
     records: [in 0 NET_IN_ACCEPTS_RECORD = ENVELOPE_HDR + SCRATCH_BUF, out 0 NET_OUT_MAX_RECORD = NET_FRAME_HDR + CONN_ID_LEN + NET_CHUNK],
 }
-
-#[no_mangle]
-#[link_section = ".text.module_init"]
-pub extern "C" fn module_init(_syscalls: *const c_void) {}
 
 #[no_mangle]
 #[link_section = ".text.module_new"]

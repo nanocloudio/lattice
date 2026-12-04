@@ -13,11 +13,6 @@
 //! Timestamps are seconds (the store keeps milliseconds); values are decimal
 //! strings, per the Prometheus wire contract.
 
-#![allow(
-    dead_code,
-    reason = "shared via #[path] into the PIC anchor module and host tests; each consumer uses a subset of the surface"
-)]
-
 #[path = "tsquery_core.rs"]
 pub mod core;
 

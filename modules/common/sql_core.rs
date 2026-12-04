@@ -15,8 +15,9 @@
 //! MySQL each had their own parser AND binder, they would inevitably
 //! disagree about what `INSERT INTO t VALUES (1)` means for a table with
 //! two columns — and the disagreement would be invisible until someone
-//! compared the two. So the dialect surface is a [`Dialect`] flag on ONE
-//! parser, and binding is shared outright.
+//! compared the two. So there is ONE parser, which accepts both
+//! dialects' spellings (quoting, type names, session statements) from
+//! either connector, and binding is shared outright.
 //!
 //! ## Parse and bind are separate passes, deliberately
 //!
@@ -65,16 +66,6 @@ pub const MAX_LIST_COLS: usize = 32;
 /// its own durable write and the executor holds them all in state while
 /// the batch is in flight.
 pub const MAX_INSERT_ROWS: usize = 8;
-
-// ── Dialect ───────────────────────────────────────────────────────────
-
-/// Which connector's syntax this text came from. The parser is shared;
-/// this only selects the small set of places the two genuinely differ.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Dialect {
-    Postgres,
-    MySql,
-}
 
 // ── Errors ────────────────────────────────────────────────────────────
 
@@ -421,15 +412,13 @@ fn parse_f64(text: &[u8]) -> Option<f64> {
 struct Parser<'a> {
     lex: Lexer<'a>,
     peeked: Option<Option<Tok<'a>>>,
-    dialect: Dialect,
 }
 
 impl<'a> Parser<'a> {
-    fn new(src: &'a [u8], dialect: Dialect) -> Self {
+    fn new(src: &'a [u8]) -> Self {
         Self {
             lex: Lexer::new(src),
             peeked: None,
-            dialect,
         }
     }
 
@@ -1054,11 +1043,11 @@ fn parse_type(p: &mut Parser<'_>) -> Result<LogicalType, SqlError> {
 /// Parse one statement. A trailing `;` is accepted; anything after it
 /// must be blank, because a multi-statement string executed as one would
 /// silently run something the caller did not see.
-pub fn parse(sql: &[u8], dialect: Dialect) -> Result<Statement<'_>, SqlError> {
+pub fn parse(sql: &[u8]) -> Result<Statement<'_>, SqlError> {
     if sql.len() > MAX_SQL_LEN {
         return Err(SqlError::TooLong);
     }
-    let mut p = Parser::new(sql, dialect);
+    let mut p = Parser::new(sql);
     let Some(first) = p.peek()? else {
         return Ok(Statement::Empty);
     };

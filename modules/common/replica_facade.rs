@@ -7,13 +7,8 @@
 //! KV / watch / lease state machines, so we can unit-test them on the
 //! host toolchain without spawning a fluxor binary.
 
-#![allow(
-    dead_code,
-    reason = "shared via #[path] into multiple modules; each consumer uses a subset of the surface"
-)]
-
 #[path = "types.rs"]
-mod types;
+pub mod types;
 
 use types::{
     CorrelationId, KpgId, KvEpoch, Revision, RoutingEpoch, SessionEpoch, SessionId, TenantId,

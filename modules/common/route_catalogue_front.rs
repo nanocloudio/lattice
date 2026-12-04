@@ -49,11 +49,6 @@
 //! ABORT of the held request leaves its generation staged for the next
 //! garbage-collection pass; nothing is owed.
 
-#![allow(
-    dead_code,
-    reason = "shared via #[path] into the front module and the host suite; each uses a subset of the surface"
-)]
-
 pub use fluxor_abi::contracts::exchange;
 
 use super::route_catalogue::{

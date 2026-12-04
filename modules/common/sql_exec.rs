@@ -112,7 +112,7 @@ pub const SQL_REQUEST_HEAD: usize = 8 + 1 + 4 + 1 + 2;
 ///  [col_count:u16]`.
 pub const SQL_RESPONSE_HEAD: usize = 8 + 1 + 1 + 1 + 8 + 2;
 
-/// `dialect` byte values, matching `sql_core::Dialect`.
+/// `dialect` byte values: the connector whose protocol carried the text.
 pub const DIALECT_POSTGRES: u8 = 0;
 pub const DIALECT_MYSQL: u8 = 1;
 

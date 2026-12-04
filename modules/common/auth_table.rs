@@ -5,11 +5,6 @@
 //! mounts it as a host module to exercise the lookup / decide logic
 //! directly under `cargo test`.
 
-#![allow(
-    dead_code,
-    reason = "exported surface is consumed by both PIC and host test paths"
-)]
-
 pub const MAX_PRINCIPALS: usize = 64;
 pub const CRED_MAX: usize = 96;
 pub const PRINCIPAL_NAME_MAX: usize = 32;

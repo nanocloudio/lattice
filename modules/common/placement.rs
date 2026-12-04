@@ -27,11 +27,6 @@
 //! is a real answer; a split recommendation that will not help is a
 //! wrong one.
 
-#![allow(
-    dead_code,
-    reason = "shared via #[path] into modules and host tests; each consumer uses a subset"
-)]
-
 /// Operator policy bounds. Every field is a REFUSAL threshold,
 /// never a target: the recommender may only say "no" more often as
 /// these tighten.

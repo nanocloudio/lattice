@@ -40,11 +40,6 @@
 //! shapes) and `doc_exec` — one mount chain, so the anchor mounts only
 //! this.
 
-#![allow(
-    dead_code,
-    reason = "shared via #[path] into the anchor module and host tests; each consumer uses a subset"
-)]
-
 #[path = "doc_server_codec.rs"]
 pub mod codec;
 

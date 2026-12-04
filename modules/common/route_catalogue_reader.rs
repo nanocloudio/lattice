@@ -39,11 +39,6 @@
 //! reorders, compaction and restarts. Mounted beside `route_catalogue.rs`
 //! (reached as `super::route_catalogue`).
 
-#![allow(
-    dead_code,
-    reason = "shared via #[path] into consumers and the host suite; each uses a subset of the surface"
-)]
-
 use super::route_catalogue::{
     content_address, key, parse_key, sha, validate_record, Active, Manifest, ManifestDigest,
     Parsed, Sealed, Service, StatusHead, DIGEST_LEN, ID_LEN, KEY_MAX,

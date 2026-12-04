@@ -42,7 +42,7 @@ pub(crate) unsafe fn emit_counters(sys: &crate::abi::SyscallTable, chan: i32, va
 ///
 /// The companion to [`emit_counters`] for values that are a *current
 /// state* rather than a monotonic total — phase discriminants, queue
-/// depths, latched errnos. Emitting those as `METRIC_COUNTER` would let
+/// depths, latched answers. Emitting those as `METRIC_COUNTER` would let
 /// a collector interpret a decrease as a counter reset and report a
 /// bogus rate; `METRIC_UPDOWN` is the gauge type (same choice fat32
 /// makes for its `file_count`).

@@ -97,24 +97,21 @@
 //! change is a format break requiring the corresponding version bump
 //! plus an explicit migration — never an update to the vector.
 
-#![allow(
-    dead_code,
-    reason = "shared via #[path] into multiple modules and host tests; each consumer uses a subset of the surface"
-)]
-
 #[path = "internal_key.rs"]
-mod internal_key;
+pub mod internal_key;
 #[path = "range_lifecycle.rs"]
-mod range_lifecycle;
+pub mod range_lifecycle;
 
 #[allow(
     unused_imports,
-    reason = "re-export surface: consumers of this contract file need the composed types without a second #[path] include"
+    reason = "the key layout re-exported for db_ops' consumers, so they need no second \
+              #[path] mount of internal_key"
 )]
 pub use internal_key::{DecodedKey, ValueKind, IDENTITY_PREFIX_LEN, KEY_FORMAT_VERSION};
 #[allow(
     unused_imports,
-    reason = "re-export surface: consumers of this contract file need the composed types without a second #[path] include"
+    reason = "the range descriptors re-exported for db_ops' consumers, so they need no \
+              second #[path] mount of range_lifecycle"
 )]
 pub use range_lifecycle::{
     Binding, Lifecycle, LifecycleError, LifecycleKind, LifecycleOperation, MergePhase,

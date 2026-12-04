@@ -24,14 +24,10 @@
 
 #![no_std]
 #![allow(
-    dead_code,
-    reason = "dead_code: mounts shared cores from modules/common whole and uses a subset of each"
-)]
-#![allow(
     clippy::not_unsafe_ptr_arg_deref,
-    clippy::too_many_arguments,
-    clippy::duplicate_mod,
-    reason = "duplicate_mod: a shared core is mounted under more than one path; clippy::not_unsafe_ptr_arg_deref, clippy::too_many_arguments: the module ABI entry points take raw state and syscall pointers whose validity is the runtime's half of the contract"
+    reason = "doc_json_dialect's module_new and module_step dereference the state, params and \
+              syscall-table pointers the runtime hands them; their validity is the module \
+              ABI's contract, which also fixes their signatures"
 )]
 #![allow(
     unexpected_cfgs,
@@ -45,36 +41,36 @@ use fluxor_abi as abi;
 use fluxor_rt::*;
 
 #[path = "../../common/types.rs"]
-mod types;
+pub mod types;
 
 #[path = "../../common/wire.rs"]
-mod wire;
+pub mod wire;
 
 #[path = "../../common/doc_exec.rs"]
-mod doc_exec;
+pub mod doc_exec;
 use doc_exec::{doc_catalog, doc_fields, doc_ops, doc_tree};
 
 #[path = "../../common/doc_json.rs"]
-mod doc_json;
+pub mod doc_json;
 
 #[path = "../../common/json_tree.rs"]
-mod json_tree;
+pub mod json_tree;
 
 #[path = "../../common/doc_schema.rs"]
-mod doc_schema;
+pub mod doc_schema;
 
 #[path = "../../common/doc_render.rs"]
-mod doc_render;
+pub mod doc_render;
 
 #[path = "../../common/doc_buf.rs"]
-mod doc_buf;
+pub mod doc_buf;
 use doc_buf::DocBuf;
 
 #[path = "../../common/telemetry.rs"]
-mod telemetry;
+pub mod telemetry;
 
 #[path = "../../common/envelope.rs"]
-mod envelope;
+pub mod envelope;
 use envelope::{read_envelope, Inbox};
 
 use doc_catalog::DescriptorWriter;
@@ -1502,10 +1498,6 @@ fn on_client(st: &mut DialectState, msg: u8, n: usize) {
 }
 
 // ── Module ABI ───────────────────────────────────────────────────────
-
-#[no_mangle]
-#[link_section = ".text.module_init"]
-pub extern "C" fn module_init(_syscalls: *const c_void) {}
 
 #[no_mangle]
 #[link_section = ".text.module_new"]

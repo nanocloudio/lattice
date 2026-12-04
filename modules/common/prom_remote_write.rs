@@ -13,11 +13,6 @@
 //! ```
 //! Labels include the reserved `__name__` carrying the metric name.
 
-#![allow(
-    dead_code,
-    reason = "shared via #[path] into the PIC anchor module and host tests; each consumer uses a subset of the surface"
-)]
-
 #[path = "tsquery_core.rs"]
 pub mod core;
 

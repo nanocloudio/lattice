@@ -62,25 +62,549 @@ forbid_inline_tests = ["modules", "tools"]
 mode                = "strict"
 max_inline_lines    = 80
 
-# Crate-root allows are permitted only where the cause is structural
-# (standards/lints.md). Two trees have one.
+# A crate-root (or module-level) `#![allow(...)]` is refused except for the
+# exact (file, lint) pairs below; a pair no file carries fails as stale.
 [[ci.hygiene.allow_crate_root]]
-prefix = "modules/"
-reason = """The PIC modules share the modules/common cores via \
-#[path]/include!, so every compile sees a whole core and uses a subset \
-(dead_code, duplicate_mod; unreachable_patterns where a defensive `_ =>` arm \
-is kept); the unused items live in the mounted source, not the file. \
-And the module ABI is unsafe by construction: each module exports fixed-arity \
-extern "C" entry points over raw pointers (not_unsafe_ptr_arg_deref, \
-too_many_arguments, missing_safety_doc)."""
+files = [
+    "modules/app/kv_front/mod.rs",
+    "modules/app/kv_request_router/mod.rs",
+    "modules/app/kv_state_worker/mod.rs",
+    "modules/app/lattice_data_anchor/mod.rs",
+    "modules/app/lattice_data_client/mod.rs",
+    "modules/app/memcached_datagram_anchor/mod.rs",
+    "modules/app/memcached_stream_anchor/mod.rs",
+    "modules/app/model_edge_anchor/mod.rs",
+    "modules/app/prometheus_edge_anchor/mod.rs",
+    "modules/app/range_supervisor/mod.rs",
+    "modules/app/redis_edge_anchor/mod.rs",
+    "modules/app/watch_registry/mod.rs",
+    "modules/common/cdc_feed.rs",
+    "modules/common/cdc_subscribe.rs",
+    "modules/common/data_surface.rs",
+]
+lints = ["clippy::duplicate_mod"]
+reason = """Each reaches a shared core both by its own mount and through a core it mounts, \
+so the two mounts agree on one set of types."""
 
 [[ci.hygiene.allow_crate_root]]
-prefix = "tests/harness/"
-reason = """A test driver: the integration suites assert through \
-unwrap/expect and report progress and skips on stdout by design, drive the \
-raw module ABI and child process groups (unsafe_code), and #[path]-mount the \
-no_std cores and codecs, each suite using a subset (dead_code, duplicate_mod, \
-unused_imports)."""
+files = ["modules/app/txn_coordinator/mod.rs"]
+lints = ["clippy::missing_safety_doc"]
+reason = """txn_coordinator's unsafe helpers share the one contract its entry points state."""
+
+[[ci.hygiene.allow_crate_root]]
+files = [
+    "modules/app/backup_coordinator/mod.rs",
+    "modules/app/cassandra_client/mod.rs",
+    "modules/app/cdc_front/mod.rs",
+    "modules/app/cdc_pump/mod.rs",
+    "modules/app/compaction_coordinator/mod.rs",
+    "modules/app/doc_edge_anchor/mod.rs",
+    "modules/app/doc_json_dialect/mod.rs",
+    "modules/app/doc_wire_anchor/mod.rs",
+    "modules/app/document_executor/mod.rs",
+    "modules/app/elastic_split_driver/mod.rs",
+    "modules/app/etcd_edge_anchor/mod.rs",
+    "modules/app/exchange_cli/mod.rs",
+    "modules/app/kv_front/mod.rs",
+    "modules/app/kv_request_router/mod.rs",
+    "modules/app/kv_state_worker/mod.rs",
+    "modules/app/lattice_data_anchor/mod.rs",
+    "modules/app/lattice_data_client/mod.rs",
+    "modules/app/lease_manager/mod.rs",
+    "modules/app/loopback_sink/mod.rs",
+    "modules/app/memcached_datagram_anchor/mod.rs",
+    "modules/app/memcached_stream_anchor/mod.rs",
+    "modules/app/model_edge_anchor/mod.rs",
+    "modules/app/mongo_client/mod.rs",
+    "modules/app/mysql_client/mod.rs",
+    "modules/app/mysql_edge_anchor/mod.rs",
+    "modules/app/partition_demux/mod.rs",
+    "modules/app/pg_client/mod.rs",
+    "modules/app/pg_edge_anchor/mod.rs",
+    "modules/app/placement_advisor/mod.rs",
+    "modules/app/prometheus_edge_anchor/mod.rs",
+    "modules/app/provider_probe/mod.rs",
+    "modules/app/pubsub_worker/mod.rs",
+    "modules/app/range_supervisor/mod.rs",
+    "modules/app/rebalancer/mod.rs",
+    "modules/app/redis_client/mod.rs",
+    "modules/app/redis_edge_anchor/mod.rs",
+    "modules/app/route_catalogue_front/mod.rs",
+    "modules/app/session_relocator/mod.rs",
+    "modules/app/span_courier/mod.rs",
+    "modules/app/sql_front/mod.rs",
+    "modules/app/timestamp_allocator/mod.rs",
+    "modules/app/ttl_scheduler/mod.rs",
+    "modules/app/txn_coordinator/mod.rs",
+    "modules/app/watch_registry/mod.rs",
+    "modules/app/wide_edge_anchor/mod.rs",
+]
+lints = ["clippy::not_unsafe_ptr_arg_deref"]
+reason = """Module roots whose extern "C" entry points dereference the state, params and \
+syscall-table pointers the runtime hands them: their validity is the module \
+ABI's contract, which also fixes their signatures."""
+
+[[ci.hygiene.allow_crate_root]]
+files = [
+    "modules/app/doc_json_dialect/mod.rs",
+    "modules/app/document_executor/mod.rs",
+    "modules/app/kv_state_worker/mod.rs",
+    "modules/common/partition_map.rs",
+    "modules/common/store_provider.rs",
+    "modules/common/watch_hub.rs",
+]
+lints = ["unexpected_cfgs"]
+reason = """Capacity profiles (`profile_rp2350`, `profile_server`) and twin-module features \
+(`big`, `store_provider`) are declared only by the manifests of the variants \
+that build them."""
+
+[[ci.hygiene.allow_crate_root]]
+files = [
+    "tests/harness/tests/contract_kv_worker_waits.rs",
+    "tests/harness/tests/contract_probe_heap.rs",
+    "tests/harness/tests/contract_router_replicated.rs",
+    "tests/harness/tests/contract_router_unsupported.rs",
+    "tests/harness/tests/contract_store_twin_caller.rs",
+]
+lints = ["clippy::all", "non_upper_case_globals", "static_mut_refs", "unexpected_cfgs", "unreachable_patterns", "unused_attributes", "unused_mut"]
+reason = """These suites take a module's own mod.rs as their crate root (build.rs strips its \
+inner attributes): the module's PIC lint posture is its build's, not the \
+harness's."""
+
+[[ci.hygiene.allow_crate_root]]
+files = [
+    "tests/harness/build.rs",
+    "tests/harness/tests/cluster.rs",
+    "tests/harness/tests/contract_config_modules.rs",
+    "tests/harness/tests/contract_fd_cache.rs",
+    "tests/harness/tests/contract_txn_map_placement.rs",
+    "tests/harness/tests/disk_flush_step_budget.rs",
+    "tests/harness/tests/integration_kv.rs",
+    "tests/harness/tests/integration_kv_disk.rs",
+    "tests/harness/tests/integration_redis.rs",
+    "tests/harness/tests/live_catalogue_pairs.rs",
+    "tests/harness/tests/live_cdc.rs",
+    "tests/harness/tests/live_command_log.rs",
+    "tests/harness/tests/live_data_surface.rs",
+    "tests/harness/tests/live_disk_recovery.rs",
+    "tests/harness/tests/live_document.rs",
+    "tests/harness/tests/live_document_json.rs",
+    "tests/harness/tests/live_document_wire.rs",
+    "tests/harness/tests/live_memcached_udp.rs",
+    "tests/harness/tests/live_metrics.rs",
+    "tests/harness/tests/live_redis_anchor.rs",
+    "tests/harness/tests/live_redis_large.rs",
+    "tests/harness/tests/live_redis_values.rs",
+    "tests/harness/tests/live_relational.rs",
+    "tests/harness/tests/live_relocation.rs",
+    "tests/harness/tests/live_separated_document.rs",
+    "tests/harness/tests/live_separated_sql.rs",
+    "tests/harness/tests/live_store_provider.rs",
+    "tests/harness/tests/live_store_restore.rs",
+    "tests/harness/tests/live_ttl_clock.rs",
+    "tests/harness/tests/live_txn.rs",
+    "tests/harness/tests/loadtest_etcd.rs",
+    "tests/harness/tests/loadtest_etcd_history.rs",
+    "tests/harness/tests/loadtest_etcd_lease.rs",
+    "tests/harness/tests/loadtest_etcd_lease_handoff.rs",
+    "tests/harness/tests/loadtest_etcd_watch.rs",
+    "tests/harness/tests/loadtest_etcd_watch_compacted.rs",
+    "tests/harness/tests/loadtest_etcd_watch_handoff.rs",
+    "tests/harness/tests/loadtest_memcache.rs",
+    "tests/harness/tests/loadtest_multi_anchor.rs",
+    "tests/harness/tests/loadtest_redis.rs",
+    "tests/harness/tests/loadtest_redis_disk.rs",
+    "tests/harness/tests/loadtest_redis_disk_snap.rs",
+    "tests/harness/tests/loadtest_redis_fenced.rs",
+    "tests/harness/tests/loadtest_redis_lin.rs",
+    "tests/harness/tests/loadtest_redis_pubsub.rs",
+    "tests/harness/tests/loadtest_redis_pubsub_handoff.rs",
+    "tests/harness/tests/loadtest_rig_sustained.rs",
+    "tests/harness/tests/serialization_history.rs",
+    "tests/harness/tests/worker_effective_config.rs",
+]
+lints = ["clippy::disallowed_macros"]
+reason = """Integration and load suites report with println!, which clippy.toml reserves \
+for tests and tools."""
+
+[[ci.hygiene.allow_crate_root]]
+files = [
+    "tests/harness/benches/codec_l0.rs",
+    "tests/harness/tests/contract_catalogue_kpg.rs",
+    "tests/harness/tests/contract_catalogue_records.rs",
+    "tests/harness/tests/contract_cdc_feed.rs",
+    "tests/harness/tests/contract_cdc_subscribe.rs",
+    "tests/harness/tests/contract_command_log.rs",
+    "tests/harness/tests/contract_disk_room.rs",
+    "tests/harness/tests/contract_key_bounds.rs",
+    "tests/harness/tests/contract_key_profiles.rs",
+    "tests/harness/tests/contract_kv_front.rs",
+    "tests/harness/tests/contract_kv_large.rs",
+    "tests/harness/tests/contract_large_values.rs",
+    "tests/harness/tests/contract_memcached_udp.rs",
+    "tests/harness/tests/contract_query_exchange.rs",
+    "tests/harness/tests/contract_range_scan.rs",
+    "tests/harness/tests/contract_restore_exact.rs",
+    "tests/harness/tests/contract_retention_hold.rs",
+    "tests/harness/tests/contract_route_catalogue.rs",
+    "tests/harness/tests/contract_scan_versions.rs",
+    "tests/harness/tests/contract_scan_versions_window.rs",
+    "tests/harness/tests/contract_session_epoch.rs",
+    "tests/harness/tests/contract_session_handoff.rs",
+    "tests/harness/tests/contract_sql_front.rs",
+    "tests/harness/tests/contract_state_store.rs",
+    "tests/harness/tests/contract_store_provider.rs",
+    "tests/harness/tests/contract_store_provider_replicated.rs",
+    "tests/harness/tests/contract_ttl_persistence.rs",
+    "tests/harness/tests/contract_txn_coordinator.rs",
+    "tests/harness/tests/contract_unsupported_op.rs",
+    "tests/harness/tests/facade.rs",
+    "tests/harness/tests/integration_idempotency.rs",
+    "tests/harness/tests/integration_kv.rs",
+    "tests/harness/tests/integration_kv_disk.rs",
+    "tests/harness/tests/integration_memcache.rs",
+    "tests/harness/tests/integration_mvcc_history.rs",
+    "tests/harness/tests/integration_redis.rs",
+    "tests/harness/tests/integration_txn_2pc.rs",
+    "tests/harness/tests/live_data_surface.rs",
+    "tests/harness/tests/live_relational.rs",
+    "tests/harness/tests/live_separated_sql.rs",
+    "tests/harness/tests/serialization_history.rs",
+]
+lints = ["clippy::duplicate_mod"]
+reason = """A suite reaches a shared core both by its own mount and through a core it \
+mounts."""
+
+[[ci.hygiene.allow_crate_root]]
+files = [
+    "tests/harness/tests/contract_cdc_feed.rs",
+    "tests/harness/tests/contract_cdc_subscribe.rs",
+    "tests/harness/tests/contract_envelope.rs",
+    "tests/harness/tests/contract_kv_front.rs",
+    "tests/harness/tests/contract_query_exchange.rs",
+    "tests/harness/tests/contract_sql_front.rs",
+    "tests/harness/tests/contract_txn_coordinator.rs",
+    "tests/harness/tests/contract_txn_map_placement.rs",
+    "tests/harness/tests/integration_idempotency.rs",
+    "tests/harness/tests/integration_txn_2pc.rs",
+    "tests/harness/tests/live_cdc.rs",
+    "tests/harness/tests/live_metrics.rs",
+    "tests/harness/tests/live_relational.rs",
+    "tests/harness/tests/live_txn.rs",
+    "tests/harness/tests/loadtest_rig_sustained.rs",
+]
+lints = ["clippy::expect_used"]
+reason = """Test drivers: expect is how a failed expectation becomes a test failure."""
+
+[[ci.hygiene.allow_crate_root]]
+files = ["tests/harness/tests/contract_relational.rs"]
+lints = ["clippy::float_cmp"]
+reason = """The ordered-encoding tests assert float identity."""
+
+[[ci.hygiene.allow_crate_root]]
+files = [
+    "tests/harness/tests/contract_txn_coordinator.rs",
+    "tests/harness/tests/contract_txn_map_placement.rs",
+    "tests/harness/tests/integration_idempotency.rs",
+    "tests/harness/tests/integration_txn_2pc.rs",
+]
+lints = ["clippy::indexing_slicing"]
+reason = """Test drivers index fixtures they built; an out-of-range index is a test failure."""
+
+[[ci.hygiene.allow_crate_root]]
+files = [
+    "tests/harness/tests/contract_config_modules.rs",
+    "tests/harness/tests/contract_fd_cache.rs",
+    "tests/harness/tests/contract_fs_run_storage.rs",
+    "tests/harness/tests/contract_txn_map_placement.rs",
+    "tests/harness/tests/disk_flush_step_budget.rs",
+    "tests/harness/tests/integration_kv.rs",
+    "tests/harness/tests/integration_kv_disk.rs",
+    "tests/harness/tests/integration_memcache.rs",
+    "tests/harness/tests/integration_redis.rs",
+    "tests/harness/tests/live_cdc.rs",
+    "tests/harness/tests/live_memcached_udp.rs",
+    "tests/harness/tests/live_metrics.rs",
+    "tests/harness/tests/live_redis_anchor.rs",
+    "tests/harness/tests/live_redis_large.rs",
+    "tests/harness/tests/live_redis_values.rs",
+    "tests/harness/tests/live_relational.rs",
+    "tests/harness/tests/live_txn.rs",
+    "tests/harness/tests/loadtest_etcd.rs",
+    "tests/harness/tests/loadtest_etcd_history.rs",
+    "tests/harness/tests/loadtest_etcd_lease.rs",
+    "tests/harness/tests/loadtest_etcd_lease_handoff.rs",
+    "tests/harness/tests/loadtest_etcd_watch.rs",
+    "tests/harness/tests/loadtest_etcd_watch_compacted.rs",
+    "tests/harness/tests/loadtest_etcd_watch_handoff.rs",
+    "tests/harness/tests/loadtest_memcache.rs",
+    "tests/harness/tests/loadtest_multi_anchor.rs",
+    "tests/harness/tests/loadtest_redis.rs",
+    "tests/harness/tests/loadtest_redis_disk.rs",
+    "tests/harness/tests/loadtest_redis_disk_snap.rs",
+    "tests/harness/tests/loadtest_redis_fenced.rs",
+    "tests/harness/tests/loadtest_redis_lin.rs",
+    "tests/harness/tests/loadtest_redis_pubsub.rs",
+    "tests/harness/tests/loadtest_redis_pubsub_handoff.rs",
+    "tests/harness/tests/loadtest_rig_sustained.rs",
+    "tests/harness/tests/worker_effective_config.rs",
+]
+lints = ["clippy::print_stdout"]
+reason = """Integration and load suites report progress, measurements and skips on stdout."""
+
+[[ci.hygiene.allow_crate_root]]
+files = ["tests/harness/tests/facade.rs"]
+lints = ["clippy::too_many_arguments"]
+reason = """The facade suite mirrors the modules' call sites verbatim."""
+
+[[ci.hygiene.allow_crate_root]]
+files = [
+    "tests/harness/tests/contract_authority.rs",
+    "tests/harness/tests/contract_catalogue_kpg.rs",
+    "tests/harness/tests/contract_catalogue_records.rs",
+    "tests/harness/tests/contract_cdc_feed.rs",
+    "tests/harness/tests/contract_cdc_subscribe.rs",
+    "tests/harness/tests/contract_change_ring.rs",
+    "tests/harness/tests/contract_command_log.rs",
+    "tests/harness/tests/contract_data_surface.rs",
+    "tests/harness/tests/contract_db_context.rs",
+    "tests/harness/tests/contract_db_ops.rs",
+    "tests/harness/tests/contract_disk_room.rs",
+    "tests/harness/tests/contract_disk_store.rs",
+    "tests/harness/tests/contract_doc_fields.rs",
+    "tests/harness/tests/contract_doc_json.rs",
+    "tests/harness/tests/contract_doc_render.rs",
+    "tests/harness/tests/contract_doc_schema.rs",
+    "tests/harness/tests/contract_envelope.rs",
+    "tests/harness/tests/contract_etcd_txn_routing.rs",
+    "tests/harness/tests/contract_fd_cache.rs",
+    "tests/harness/tests/contract_fs_run_storage.rs",
+    "tests/harness/tests/contract_gc_floor.rs",
+    "tests/harness/tests/contract_graph_harness.rs",
+    "tests/harness/tests/contract_held_read.rs",
+    "tests/harness/tests/contract_http_min.rs",
+    "tests/harness/tests/contract_internal_key.rs",
+    "tests/harness/tests/contract_json_tree.rs",
+    "tests/harness/tests/contract_key_bounds.rs",
+    "tests/harness/tests/contract_key_profiles.rs",
+    "tests/harness/tests/contract_kql_front.rs",
+    "tests/harness/tests/contract_kv_chunks.rs",
+    "tests/harness/tests/contract_kv_front.rs",
+    "tests/harness/tests/contract_kv_large.rs",
+    "tests/harness/tests/contract_large_values.rs",
+    "tests/harness/tests/contract_memcached_udp.rs",
+    "tests/harness/tests/contract_metricsql_front.rs",
+    "tests/harness/tests/contract_models.rs",
+    "tests/harness/tests/contract_mvcc.rs",
+    "tests/harness/tests/contract_partition_map.rs",
+    "tests/harness/tests/contract_pg_wire.rs",
+    "tests/harness/tests/contract_placement.rs",
+    "tests/harness/tests/contract_prom_remote_write.rs",
+    "tests/harness/tests/contract_prom_result.rs",
+    "tests/harness/tests/contract_promql_front.rs",
+    "tests/harness/tests/contract_pubsub_core.rs",
+    "tests/harness/tests/contract_query_exchange.rs",
+    "tests/harness/tests/contract_range_lifecycle.rs",
+    "tests/harness/tests/contract_range_scan.rs",
+    "tests/harness/tests/contract_relational.rs",
+    "tests/harness/tests/contract_relocation_driver.rs",
+    "tests/harness/tests/contract_restore_exact.rs",
+    "tests/harness/tests/contract_retention_hold.rs",
+    "tests/harness/tests/contract_route_catalogue.rs",
+    "tests/harness/tests/contract_router_map.rs",
+    "tests/harness/tests/contract_scan_versions.rs",
+    "tests/harness/tests/contract_scan_versions_window.rs",
+    "tests/harness/tests/contract_session_epoch.rs",
+    "tests/harness/tests/contract_session_handoff.rs",
+    "tests/harness/tests/contract_snappy_min.rs",
+    "tests/harness/tests/contract_sql_front.rs",
+    "tests/harness/tests/contract_state_store.rs",
+    "tests/harness/tests/contract_store_provider.rs",
+    "tests/harness/tests/contract_store_provider_replicated.rs",
+    "tests/harness/tests/contract_store_registry.rs",
+    "tests/harness/tests/contract_tsquery_core.rs",
+    "tests/harness/tests/contract_ttl_clock.rs",
+    "tests/harness/tests/contract_ttl_persistence.rs",
+    "tests/harness/tests/contract_txn.rs",
+    "tests/harness/tests/contract_txn_coordinator.rs",
+    "tests/harness/tests/contract_txn_map_placement.rs",
+    "tests/harness/tests/contract_unsupported_op.rs",
+    "tests/harness/tests/contract_watch_cursor.rs",
+    "tests/harness/tests/contract_watch_overflow.rs",
+    "tests/harness/tests/contract_wire.rs",
+    "tests/harness/tests/contract_wire_parts.rs",
+    "tests/harness/tests/disk_flush_step_budget.rs",
+    "tests/harness/tests/integration_cql_server_codec.rs",
+    "tests/harness/tests/integration_doc_server_codec.rs",
+    "tests/harness/tests/integration_etcd.rs",
+    "tests/harness/tests/integration_idempotency.rs",
+    "tests/harness/tests/integration_kv.rs",
+    "tests/harness/tests/integration_kv_disk.rs",
+    "tests/harness/tests/integration_memcache.rs",
+    "tests/harness/tests/integration_mvcc_history.rs",
+    "tests/harness/tests/integration_mysql_server_codec.rs",
+    "tests/harness/tests/integration_pg_server_codec.rs",
+    "tests/harness/tests/integration_phase6b.rs",
+    "tests/harness/tests/integration_redis.rs",
+    "tests/harness/tests/integration_sql_core.rs",
+    "tests/harness/tests/integration_sql_exec.rs",
+    "tests/harness/tests/integration_ttl.rs",
+    "tests/harness/tests/integration_txn_2pc.rs",
+    "tests/harness/tests/integration_watch.rs",
+    "tests/harness/tests/integration_watch_replay.rs",
+    "tests/harness/tests/live_catalogue_pairs.rs",
+    "tests/harness/tests/live_cdc.rs",
+    "tests/harness/tests/live_memcached_udp.rs",
+    "tests/harness/tests/live_metrics.rs",
+    "tests/harness/tests/live_redis_anchor.rs",
+    "tests/harness/tests/live_redis_large.rs",
+    "tests/harness/tests/live_redis_values.rs",
+    "tests/harness/tests/live_relational.rs",
+    "tests/harness/tests/live_store_restore.rs",
+    "tests/harness/tests/live_txn.rs",
+    "tests/harness/tests/loadtest_etcd.rs",
+    "tests/harness/tests/loadtest_etcd_history.rs",
+    "tests/harness/tests/loadtest_etcd_lease.rs",
+    "tests/harness/tests/loadtest_etcd_lease_handoff.rs",
+    "tests/harness/tests/loadtest_etcd_watch.rs",
+    "tests/harness/tests/loadtest_etcd_watch_compacted.rs",
+    "tests/harness/tests/loadtest_etcd_watch_handoff.rs",
+    "tests/harness/tests/loadtest_memcache.rs",
+    "tests/harness/tests/loadtest_multi_anchor.rs",
+    "tests/harness/tests/loadtest_redis.rs",
+    "tests/harness/tests/loadtest_redis_disk.rs",
+    "tests/harness/tests/loadtest_redis_disk_snap.rs",
+    "tests/harness/tests/loadtest_redis_fenced.rs",
+    "tests/harness/tests/loadtest_redis_lin.rs",
+    "tests/harness/tests/loadtest_redis_pubsub.rs",
+    "tests/harness/tests/loadtest_redis_pubsub_handoff.rs",
+    "tests/harness/tests/loadtest_rig_sustained.rs",
+    "tests/harness/tests/worker_effective_config.rs",
+]
+lints = ["clippy::unwrap_used"]
+reason = """Test drivers: unwrap is how a failed expectation becomes a test failure."""
+
+[[ci.hygiene.allow_crate_root]]
+files = [
+    "tests/harness/tests/contract_catalogue_kpg.rs",
+    "tests/harness/tests/contract_catalogue_records.rs",
+    "tests/harness/tests/contract_cdc_feed.rs",
+    "tests/harness/tests/contract_cdc_subscribe.rs",
+    "tests/harness/tests/contract_clustor_limits.rs",
+    "tests/harness/tests/contract_command_log.rs",
+    "tests/harness/tests/contract_disk_room.rs",
+    "tests/harness/tests/contract_doc_exec.rs",
+    "tests/harness/tests/contract_doc_fields.rs",
+    "tests/harness/tests/contract_doc_json.rs",
+    "tests/harness/tests/contract_doc_ops.rs",
+    "tests/harness/tests/contract_doc_render.rs",
+    "tests/harness/tests/contract_doc_schema.rs",
+    "tests/harness/tests/contract_doc_tree.rs",
+    "tests/harness/tests/contract_envelope.rs",
+    "tests/harness/tests/contract_fs_run_storage.rs",
+    "tests/harness/tests/contract_held_read.rs",
+    "tests/harness/tests/contract_json_tree.rs",
+    "tests/harness/tests/contract_key_bounds.rs",
+    "tests/harness/tests/contract_key_profiles.rs",
+    "tests/harness/tests/contract_kv_chunks.rs",
+    "tests/harness/tests/contract_kv_large.rs",
+    "tests/harness/tests/contract_kv_worker_waits.rs",
+    "tests/harness/tests/contract_large_values.rs",
+    "tests/harness/tests/contract_memcached_udp.rs",
+    "tests/harness/tests/contract_mongo_dialect.rs",
+    "tests/harness/tests/contract_probe_heap.rs",
+    "tests/harness/tests/contract_route_catalogue.rs",
+    "tests/harness/tests/contract_router_replicated.rs",
+    "tests/harness/tests/contract_router_unsupported.rs",
+    "tests/harness/tests/contract_store_provider.rs",
+    "tests/harness/tests/contract_store_provider_replicated.rs",
+    "tests/harness/tests/contract_store_registry.rs",
+    "tests/harness/tests/contract_store_twin_caller.rs",
+    "tests/harness/tests/contract_unsupported_op.rs",
+    "tests/harness/tests/contract_watch_overflow.rs",
+    "tests/harness/tests/integration_cql_server_codec.rs",
+    "tests/harness/tests/integration_doc_server_codec.rs",
+    "tests/harness/tests/integration_mysql_server_codec.rs",
+    "tests/harness/tests/integration_pg_server_codec.rs",
+    "tests/harness/tests/integration_sql_core.rs",
+    "tests/harness/tests/integration_sql_exec.rs",
+    "tests/harness/tests/integration_watch_replay.rs",
+    "tests/harness/tests/live_catalogue_pairs.rs",
+    "tests/harness/tests/live_cdc.rs",
+    "tests/harness/tests/live_document.rs",
+    "tests/harness/tests/live_document_json.rs",
+    "tests/harness/tests/live_document_wire.rs",
+    "tests/harness/tests/live_relational.rs",
+    "tests/harness/tests/loadtest_rig_sustained.rs",
+    "tests/harness/tests/support/etcd_ready.rs",
+    "tests/harness/tests/support/fs_fake.rs",
+    "tests/harness/tests/support/graph.rs",
+    "tests/harness/tests/support/mvcc_harness.rs",
+    "tests/harness/tests/support/scratch_dir.rs",
+]
+lints = ["dead_code"]
+reason = """Suites #[path]-mount whole no_std cores and shared support modules; each uses \
+the part it tests."""
+
+[[ci.hygiene.allow_crate_root]]
+files = [
+    "tests/harness/tests/cluster.rs",
+    "tests/harness/tests/contract_cdc_feed.rs",
+    "tests/harness/tests/contract_cdc_subscribe.rs",
+    "tests/harness/tests/contract_command_log.rs",
+    "tests/harness/tests/contract_disk_room.rs",
+    "tests/harness/tests/contract_disk_store.rs",
+    "tests/harness/tests/contract_fs_run_storage.rs",
+    "tests/harness/tests/contract_key_bounds.rs",
+    "tests/harness/tests/contract_kv_large.rs",
+    "tests/harness/tests/contract_kv_worker_waits.rs",
+    "tests/harness/tests/contract_large_values.rs",
+    "tests/harness/tests/contract_probe_heap.rs",
+    "tests/harness/tests/contract_range_scan.rs",
+    "tests/harness/tests/contract_restore_exact.rs",
+    "tests/harness/tests/contract_retention_hold.rs",
+    "tests/harness/tests/contract_router_replicated.rs",
+    "tests/harness/tests/contract_router_unsupported.rs",
+    "tests/harness/tests/contract_scan_versions.rs",
+    "tests/harness/tests/contract_scan_versions_window.rs",
+    "tests/harness/tests/contract_state_store.rs",
+    "tests/harness/tests/contract_store_provider.rs",
+    "tests/harness/tests/contract_store_provider_replicated.rs",
+    "tests/harness/tests/contract_store_twin_caller.rs",
+    "tests/harness/tests/contract_ttl_clock.rs",
+    "tests/harness/tests/contract_ttl_persistence.rs",
+    "tests/harness/tests/contract_unsupported_op.rs",
+    "tests/harness/tests/facade.rs",
+    "tests/harness/tests/integration_kv.rs",
+    "tests/harness/tests/integration_kv_disk.rs",
+    "tests/harness/tests/integration_memcache.rs",
+    "tests/harness/tests/integration_mvcc_history.rs",
+    "tests/harness/tests/integration_redis.rs",
+    "tests/harness/tests/integration_ttl.rs",
+    "tests/harness/tests/support/graph.rs",
+]
+lints = ["unsafe_code"]
+reason = """Suites drive the raw module ABI and child process groups."""
+
+[[ci.hygiene.allow_crate_root]]
+files = [
+    "tests/harness/benches/codec_l0.rs",
+    "tests/harness/tests/contract_key_profiles.rs",
+    "tests/harness/tests/contract_kv_worker_waits.rs",
+    "tests/harness/tests/contract_memcached_udp.rs",
+    "tests/harness/tests/contract_probe_heap.rs",
+    "tests/harness/tests/contract_router_replicated.rs",
+    "tests/harness/tests/contract_router_unsupported.rs",
+    "tests/harness/tests/contract_store_twin_caller.rs",
+    "tests/harness/tests/integration_kv.rs",
+    "tests/harness/tests/integration_kv_disk.rs",
+    "tests/harness/tests/integration_memcache.rs",
+    "tests/harness/tests/integration_mvcc_history.rs",
+    "tests/harness/tests/integration_redis.rs",
+    "tests/harness/tests/integration_txn_2pc.rs",
+]
+lints = ["unused_imports"]
+reason = """Suites mount shared cores whose re-exports each suite uses in part."""
 
 [ci.test]
 # Project gates, run in order by the project-e2e phase (after the module

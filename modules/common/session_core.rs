@@ -18,11 +18,6 @@
 //! Dual-target: compiles into the no_std PIC modules and is
 //! `#[path]`-mounted into the host contract suites.
 
-#![allow(
-    dead_code,
-    reason = "shared via #[path] into multiple modules; each consumer uses a subset of the surface"
-)]
-
 /// Fluxor's SessionCtrlV1 contract, through the module's own `abi` mount.
 /// Consumers reach it as `session_core::session_ctrl`.
 pub use crate::abi::contracts::net::session_ctrl;

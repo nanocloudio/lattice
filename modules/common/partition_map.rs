@@ -34,15 +34,13 @@
 
 #![allow(
     unexpected_cfgs,
-    reason = "capacity profiles: `profile_rp2350` / `profile_server` are features the [[variant]]s of the modules that build them declare; a module without variants builds the Pi 5 default and declares neither"
-)]
-#![allow(
-    dead_code,
-    reason = "shared via #[path] into multiple modules and host tests; each consumer uses a subset of the surface"
+    reason = "partition_map sizes its tables by `profile_rp2350` / `profile_server`, features only the \
+              [[variant]]s of the modules that build them declare; a module without \
+              variants builds the Pi 5 default and declares neither"
 )]
 
 #[path = "db_context.rs"]
-mod db_context;
+pub mod db_context;
 
 pub use db_context::RetryClass;
 

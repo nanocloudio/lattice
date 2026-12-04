@@ -48,18 +48,14 @@
 
 #![no_std]
 #![allow(
+    clippy::not_unsafe_ptr_arg_deref,
+    reason = "document_executor's module_new and module_step dereference the state, params and \
+              syscall-table pointers the runtime hands them; their validity is the module \
+              ABI's contract, which also fixes their signatures"
+)]
+#![allow(
     unexpected_cfgs,
     reason = "`big` is document_executor_big's feature; this file is also document_executor, whose build declares none"
-)]
-#![allow(
-    dead_code,
-    reason = "dead_code: mounts shared cores from modules/common whole and uses a subset of each"
-)]
-#![allow(
-    clippy::not_unsafe_ptr_arg_deref,
-    clippy::too_many_arguments,
-    clippy::duplicate_mod,
-    reason = "duplicate_mod: a shared core is mounted under more than one path; clippy::not_unsafe_ptr_arg_deref, clippy::too_many_arguments: the module ABI entry points take raw state and syscall pointers whose validity is the runtime's half of the contract"
 )]
 use core::ffi::c_void;
 
@@ -69,47 +65,47 @@ use fluxor_abi as abi;
 use fluxor_rt::*;
 
 #[path = "../../common/types.rs"]
-mod types;
+pub mod types;
 
 #[path = "../../common/wire.rs"]
-mod wire;
+pub mod wire;
 
 #[path = "../../common/doc_buf.rs"]
-mod doc_buf;
+pub mod doc_buf;
 use doc_buf::DocBuf;
 
 #[path = "../../common/models.rs"]
-mod models;
+pub mod models;
 
 // `doc_exec` mounts `doc_tree`, `doc_catalog` and `doc_ops`: one mount,
 // one set of types.
 #[path = "../../common/doc_exec.rs"]
-mod doc_exec;
+pub mod doc_exec;
 
 #[path = "../../common/kv_large.rs"]
-mod kv_large;
+pub mod kv_large;
 
 // A JSON collection's records (`doc_codec`), read and written as a store's
 // other clients spell them: mounted beside `doc_exec`'s modules.
 #[path = "../../common/json_tree.rs"]
-mod json_tree;
+pub mod json_tree;
 
 #[path = "../../common/doc_schema.rs"]
-mod doc_schema;
+pub mod doc_schema;
 
 #[path = "../../common/doc_render.rs"]
-mod doc_render;
+pub mod doc_render;
 
 #[path = "../../common/doc_codec.rs"]
-mod doc_codec;
+pub mod doc_codec;
 
 use doc_exec::doc_fields;
 
 #[path = "../../common/telemetry.rs"]
-mod telemetry;
+pub mod telemetry;
 
 #[path = "../../common/envelope.rs"]
-mod envelope;
+pub mod envelope;
 use envelope::{read_envelope, Inbox, ENVELOPE_HDR};
 
 use doc_exec::doc_catalog::{
@@ -313,16 +309,6 @@ struct Queued {
     buf: [u8; DOC_REQUEST_MAX],
 }
 
-impl Queued {
-    const fn empty() -> Self {
-        Queued {
-            len: 0,
-            src: 0,
-            buf: [0; DOC_REQUEST_MAX],
-        }
-    }
-}
-
 #[repr(C)]
 struct ExecState {
     syscalls: *const SyscallTable,
@@ -337,7 +323,7 @@ struct ExecState {
     kv_inbox: Inbox,
     changes_inbox: Inbox,
     metrics_out: i32,
-    timer_fd: i32,
+    timer_handle: i32,
     inflight_since_ms: u64,
     kv_corr: u64,
     step_ctr: u32,
@@ -579,26 +565,6 @@ fn msg_identity() -> &'static [u8] {
     b"the operation would change an identity path"
 }
 #[inline(never)]
-fn msg_not_container() -> &'static [u8] {
-    b"the path runs through a value that is not an object or array"
-}
-#[inline(never)]
-fn msg_not_number() -> &'static [u8] {
-    b"the value is not a number"
-}
-#[inline(never)]
-fn msg_not_array() -> &'static [u8] {
-    b"the value is not an array"
-}
-#[inline(never)]
-fn msg_overflow() -> &'static [u8] {
-    b"integer overflow"
-}
-#[inline(never)]
-fn msg_decimal() -> &'static [u8] {
-    b"arithmetic on a decimal literal"
-}
-#[inline(never)]
 fn msg_too_large() -> &'static [u8] {
     b"the document is larger than the collection allows"
 }
@@ -739,11 +705,6 @@ fn field_into(
     }
     *resp_len += FIELD_HEAD + len;
     true
-}
-
-/// Room left for one more field's body.
-fn resp_room(exec: &ExecState) -> usize {
-    RESPONSE_MAX.saturating_sub(exec.resp_len + FIELD_HEAD)
 }
 
 /// Send the response and end the job.
@@ -1302,13 +1263,13 @@ fn on_kv_pending(exec: &mut ExecState, now: u64) {
 }
 
 fn arm_watchdog(exec: &mut ExecState) {
-    if exec.timer_fd < 0 || exec.syscalls.is_null() {
+    if exec.timer_handle < 0 || exec.syscalls.is_null() {
         return;
     }
     unsafe {
         let mut ms = WEDGE_TIMER_MS.to_le_bytes();
         ((*exec.syscalls).provider_call)(
-            exec.timer_fd,
+            exec.timer_handle,
             TIMER_SET,
             ms.as_mut_ptr(),
             4,
@@ -1319,12 +1280,12 @@ fn arm_watchdog(exec: &mut ExecState) {
 }
 
 fn disarm_watchdog(exec: &mut ExecState) {
-    if exec.timer_fd < 0 || exec.syscalls.is_null() {
+    if exec.timer_handle < 0 || exec.syscalls.is_null() {
         return;
     }
     unsafe {
         ((*exec.syscalls).provider_call)(
-            exec.timer_fd,
+            exec.timer_handle,
             TIMER_CANCEL,
             core::ptr::null_mut(),
             0,
@@ -5633,10 +5594,6 @@ fn dispatch_reply(exec: &mut ExecState, result: u8, revision: u64, body: &[u8]) 
 // ── Module ABI ────────────────────────────────────────────────────────
 
 #[no_mangle]
-#[link_section = ".text.module_init"]
-pub extern "C" fn module_init(_syscalls: *const c_void) {}
-
-#[no_mangle]
 #[link_section = ".text.module_new"]
 pub extern "C" fn module_new(
     in_chan: i32,
@@ -5684,7 +5641,8 @@ pub extern "C" fn module_new(
         exec.kv_out = dev_channel_port(sys, 1, 2);
         exec.metrics_out = dev_channel_port(sys, 1, 3);
         exec.changes_in = dev_channel_port(sys, 0, 3);
-        exec.timer_fd = (sys.provider_open)(TIMER_CONTRACT, TIMER_CREATE, core::ptr::null_mut(), 0);
+        exec.timer_handle =
+            (sys.provider_open)(TIMER_CONTRACT, TIMER_CREATE, core::ptr::null_mut(), 0);
     }
     // Without a KV path nothing can execute; refuse to start rather than
     // accept requests that would hang.

@@ -66,14 +66,15 @@
 
 #![no_std]
 #![allow(
-    dead_code,
-    clippy::duplicate_mod,
-    reason = "dead_code: mounts shared cores from modules/common whole and uses a subset of each; duplicate_mod: a shared core is mounted under more than one path"
+    clippy::not_unsafe_ptr_arg_deref,
+    reason = "model_edge_anchor's module_new and module_step dereference the state, params and \
+              syscall-table pointers the runtime hands them; their validity is the module \
+              ABI's contract, which also fixes their signatures"
 )]
 #![allow(
-    clippy::not_unsafe_ptr_arg_deref,
-    clippy::too_many_arguments,
-    reason = "fluxor module ABI: raw-pointer entry points are the contract and ABI fns carry a fixed arity"
+    clippy::duplicate_mod,
+    reason = "model_edge_anchor reaches db_ops.rs and types.rs through more than one mount: \
+              its own and a mounted core's, which must agree on one set of types"
 )]
 use core::ffi::c_void;
 
@@ -83,28 +84,28 @@ use fluxor_abi as abi;
 use fluxor_rt::*;
 
 #[path = "../../common/types.rs"]
-mod types;
+pub mod types;
 
 #[path = "../../common/wire.rs"]
-mod wire;
+pub mod wire;
 
 #[path = "../../common/redis_codec.rs"]
-mod redis_codec;
+pub mod redis_codec;
 
 #[path = "../../common/models.rs"]
-mod models;
+pub mod models;
 
 #[path = "../../common/telemetry.rs"]
-mod telemetry;
+pub mod telemetry;
 
 #[path = "../../common/db_ops.rs"]
-mod db_ops;
+pub mod db_ops;
 
 #[path = "../../common/hex_core.rs"]
-mod hex_core;
+pub mod hex_core;
 
 #[path = "../../common/envelope.rs"]
-mod envelope;
+pub mod envelope;
 use envelope::{read_envelope, Inbox, ENVELOPE_HDR};
 
 use abi::contracts::net::net_proto::{
@@ -232,8 +233,6 @@ struct AnchorState {
     // In-flight command.
     d_phase: u8,
     d_slot: u8,
-    /// What the completed op renders as (see R_*).
-    reply_kind: u8,
     cursor: u64,
     /// VECTOR.SIM/COS/ANN query + top-k accumulator.
     q: [f32; MAX_DIMS],
@@ -372,10 +371,6 @@ struct AnchorState {
     step_ctr: u64,
 }
 
-const R_OK: u8 = 0;
-const R_IDS: u8 = 1;
-const R_VSIM: u8 = 2;
-
 /// Id extraction mode for scan results.
 const ID_EDGE_SECOND: u8 = 0;
 const ID_POSTING_DOC: u8 = 1;
@@ -433,7 +428,6 @@ impl AnchorState {
         self.slots = [const { Slot::free() }; MAX_CONNS];
         self.d_phase = D_IDLE;
         self.d_slot = 0;
-        self.reply_kind = R_OK;
         self.cursor = 0;
         self.q = [0.0; MAX_DIMS];
         self.q_dims = 0;
@@ -918,7 +912,6 @@ fn begin_command(anchor: &mut AnchorState, idx: usize, recv: &[u8], argv: &Argv)
             reply_error_str(anchor, b"ERR internal");
             return;
         };
-        anchor.reply_kind = R_OK;
         let end_guard = BODY_AT + 3800;
         let mut p = BODY_AT;
         anchor.env[p..p + 2].copy_from_slice(&0u16.to_le_bytes());
@@ -966,7 +959,6 @@ fn begin_command(anchor: &mut AnchorState, idx: usize, recv: &[u8], argv: &Argv)
             reply_error_str(anchor, b"ERR internal");
             return;
         };
-        anchor.reply_kind = R_OK;
         // BOTH adjacency postings in one transaction: the adjacency
         // symmetry cannot be half-true after a crash.
         let end_guard = BODY_AT + 3800;
@@ -1155,7 +1147,6 @@ fn begin_command(anchor: &mut AnchorState, idx: usize, recv: &[u8], argv: &Argv)
         }
         let h = id32(arg(recv, argv, 1));
         let pairs = (argv.count as usize - 2) / 2;
-        anchor.reply_kind = R_OK;
         let end_guard = BODY_AT + 3800;
         let mut p = BODY_AT;
         anchor.env[p..p + 2].copy_from_slice(&0u16.to_le_bytes()); // 0 comparisons
@@ -1387,7 +1378,6 @@ fn begin_command(anchor: &mut AnchorState, idx: usize, recv: &[u8], argv: &Argv)
             reply_error_str(anchor, b"ERR too many terms");
             return;
         }
-        anchor.reply_kind = R_OK;
         // Every posting in ONE transaction: the document's terms move
         // together.
         let end_guard = BODY_AT + 3800;
@@ -1579,7 +1569,6 @@ fn begin_command(anchor: &mut AnchorState, idx: usize, recv: &[u8], argv: &Argv)
             reply_error_str(anchor, b"ERR internal");
             return;
         };
-        anchor.reply_kind = R_OK;
         let end_guard = BODY_AT + 3800;
         let mut p = BODY_AT;
         anchor.env[p..p + 2].copy_from_slice(&0u16.to_le_bytes()); // 0 comparisons
@@ -1717,7 +1706,6 @@ fn begin_command(anchor: &mut AnchorState, idx: usize, recv: &[u8], argv: &Argv)
             reply_error_str(anchor, b"ERR internal");
             return;
         };
-        anchor.reply_kind = R_OK;
         let mut p = BODY_AT;
         anchor.env[p..p + 2].copy_from_slice(&0u16.to_le_bytes());
         p += 2;
@@ -1945,7 +1933,6 @@ fn begin_command(anchor: &mut AnchorState, idx: usize, recv: &[u8], argv: &Argv)
             reply_error_str(anchor, b"ERR internal");
             return;
         };
-        anchor.reply_kind = R_OK;
         let end_guard = BODY_AT + 3800;
         let mut p = BODY_AT;
         anchor.env[p..p + 2].copy_from_slice(&0u16.to_le_bytes()); // 0 comparisons
@@ -2152,7 +2139,6 @@ fn begin_command(anchor: &mut AnchorState, idx: usize, recv: &[u8], argv: &Argv)
         anchor.ids_len = 0;
         anchor.ids_count = 0;
         anchor.id_mode = ID_ROLLUP;
-        anchor.reply_kind = R_IDS;
         let Some(bn) = stage_scan_bounds(anchor) else {
             reply_error_str(anchor, b"ERR internal");
             return;
@@ -2258,7 +2244,6 @@ fn start_id_scan(anchor: &mut AnchorState, keyspace: u32, prefix_body: &[u8], mo
     anchor.ids_len = 0;
     anchor.ids_count = 0;
     anchor.id_mode = mode;
-    anchor.reply_kind = R_IDS;
     let Some(bn) = stage_scan_bounds(anchor) else {
         return false;
     };
@@ -2414,7 +2399,6 @@ fn start_search_term_scan(anchor: &mut AnchorState, idx: usize, phase: u8) -> bo
         anchor.ids_len = 0;
         anchor.ids_count = 0;
         anchor.id_mode = ID_POSTING_DOC;
-        anchor.reply_kind = R_IDS;
     } else {
         anchor.feed_len = 0;
         anchor.feed_count = 0;
@@ -3073,7 +3057,6 @@ fn start_ts_scan(
     anchor.agg_min = 0.0;
     anchor.agg_max = 0.0;
     anchor.id_mode = id_mode;
-    anchor.reply_kind = R_IDS;
     let bn = stage_scan_bounds(anchor)?;
     Some(kv_send(anchor, KV_OP_RANGE_SCAN, bn, D_SCAN_OUT))
 }
@@ -4622,10 +4605,6 @@ fluxor_rt::module_facts! {
     state: AnchorState,
     records: [in 0 NET_IN_ACCEPTS_RECORD = ENVELOPE_HDR + SCRATCH_BUF, out 0 NET_OUT_MAX_RECORD = NET_FRAME_HDR + CONN_ID_LEN + NET_CHUNK],
 }
-
-#[no_mangle]
-#[link_section = ".text.module_init"]
-pub extern "C" fn module_init(_syscalls: *const c_void) {}
 
 #[no_mangle]
 #[link_section = ".text.module_new"]

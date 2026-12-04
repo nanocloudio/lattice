@@ -1,12 +1,6 @@
 //! Shared types and protocol constants for all Lattice fluxor modules.
 //!
-//! Pulled into each module via `#[path = "../../common/types.rs"] mod types;`.
-//! `#![allow(dead_code)]` because each module consumes a subset.
-
-#![allow(
-    dead_code,
-    reason = "shared via #[path] into multiple modules; each consumer uses a subset of the surface so single-module rustc invocations see unused items"
-)]
+//! Pulled into each module via `#[path = "../../common/types.rs"] pub mod types;`.
 
 // ── Tenant / routing identity ──────────────────────────────────────────
 

@@ -149,11 +149,6 @@
 //! The provider struct is ~2.4 MB: heap-allocate it zeroed (see
 //! `tests/contract_disk_store.rs::fresh_state`) exactly like `KvStore`.
 
-#![allow(
-    dead_code,
-    reason = "shared via #[path] into the PIC module and host tests; each consumer uses a subset of the surface"
-)]
-
 #[path = "internal_key.rs"]
 pub mod internal_key;
 #[path = "run_storage.rs"]
@@ -513,7 +508,7 @@ pub const MAX_MANIFEST_FILES: usize = 8;
 /// stack, once, at recovery.
 pub const MAX_LISTED_RUNS: usize = 1024;
 /// Orphans one overflowed recovery queues for deletion. The queue outlives
-/// a recovery attempt: a deleted the FS defers (E_AGAIN — on a large FAT32
+/// a recovery attempt: a deleted the FS defers (answer::RETRY — on a large FAT32
 /// root an unlink's directory walk spans steps) is asked again by the next
 /// attempt BEFORE anything is listed, because a listing between would walk
 /// the same directory and the deferred unlink would never finish.
@@ -1423,7 +1418,7 @@ pub struct DiskState {
     /// listing, 3 a referenced run absent, 4x `verify_run` (41 too
     /// short, 42 header, 43 read, 44 CRC, 45 trailing bytes, 46 footer),
     /// 5 orphan delete, 6 filter load, 7 unpublished-run delete, 8 the
-    /// record walk. A quarantine with no errno is explained by this.
+    /// record walk. A quarantine with no answer is explained by this.
     pub recover_refusal: u32,
     /// Orphan runs deleted by recoveries whose run listing overflowed.
     /// Kept across recovery attempts, as the queue below is.
@@ -2038,11 +2033,6 @@ impl DiskState {
         &e.key[..e.key_len as usize]
     }
 
-    fn mem_value(&self, pos: usize) -> &[u8] {
-        let e = &self.entries[self.order[pos] as usize];
-        &e.value[..e.value_len as usize]
-    }
-
     /// First position in `order[0..mem_count]` whose key is `>= key`.
     fn mem_lower_bound(&self, key: &[u8]) -> usize {
         let mut lo = 0usize;
@@ -2357,10 +2347,6 @@ impl RunScan {
             held_digest: 0,
             buf: [0u8; BLOCK_OVERHEAD + BLOCK_MAX_PAYLOAD],
         }
-    }
-
-    fn open(meta: &RunMeta) -> Self {
-        Self::open_at(meta, RUN_HDR_LEN as u64)
     }
 
     /// Open the run positioned at a block boundary. `start_off` comes
@@ -4431,7 +4417,7 @@ impl<'a, S: RunStorage> DiskStore<'a, S> {
         Ok(n)
     }
 
-    /// Delete the queued orphans in order. A delete that fails (E_AGAIN
+    /// Delete the queued orphans in order. A delete that fails (answer::RETRY
     /// included) returns with the queue where it stood, so the next
     /// attempt asks for that same run first.
     fn drain_sweep(&mut self) -> Result<(), StoreError> {

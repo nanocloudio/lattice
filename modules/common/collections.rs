@@ -8,11 +8,6 @@
 //! per-tenant queues, lease deadline lists, watch backlogs, and
 //! correlation tables Lattice modules need.
 
-#![allow(
-    dead_code,
-    reason = "shared via #[path] into multiple modules; each consumer uses a subset of the surface"
-)]
-
 use core::mem::MaybeUninit;
 
 /// Fixed-capacity ring buffer. `N` is the slot count; the buffer holds

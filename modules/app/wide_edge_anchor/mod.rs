@@ -29,14 +29,10 @@
 
 #![no_std]
 #![allow(
-    dead_code,
-    reason = "dead_code: mounts shared cores from modules/common whole and uses a subset of each"
-)]
-#![allow(
     clippy::not_unsafe_ptr_arg_deref,
-    clippy::too_many_arguments,
-    clippy::duplicate_mod,
-    reason = "fluxor module ABI: raw-pointer entry points are the contract, ABI fns carry a fixed arity, and the PIC build #[path]-remounts shared common code"
+    reason = "wide_edge_anchor's module_new and module_step dereference the state, params and \
+              syscall-table pointers the runtime hands them; their validity is the module \
+              ABI's contract, which also fixes their signatures"
 )]
 use core::ffi::c_void;
 
@@ -46,19 +42,19 @@ use fluxor_abi as abi;
 use fluxor_rt::*;
 
 #[path = "../../common/types.rs"]
-mod types;
+pub mod types;
 
 #[path = "../../common/wire.rs"]
-mod wire;
+pub mod wire;
 
 #[path = "../../common/cql_server_codec.rs"]
-mod codec;
+pub mod codec;
 
 #[path = "../../common/telemetry.rs"]
-mod telemetry;
+pub mod telemetry;
 
 #[path = "../../common/envelope.rs"]
-mod envelope;
+pub mod envelope;
 use envelope::{read_envelope, Inbox, ENVELOPE_HDR};
 
 use abi::contracts::net::net_proto::{
@@ -2025,7 +2021,10 @@ fn finish_select(anchor: &mut AnchorState, parsed: &CqlStatement<'_>) {
                 return;
             }
         }
-        rr.end_row();
+        if rr.end_row().is_none() {
+            reply_error(anchor, codec::ERR_SERVER, b"internal");
+            return;
+        }
         rendered += 1;
     }
     let n = rr.finish();
@@ -2091,7 +2090,7 @@ fn drain_slot(anchor: &mut AnchorState, idx: usize) {
                         return;
                     }
                 }
-                Err(()) => {
+                Err(codec::Refused) => {
                     let mut out = [0u8; 128];
                     if let Some(n) = codec::error(
                         stream,
@@ -2188,10 +2187,6 @@ fluxor_rt::module_facts! {
     state: AnchorState,
     records: [in 0 NET_IN_ACCEPTS_RECORD = ENVELOPE_HDR + SCRATCH_BUF, out 0 NET_OUT_MAX_RECORD = NET_FRAME_HDR + CONN_ID_LEN + NET_CHUNK],
 }
-
-#[no_mangle]
-#[link_section = ".text.module_init"]
-pub extern "C" fn module_init(_syscalls: *const c_void) {}
 
 #[no_mangle]
 #[link_section = ".text.module_new"]

@@ -22,14 +22,15 @@
 
 #![no_std]
 #![allow(
-    dead_code,
-    reason = "dead_code: mounts shared cores from modules/common whole and uses a subset of each"
+    clippy::not_unsafe_ptr_arg_deref,
+    reason = "kv_request_router's module_new and module_step dereference the state, params and \
+              syscall-table pointers the runtime hands them; their validity is the module \
+              ABI's contract, which also fixes their signatures"
 )]
 #![allow(
-    clippy::not_unsafe_ptr_arg_deref,
-    clippy::too_many_arguments,
     clippy::duplicate_mod,
-    reason = "fluxor module ABI: raw-pointer entry points are the contract, ABI fns carry a fixed arity, and the PIC build #[path]-remounts shared common code"
+    reason = "kv_request_router reaches db_context.rs through more than one mount: its own and \
+              a mounted core's, which must agree on one set of types"
 )]
 use core::ffi::c_void;
 
@@ -39,19 +40,19 @@ use fluxor_abi as abi;
 use fluxor_rt::*;
 
 #[path = "../../common/types.rs"]
-mod types;
+pub mod types;
 
 #[path = "../../common/wire.rs"]
-mod wire;
+pub mod wire;
 
 #[path = "../../common/collections.rs"]
-mod collections;
+pub mod collections;
 
 #[path = "../../common/telemetry.rs"]
-mod telemetry;
+pub mod telemetry;
 
 #[path = "../../common/partition_map.rs"]
-mod partition_map;
+pub mod partition_map;
 
 // For cross-partition transaction helping only: the home record's
 // decoder and status. Contracts, no I/O — the same reason the
@@ -61,10 +62,10 @@ mod partition_map;
     reason = "txn.rs mounts db_context/internal_key/mvcc beneath it; other mounts in this module's tree carry their own copies, and nothing passes values between the trees"
 )]
 #[path = "../../common/txn.rs"]
-mod txn;
+pub mod txn;
 
 #[path = "../../common/envelope.rs"]
-mod envelope;
+pub mod envelope;
 use envelope::{read_envelope, Inbox, ENVELOPE_HDR};
 
 use collections::InflightTable;
@@ -73,7 +74,7 @@ use partition_map::{
     MSG_RANGE_MAP_UPDATE,
 };
 use types::{
-    KvEpoch, RoutingEpoch, KV_OP_COMPACT, KV_OP_DELETE_META, KV_OP_ETCD_TXN, KV_OP_HASH_KV,
+    RoutingEpoch, KV_OP_COMPACT, KV_OP_DELETE_META, KV_OP_ETCD_TXN, KV_OP_HASH_KV,
     KV_OP_LEASE_KEYS, KV_OP_LEASE_REVOKE, KV_OP_RANGE_META, KV_OP_RANGE_SCAN, KV_OP_SCAN_VERSIONS,
     KV_RESULT_CROSS_RANGE, KV_RESULT_DIRTY_EPOCH, KV_RESULT_INTERNAL, KV_RESULT_LIN_BOUND,
     KV_RESULT_RANGE, PROTO_ETCD, PROTO_INTERNAL_SQL, PROTO_INTERNAL_WATCH, PROTO_MEMCACHED,
@@ -218,9 +219,8 @@ const RANGE_MAP_PARAM_MAX: usize = 2048;
 /// Initial map generation of the static single-partition default map
 /// (every slot → partition 0, this generation).
 const MAP_GENERATION_DEFAULT: u32 = 1;
-/// Initial routing epoch. Mirrors `KV_EPOCH_DEFAULT`'s convention for
-/// the sibling `types::RoutingEpoch` axis (see `replica_facade::
-/// route_decision`, which fences the same pair of epochs).
+/// Initial routing epoch (`types::RoutingEpoch`): the epoch the router
+/// presents on every fenced lookup against the map's own epoch.
 const ROUTING_EPOCH_DEFAULT: RoutingEpoch = 1;
 
 /// Slot presented for wildcard ops (multi-key / range / whole-store):
@@ -1340,8 +1340,6 @@ fluxor_rt::define_params! {
             }
         };
 }
-
-const KV_EPOCH_DEFAULT: KvEpoch = 1;
 
 #[repr(C)]
 struct RouterState {
@@ -4067,10 +4065,6 @@ unsafe fn flush_reply(router: &mut RouterState) -> bool {
 // ── Module ABI ────────────────────────────────────────────────────────
 
 fluxor_rt::module_facts! { state: RouterState }
-
-#[no_mangle]
-#[link_section = ".text.module_init"]
-pub extern "C" fn module_init(_syscalls: *const c_void) {}
 
 #[no_mangle]
 #[link_section = ".text.module_new"]

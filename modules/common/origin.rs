@@ -266,8 +266,13 @@ fn record_get(replica: u16) -> [u8; 4] {
     [2, 0, k[0], k[1]]
 }
 
+/// A replica's record the store could not give back: the read failed, or
+/// what it holds does not decode.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Unreadable;
+
 /// Read `replica`'s record: `Err` when the store fails the read.
-pub fn read_record<S: Store>(s: &mut S, replica: u16) -> Result<Option<Record>, ()> {
+pub fn read_record<S: Store>(s: &mut S, replica: u16) -> Result<Option<Record>, Unreadable> {
     let mut val = [0u8; RECORD_LEN + 8];
     let (r, n) = s.apply(
         KS_PROVIDER_ORIGINS,
@@ -276,9 +281,11 @@ pub fn read_record<S: Store>(s: &mut S, replica: u16) -> Result<Option<Record>, 
         &mut val,
     );
     match r {
-        KV_RESULT_OK => Record::decode(val.get(..n).ok_or(())?).map(Some).ok_or(()),
+        KV_RESULT_OK => Record::decode(val.get(..n).ok_or(Unreadable)?)
+            .map(Some)
+            .ok_or(Unreadable),
         KV_RESULT_NOT_FOUND => Ok(None),
-        _ => Err(()),
+        _ => Err(Unreadable),
     }
 }
 

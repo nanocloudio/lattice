@@ -48,11 +48,6 @@
 //! that requires an `MVCC_LEASE_VERSION` bump plus an explicit
 //! migration — never an update to the vector.
 
-#![allow(
-    dead_code,
-    reason = "shared via #[path] into multiple modules and host tests; each consumer uses a subset of the surface"
-)]
-
 /// Version of the `TimestampLease` wire encoding. Bump on ANY layout
 /// change; decoders fail closed on an unknown version.
 pub const MVCC_LEASE_VERSION: u16 = 1;

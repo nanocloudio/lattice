@@ -41,11 +41,6 @@
 //! `ExchangeOutbox`) and talks to its backend; this decides what each record
 //! means and what is owed.
 
-#![allow(
-    dead_code,
-    reason = "shared provider core; each module uses the subset its backend needs"
-)]
-
 // The single mount of the SDK contract for this file. A module reaches the
 // contract through this mount (`query_exchange::exchange`) so the types it
 // hands back here are the same types.

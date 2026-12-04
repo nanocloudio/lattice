@@ -46,11 +46,6 @@
 //!   validates checksums and discards unreferenced files rather than
 //!   trusting append atomicity.
 
-#![allow(
-    dead_code,
-    reason = "shared via #[path] into the disk provider and host tests; each consumer uses a subset of the surface"
-)]
-
 /// Which namespace a file id lives in. Run files hold immutable sorted
 /// data; manifest files name the active runs (id = generation number).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

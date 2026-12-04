@@ -101,12 +101,9 @@
 //! never observe its own checkpoint writes.
 
 #![allow(
-    dead_code,
-    reason = "shared via #[path] into the cdc_pump module and host tests; each consumer uses a subset of the surface"
-)]
-#![allow(
     clippy::duplicate_mod,
-    reason = "dual-target facade: consumers #[path]-remount the shared common code"
+    reason = "cdc_feed mounts types, wire and cdc_wire, which cdc_pump also mounts by its \
+              own path"
 )]
 
 #[path = "types.rs"]

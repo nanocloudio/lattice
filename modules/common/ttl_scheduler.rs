@@ -37,11 +37,6 @@
 //!
 //! Heap-free, `no_std`-compatible, dual-target.
 
-#![allow(
-    dead_code,
-    reason = "shared via #[path] into multiple modules; each consumer uses a subset of the surface so single-module rustc invocations see unused items"
-)]
-
 use core::mem::MaybeUninit;
 
 // ── Expiry kinds (tagged so consumers can dispatch on payload) ────────

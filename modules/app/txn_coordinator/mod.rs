@@ -46,10 +46,12 @@
 
 #![no_std]
 #![allow(
-    dead_code,
     clippy::missing_safety_doc,
     clippy::not_unsafe_ptr_arg_deref,
-    reason = "dead_code: mounts shared cores from modules/common whole and uses a subset of each; clippy::missing_safety_doc, clippy::not_unsafe_ptr_arg_deref: the module ABI entry points take raw state and syscall pointers whose validity is the runtime's half of the contract"
+    reason = "txn_coordinator's module_new and module_step dereference the state, params and \
+              syscall-table pointers the runtime hands them; their validity is the module \
+              ABI's contract, which also fixes their signatures, and its unsafe helpers share \
+              that one contract"
 )]
 
 use core::ffi::c_void;
@@ -60,19 +62,19 @@ use fluxor_abi as abi;
 use fluxor_rt::*;
 
 #[path = "../../common/types.rs"]
-mod types;
+pub mod types;
 
 #[path = "../../common/wire.rs"]
-mod wire;
+pub mod wire;
 
 #[path = "../../common/txn_coordinator.rs"]
-mod coord;
+pub mod coord;
 
 #[path = "../../common/telemetry.rs"]
-mod telemetry;
+pub mod telemetry;
 
 #[path = "../../common/envelope.rs"]
-mod envelope;
+pub mod envelope;
 use envelope::{read_envelope, Inbox, ENVELOPE_HDR};
 
 use coord::{Coordinator, Participant, Phase, Step, TransactionRecord, TxnOutcome, TxnStatus};
@@ -820,10 +822,6 @@ fn on_kv_response(s: &mut CoordState, result: u8, record_status: u8) {
 // ── ABI ───────────────────────────────────────────────────────────────
 
 fluxor_rt::module_facts! { state: CoordState }
-
-#[no_mangle]
-#[link_section = ".text.module_init"]
-pub extern "C" fn module_init(_syscalls: *const c_void) {}
 
 #[no_mangle]
 #[link_section = ".text.module_new"]

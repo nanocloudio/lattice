@@ -65,17 +65,12 @@
 //! place. [`TXN_RECORD_TAG`] and [`INTENT_RECORD_TAG`] are fixed
 //! corruption checks, never discriminators between two live layouts.
 
-#![allow(
-    dead_code,
-    reason = "shared via #[path] into multiple modules and host tests; each consumer uses a subset of the surface"
-)]
-
 #[path = "db_context.rs"]
-mod db_context;
+pub mod db_context;
 #[path = "internal_key.rs"]
-mod internal_key;
+pub mod internal_key;
 #[path = "mvcc.rs"]
-mod mvcc;
+pub mod mvcc;
 
 pub use db_context::RetryClass;
 pub use internal_key::ValueKind;

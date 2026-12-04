@@ -420,12 +420,8 @@ fn value_cell(arg: &[u8], none: &[u8], doc: Value<'_>, o: &mut Out<'_>) -> Resul
 }
 
 /// One cell's text, escaped for its string.
-#[allow(
-    clippy::manual_contains,
-    reason = "slice::contains links core's memchr, which PIC modules cannot resolve"
-)]
 fn cell(c: &[u8], doc: Value<'_>, now_s: i64, o: &mut Out<'_>) -> Result<(), RenderError> {
-    if !c.iter().any(|&b| b == b'@') {
+    if !fluxor_rt::has_byte(c, b'@') {
         return value_cell(c, b"<none>", doc, o);
     }
     let mut rest = c;

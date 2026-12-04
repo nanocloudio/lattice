@@ -39,11 +39,6 @@
 //! plus an explicit format migration. Golden vectors live in
 //! `tests/contract_internal_key.rs`; changing them is a format break.
 
-#![allow(
-    dead_code,
-    reason = "shared via #[path] into multiple modules and host tests; each consumer uses a subset of the surface"
-)]
-
 /// Version of the encoding described in this file. Recorded in engine
 /// manifests and snapshot headers; bump on ANY layout change.
 pub const KEY_FORMAT_VERSION: u16 = 1;

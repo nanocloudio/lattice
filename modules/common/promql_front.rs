@@ -28,11 +28,6 @@
 //! `histogram_quantile`, nested functions — is **refused**
 //! (`Unsupported::Construct`), never silently mis-evaluated.
 
-#![allow(
-    dead_code,
-    reason = "shared via #[path] into the PIC anchor module and host tests; each consumer uses a subset of the surface"
-)]
-
 #[path = "tsquery_core.rs"]
 pub mod core;
 

@@ -3,8 +3,6 @@
 //! Dual-target: PIC `adapter_metrics` mounts this; host tests run the
 //! counter table directly.
 
-#![allow(dead_code, reason = "consumed by both PIC and host paths")]
-
 pub const MAX_COUNTERS: usize = 32;
 
 #[repr(C)]

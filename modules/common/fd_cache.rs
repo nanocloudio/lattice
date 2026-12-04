@@ -22,7 +22,7 @@
 //! fat32's open-file table holds **8** entries and is SHARED with
 //! durability's WAL segment, scan and snapshot handles. A cache sized
 //! for the 16 possible runs would starve the WAL and turn a correct
-//! system into an `ENFILE` one. `SLOTS` is therefore small, and the
+//! system into a `TOO_MANY_OPEN` one. `SLOTS` is therefore small, and the
 //! cache never holds more than `SLOTS` descriptors: it evicts one of
 //! its OWN entries before opening another, so it cannot grow into the
 //! WAL's headroom no matter how many runs exist. A miss simply costs
@@ -51,7 +51,7 @@
 //! back to close:
 //!
 //! - `delete` — before the unlink, which also avoids the provider's
-//!   `EBUSY` on unlinking a file with an open handle;
+//!   `BUSY` on unlinking a file with an open handle;
 //! - `create` — a create at an id means the bytes behind it are new;
 //! - any write to the file — its content changed;
 //! - any read error touching it — the handle is suspect;
@@ -60,11 +60,6 @@
 //! The cache never closes a descriptor itself: it hands the caller the
 //! `fd` to close, so the ownership transfer is explicit at every call
 //! site rather than hidden in a `Drop`.
-
-#![allow(
-    dead_code,
-    reason = "shared via #[path] into the PIC storage backend and host tests; each consumer uses a subset"
-)]
 
 /// Cached descriptors. Small on purpose — see the module docs on the
 /// 8-entry fat32 table shared with the WAL, and on why this must

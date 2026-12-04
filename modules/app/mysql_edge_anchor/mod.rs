@@ -40,15 +40,10 @@
 
 #![no_std]
 #![allow(
-    dead_code,
-    unreachable_patterns,
-    reason = "dead_code: mounts shared cores from modules/common whole and uses a subset of each; unreachable_patterns: defensive `_ =>` arms are intentional so a new variant cannot silently bypass the error path"
-)]
-#![allow(
     clippy::not_unsafe_ptr_arg_deref,
-    clippy::too_many_arguments,
-    clippy::duplicate_mod,
-    reason = "fluxor module ABI: raw-pointer entry points are the contract, ABI fns carry a fixed arity, and the PIC build #[path]-remounts shared common code"
+    reason = "mysql_edge_anchor's module_new and module_step dereference the state, params and \
+              syscall-table pointers the runtime hands them; their validity is the module \
+              ABI's contract, which also fixes their signatures"
 )]
 use core::ffi::c_void;
 
@@ -58,27 +53,27 @@ use fluxor_abi as abi;
 use fluxor_rt::*;
 
 #[path = "../../common/wire.rs"]
-mod wire;
+pub mod wire;
 
 // Only `mysql_server_codec` is mounted: it mounts `sql_exec`, which
 // mounts `sql_core` and `relational`, so this module sees one of each.
 #[path = "../../common/mysql_server_codec.rs"]
-mod my;
+pub mod my;
 
 // The native-password digest needs SHA-1. `mysql_core` is the CLIENT
 // side of this protocol, but the hash is the same computation in both
 // directions, so it is reused rather than reimplemented — one SHA-1 in
 // the tree, not two.
 #[path = "../../common/mysql_core.rs"]
-mod mysql_core;
+pub mod mysql_core;
 
 #[path = "../../common/telemetry.rs"]
-mod telemetry;
+pub mod telemetry;
 
 #[path = "../../common/envelope.rs"]
-mod envelope;
+pub mod envelope;
 #[path = "../../common/secret_param.rs"]
-mod secret_param;
+pub mod secret_param;
 use envelope::{read_envelope, Inbox, ENVELOPE_HDR};
 
 use abi::contracts::net::net_proto::{
@@ -404,7 +399,7 @@ fn feed_handshake(anchor: &mut AnchorState, idx: usize) -> usize {
     let n = anchor.slots[idx].recv_len;
     buf[..n].copy_from_slice(&anchor.slots[idx].recv[..n]);
     let (seq, payload_at, payload_len, used) = match my::parse_packet(&buf[..n]) {
-        Err(()) => {
+        Err(my::Malformed) => {
             anchor.slots[idx].state = S_CLOSING;
             return n;
         }
@@ -532,7 +527,7 @@ fn feed_command(anchor: &mut AnchorState, idx: usize) -> usize {
     let n = anchor.slots[idx].recv_len;
     buf[..n].copy_from_slice(&anchor.slots[idx].recv[..n]);
     let (seq, payload_at, payload_len, used) = match my::parse_packet(&buf[..n]) {
-        Err(()) => {
+        Err(my::Malformed) => {
             anchor.slots[idx].state = S_CLOSING;
             return n;
         }
@@ -993,10 +988,6 @@ fluxor_rt::module_facts! {
     state: AnchorState,
     records: [in 0 NET_IN_ACCEPTS_RECORD = SCRATCH_BUF, out 0 NET_OUT_MAX_RECORD = NET_FRAME_HDR + CONN_ID_LEN + NET_CHUNK],
 }
-
-#[no_mangle]
-#[link_section = ".text.module_init"]
-pub extern "C" fn module_init(_syscalls: *const c_void) {}
 
 #[no_mangle]
 #[link_section = ".text.module_new"]

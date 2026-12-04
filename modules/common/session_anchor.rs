@@ -48,22 +48,19 @@
 //! directory answers after its own commit on the contract's frames, each
 //! naming its session. A directory refusal refuses the handoff.
 
-#![allow(
-    dead_code,
-    reason = "shared via #[path] into multiple modules; each consumer uses a subset"
-)]
-
 #[path = "session_core.rs"]
 #[allow(
     clippy::duplicate_mod,
-    reason = "dual-target core mounted per consumer; each uses a subset"
+    reason = "the anchor's own mount of session_core; the module that mounts it reaches the \
+              core by its own path too"
 )]
 pub mod session_core;
 
 #[path = "session_handoff.rs"]
 #[allow(
     clippy::duplicate_mod,
-    reason = "platform core mounted per consumer; each uses a subset"
+    reason = "the anchor's own mount of the SDK handoff core; the module that mounts it \
+              reaches the core by its own path too"
 )]
 pub mod session_handoff;
 
@@ -237,6 +234,19 @@ pub enum AnchorAction {
 }
 
 // ── Anchor ────────────────────────────────────────────────────────────
+
+/// Why [`SessionAnchor::attach`] attached nothing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AttachError {
+    /// No worker is wired to attach to.
+    NoWorker,
+    /// A session already holds this identity.
+    InUse,
+    /// Every session slot is taken.
+    Full,
+    /// The worker's channel did not take the ATTACH.
+    Unsent,
+}
 
 #[repr(C)]
 pub struct SessionAnchor<const N: usize> {
@@ -496,8 +506,7 @@ impl<const N: usize> SessionAnchor<N> {
     /// Mint and attach a session for `(class, app_id)` at the data-plane
     /// address `(slot, stream)`. The session attaches to the active
     /// worker; until ATTACHED lands, [`SessionAnchor::forward`] holds
-    /// its ingress. `Err(())` when the table is full, no worker is
-    /// wired, or the identity is already in use.
+    /// its ingress. `Err` names why nothing was attached.
     pub fn attach(
         &mut self,
         class: u8,
@@ -505,16 +514,16 @@ impl<const N: usize> SessionAnchor<N> {
         slot: u16,
         stream: u32,
         sink: &mut impl FnMut(Target, u8, &[u8]) -> bool,
-    ) -> Result<usize, ()> {
+    ) -> Result<usize, AttachError> {
         let w = self.active_worker as usize;
         if w >= WORKERS || !self.worker_wired[w] {
-            return Err(());
+            return Err(AttachError::NoWorker);
         }
         let sid = mint_session_id(&self.anchor_id, app_id);
         if self.find(&sid).is_some() {
-            return Err(());
+            return Err(AttachError::InUse);
         }
-        let idx = self.find_free().ok_or(())?;
+        let idx = self.find_free().ok_or(AttachError::Full)?;
         let mut s = AnchorSession::free();
         s.binding = SessionBinding::attach(sid, self.anchor_id);
         s.in_use = true;
@@ -546,7 +555,7 @@ impl<const N: usize> SessionAnchor<N> {
             &self.scratch[..n],
         ) {
             self.sessions[idx] = AnchorSession::free();
-            return Err(());
+            return Err(AttachError::Unsent);
         }
         self.dir_bind(idx, sink);
         Ok(idx)

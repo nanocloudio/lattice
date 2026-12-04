@@ -257,10 +257,10 @@ buffer_size = 16384
 #   3 disk_phase        0=RECOVERING 1=SERVING 2=QUARANTINED
 #   4 disk_degraded_steps consecutive maintenance steps without progress
 #   5 disk_hard_faults  consecutive hard faults (budget: 64 → quarantine)
-#   6 disk_last_errno   ABSOLUTE VALUE of the backend's last raw errno,
+#   6 disk_last_answer  ABSOLUTE VALUE of the backend's last answer,
 #                       which is always <= 0. Metrics are unsigned, so the
-#                       sign is dropped: 0 = no error, 11 = E_AGAIN (-11),
-#                       2 = ENOENT, 5 = EIO, 28 = ENOSPC, 38 = ENOSYS.
+#                       sign is dropped: 0 = no error, 11 = answer::RETRY (-11),
+#                       2 = NOT_FOUND, 5 = IO_FAILED, 28 = NO_SPACE, 38 = UNKNOWN_OP.
 #   7 disk_mem_count    memtable occupancy (flush watermark 384 of 512)
 #   8 disk_run_count    live run files (compaction trigger at 16)
 #  17 cfg_state_store   EFFECTIVE `state_store` param as parsed by the
@@ -284,7 +284,7 @@ metrics = [
     "disk_phase",
     "disk_degraded_steps",
     "disk_hard_faults",
-    "disk_last_errno",
+    "disk_last_answer",
     "disk_mem_count",
     "disk_run_count",
     "disk_flush_attempts",

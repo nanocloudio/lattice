@@ -20,38 +20,38 @@ samples_pool = true
 # a change feed needs the history only the disk provider keeps). A
 # single-node worker (`sweep_wrap: 0`) answers a write in the call; one
 # replica of a replicated store (`sweep_wrap: 1`, `prov_out` wired to
-# consensus, `replica_id` its own) proposes it and answers EINPROGRESS until
+# consensus, `replica_id` its own) proposes it and answers IN_PROGRESS until
 # it has applied here, then with a `ReplicatedDurable` fence
 # (`group_durable: 1`). Any other configuration answers every store call
-# ENOSYS and logs `[kvw] store provider=0 (why)`.
+# UNKNOWN_OP and logs `[kvw] store provider=0 (why)`.
 #
 # A replica on a node with private records names them (`scope`: the node,
 # `scoped`: its prefixes, comma-separated): its graph keeps the plain
 # names, the store keeps them under `/~node/<scope>`, so every replica
 # holds each node's apart. A LIST, CHANGES or subscription on a scoped
 # prefix answers in the graph's names; one on a broader prefix sees the
-# store's. A scope it cannot keep answers every store call ENOSYS.
+# store's. A scope it cannot keep answers every store call UNKNOWN_OP.
 #
 # ⚠ TEST-ONLY FAULT INJECTION — never in a shipped graph.
 # `fault_read_eagain_every: N` (param 20, default 0 = off) makes one step
 # of the store in N BUSY: from that worker step to its next, every read the
 # provider is asked (GET, HEAD, RANGE_GET, LIST, CHANGES), by any module,
-# answers EAGAIN with nothing moved — no handle opened or closed, no page
+# answers RETRY with nothing moved — no handle opened or closed, no page
 # or fence written. That is the board's store
 # while its device is taken by a write, reproduced on Linux, so an E2E
-# proves its consumers hold a read that waits (storage.object "Reads: EAGAIN
+# proves its consumers hold a read that waits (storage.object "Reads: RETRY
 # means ask again") rather than read it as absent, empty or failed, and
 # never re-ask inside a step (the step stays busy: a spinner wedges). Whole
 # steps, so every module meets the wait alike and N - 1 steps in N are
 # clear. Writes, CLOSE, the fence query and CAPS are never faulted.
 # Deterministic (busy steps are the worker's step count modulo N). N = 1 is
 # refused (every step busy) and logged. On: `[kvw] FAULT INJECTION ON (test
-# only): one store step in N busy, every read EAGAIN, N=<N>` at
+# only): one store step in N busy, every read RETRY, N=<N>` at
 # construction, and `fault=<injected>` on `[kvw] store hb`.
 # `fault_busy_reaches_store: 1` (param 21) moves a busy step from dispatch
 # into the store itself: every store op a read applies answers as the
 # worker's store does while its device makes the op wait, so the
-# provider's own read paths are what answer EAGAIN.
+# provider's own read paths are what answer RETRY.
 # `fault_log_hold_steps: N` (param 22, default 0 = off) keeps the log
 # pending N worker steps after every single-store write, so another
 # caller's write lands between a write and its re-ask (each caller's re-ask
@@ -176,7 +176,7 @@ content_type = "OctetStream"
 # the command log's replay, a configured `import_log`), and no snapshot
 # install mid-stream — and nothing routed here is waited on before a call
 # is answered. A single-node worker answers a write in the call; a
-# replica's write is answered EINPROGRESS until its own proposal
+# replica's write is answered IN_PROGRESS until its own proposal
 # (`prov_out`) returns applied, which comes back from consensus, not from
 # whoever feeds the pipeline. So a module upstream of the router (an HTTP
 # chain that stages bodies in this store) is not deadlocked by feeding it.
@@ -199,7 +199,7 @@ gates_readiness = false  # see `commands`
 name = "durability"
 direction = "input"
 content_type = "OctetStream"
-# Not readiness: a replica's write is answered EINPROGRESS until the quorum
+# Not readiness: a replica's write is answered IN_PROGRESS until the quorum
 # fence for its own proposal arrives here, which the store's proposal
 # produces, not whoever feeds the pipeline; reads and the single-node
 # store never wait on it.
@@ -379,10 +379,10 @@ buffer_size = 16384
 #   3 disk_phase        0=RECOVERING 1=SERVING 2=QUARANTINED
 #   4 disk_degraded_steps consecutive maintenance steps without progress
 #   5 disk_hard_faults  consecutive hard faults (budget: 64 → quarantine)
-#   6 disk_last_errno   ABSOLUTE VALUE of the backend's last raw errno,
+#   6 disk_last_answer  ABSOLUTE VALUE of the backend's last answer,
 #                       which is always <= 0. Metrics are unsigned, so the
-#                       sign is dropped: 0 = no error, 11 = E_AGAIN (-11),
-#                       2 = ENOENT, 5 = EIO, 28 = ENOSPC, 38 = ENOSYS.
+#                       sign is dropped: 0 = no error, 11 = answer::RETRY (-11),
+#                       2 = NOT_FOUND, 5 = IO_FAILED, 28 = NO_SPACE, 38 = UNKNOWN_OP.
 #   7 disk_mem_count    memtable occupancy (flush watermark 384 of 512)
 #   8 disk_run_count    live run files (compaction trigger at 16)
 #  17 cfg_state_store   EFFECTIVE `state_store` param as parsed by the
@@ -406,7 +406,7 @@ metrics = [
     "disk_phase",
     "disk_degraded_steps",
     "disk_hard_faults",
-    "disk_last_errno",
+    "disk_last_answer",
     "disk_mem_count",
     "disk_run_count",
     "disk_flush_attempts",

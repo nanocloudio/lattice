@@ -1560,10 +1560,6 @@ pub fn id_from_key(k: &[u8], w: &mut Writer<'_>) -> Option<()> {
 
 /// Is `c` a usable path-key component: a non-empty string holding no `/`
 /// and no NUL (a Kubernetes name is one)?
-#[allow(
-    clippy::manual_contains,
-    reason = "slice::contains links core's memchr, which PIC modules cannot resolve"
-)]
 fn path_component(c: Value<'_>) -> Option<&[u8]> {
     let s = c.as_str()?;
     (!s.is_empty() && !s.iter().any(|b| *b == b'/' || *b == 0)).then_some(s)
@@ -1571,10 +1567,6 @@ fn path_component(c: Value<'_>) -> Option<&[u8]> {
 
 /// `/<collection>/` then `id`'s components, each followed by `/` when
 /// `open` (a prefix) and joined by `/` otherwise, into `out`.
-#[allow(
-    clippy::manual_contains,
-    reason = "slice::contains links core's memchr, which PIC modules cannot resolve"
-)]
 fn path_write<'v>(
     collection: &[u8],
     parts: impl Iterator<Item = Value<'v>>,
@@ -1590,7 +1582,7 @@ fn path_write<'v>(
         *w += b.len();
         Some(())
     };
-    if collection.is_empty() || collection.iter().any(|b| *b == b'/') {
+    if collection.is_empty() || fluxor_rt::has_byte(collection, b'/') {
         return None;
     }
     put(b"/", &mut w)?;

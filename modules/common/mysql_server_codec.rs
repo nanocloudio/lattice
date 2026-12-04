@@ -718,12 +718,16 @@ pub struct Packet<'a> {
     pub payload: &'a [u8],
 }
 
+/// A client packet this codec cannot take: its framing is unrecoverable.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Malformed;
+
 /// Parse one client packet from the front of `buf`.
 ///
 /// `Ok(None)` means incomplete — distinguishable from malformed, because
 /// bytes split across reads are normal and closing on them would drop
 /// good connections.
-pub fn parse_packet(buf: &[u8]) -> Result<Option<(Packet<'_>, usize)>, ()> {
+pub fn parse_packet(buf: &[u8]) -> Result<Option<(Packet<'_>, usize)>, Malformed> {
     if buf.len() < PACKET_HEADER {
         return Ok(None);
     }
@@ -731,7 +735,7 @@ pub fn parse_packet(buf: &[u8]) -> Result<Option<(Packet<'_>, usize)>, ()> {
     if len >= MAX_PAYLOAD {
         // A continued packet. Refused rather than silently treated as a
         // whole one, which would execute a truncated statement.
-        return Err(());
+        return Err(Malformed);
     }
     let total = PACKET_HEADER + len;
     if buf.len() < total {

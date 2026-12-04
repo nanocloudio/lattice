@@ -424,8 +424,22 @@ group() {
   fi
 }
 
-# The catalogue case's stdin: each request framed, two seconds apart.
+# Wait (up to 30 s) until the graph in the working directory steps:
+# `fluxor run` builds and loads before it boots, and a request timed from
+# the case's start can land with the ones after it. route_catalogue_front
+# holds one request at a time, so requests paced for it are paced from here.
+await_boot() {
+  local i=0
+  until grep -qs 'starting domain loop' graph.log || [ "$i" -ge 60 ]; do
+    sleep 0.5
+    i=$((i + 1))
+  done
+}
+
+# The catalogue case's stdin: each request framed, two seconds apart from
+# the graph's start.
 catalogue_input() {
+  await_boot
   python3 -I -c '
 import hashlib, struct, sys, time
 def env(kind, gen, payload):
@@ -508,8 +522,9 @@ PY
 }
 
 # The catalogue_pairs case's stdin: each request framed, two seconds
-# apart (each answered well within that).
+# apart from the graph's start (each answered well within that).
 catalogue_pairs_input() {
+  await_boot
   python3 -I -c '
 import hashlib, struct, sys, time
 def env(kind, gen, payload):

@@ -16,10 +16,6 @@
 //! and isn't part of the substrate envelope contract).
 
 #![no_std]
-#![allow(
-    dead_code,
-    reason = "dead_code: mounts shared cores from modules/common whole and uses a subset of each"
-)]
 
 use core::ffi::c_void;
 
@@ -29,10 +25,10 @@ use fluxor_abi as abi;
 use fluxor_rt::*;
 
 #[path = "../../common/types.rs"]
-mod types;
+pub mod types;
 
 #[path = "../../common/wire.rs"]
-mod wire;
+pub mod wire;
 
 const MSG_METRIC_DELTA: u8 = 0xE8;
 const MSG_METRIC_SNAPSHOT: u8 = 0xE9;
@@ -42,14 +38,14 @@ const MSG_METRIC_SNAPSHOT: u8 = 0xE9;
 const SNAPSHOT_INTERVAL: u32 = 1000;
 
 #[path = "../../common/metrics_rollup.rs"]
-mod metrics_rollup;
+pub mod metrics_rollup;
 use metrics_rollup::{encode_snapshot, record_delta, MetricsTable};
 
 #[path = "../../common/telemetry.rs"]
-mod telemetry;
+pub mod telemetry;
 
 #[path = "../../common/envelope.rs"]
-mod envelope;
+pub mod envelope;
 use envelope::{read_envelope, Inbox, ENVELOPE_HDR};
 
 #[repr(C)]
@@ -103,10 +99,6 @@ unsafe fn write_envelope(sys: &SyscallTable, chan: i32, mt: u8, body: &[u8]) -> 
 }
 
 fluxor_rt::module_facts! { state: MetricsState }
-
-#[no_mangle]
-#[link_section = ".text.module_init"]
-pub extern "C" fn module_init(_syscalls: *const c_void) {}
 
 #[no_mangle]
 #[link_section = ".text.module_new"]

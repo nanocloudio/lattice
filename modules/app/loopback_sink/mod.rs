@@ -17,14 +17,10 @@
 
 #![no_std]
 #![allow(
-    dead_code,
-    reason = "dead_code: mounts shared cores from modules/common whole and uses a subset of each"
-)]
-#![allow(
     clippy::not_unsafe_ptr_arg_deref,
-    clippy::too_many_arguments,
-    clippy::duplicate_mod,
-    reason = "fluxor module ABI: raw-pointer entry points are the contract, ABI fns carry a fixed arity, and the PIC build #[path]-remounts shared common code"
+    reason = "loopback_sink's module_new and module_step dereference the state, params and \
+              syscall-table pointers the runtime hands them; their validity is the module \
+              ABI's contract, which also fixes their signatures"
 )]
 use core::ffi::c_void;
 
@@ -34,15 +30,15 @@ use fluxor_abi as abi;
 use fluxor_rt::*;
 
 #[path = "../../common/cdc_wire.rs"]
-mod cdc_wire;
+pub mod cdc_wire;
 
 #[path = "../../common/query_exchange.rs"]
-mod query_exchange;
+pub mod query_exchange;
 use query_exchange::exchange::{flag, op, outcome, KEY_MAX, PAYLOAD_MAX, RECORD_MAX};
 use query_exchange::QueryDesk;
 
 #[path = "../../common/telemetry.rs"]
-mod telemetry;
+pub mod telemetry;
 
 use cdc_wire::{
     resolved_frontier, CdcEvent, CDC_FLAG_BACKFILL, CDC_KIND_DELETE, CDC_KIND_PUT,
@@ -241,10 +237,6 @@ unsafe fn check_envelope(s: &mut SinkState, sys: &SyscallTable, target: &[u8], b
 }
 
 fluxor_rt::module_facts! { state: SinkState }
-
-#[no_mangle]
-#[link_section = ".text.module_init"]
-pub extern "C" fn module_init(_syscalls: *const c_void) {}
 
 #[no_mangle]
 #[link_section = ".text.module_new"]

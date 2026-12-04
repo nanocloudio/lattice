@@ -40,15 +40,10 @@
 
 #![no_std]
 #![allow(
-    dead_code,
-    unreachable_patterns,
-    reason = "dead_code: mounts shared cores from modules/common whole and uses a subset of each; unreachable_patterns: defensive `_ =>` arms are intentional so a new variant cannot silently bypass the error path"
-)]
-#![allow(
     clippy::not_unsafe_ptr_arg_deref,
-    clippy::too_many_arguments,
-    clippy::duplicate_mod,
-    reason = "fluxor module ABI: raw-pointer entry points are the contract, ABI fns carry a fixed arity, and the PIC build #[path]-remounts shared common code"
+    reason = "etcd_edge_anchor's module_new and module_step dereference the state, params and \
+              syscall-table pointers the runtime hands them; their validity is the module \
+              ABI's contract, which also fixes their signatures"
 )]
 use core::ffi::c_void;
 
@@ -58,30 +53,30 @@ use fluxor_abi as abi;
 use fluxor_rt::*;
 
 #[path = "../../common/types.rs"]
-mod types;
+pub mod types;
 
 #[path = "../../common/kv_large.rs"]
-mod kv_large;
+pub mod kv_large;
 
 #[path = "../../common/etcd_auth.rs"]
-mod etcd_auth;
+pub mod etcd_auth;
 use etcd_auth::sha::Sha256;
 use etcd_auth::{AuthCache, Name, Perm, Role, User, AUTH_KEYSPACE, NEED_READ, NEED_WRITE};
 
 #[path = "../../common/wire.rs"]
-mod wire;
+pub mod wire;
 
 #[path = "../../common/etcd_codec.rs"]
-mod etcd_codec;
+pub mod etcd_codec;
 
 #[path = "../../common/telemetry.rs"]
-mod telemetry;
+pub mod telemetry;
 
 #[path = "../../common/session_anchor.rs"]
-mod session_anchor;
+pub mod session_anchor;
 
 #[path = "../../common/envelope.rs"]
-mod envelope;
+pub mod envelope;
 use envelope::{read_envelope, Inbox, ENVELOPE_HDR};
 
 use etcd_codec::{
@@ -95,9 +90,7 @@ use etcd_codec::{
     HTTP2_PREFACE_LEN,
 };
 use session_anchor::session_core::session_ctrl as sc;
-use session_anchor::session_core::{
-    anchor_id as make_anchor_id, mint_session_id, CLASS_LEASE, CLASS_WATCH, FIRST_EPOCH, NO_WORKER,
-};
+use session_anchor::session_core::{anchor_id as make_anchor_id, CLASS_LEASE, CLASS_WATCH};
 use session_anchor::{SessionAnchor, Target};
 use types::{KV_OP_COMPACT, KV_OP_HASH_KV, KV_OP_LEASE_KEYS, KV_OP_LEASE_REVOKE};
 use types::{
@@ -654,7 +647,6 @@ enum AnchorPhase {
     Init = 0,
     WaitBound = 1,
     Listening = 2,
-    Error = 0xFF,
 }
 
 /// A watch's key and range_end together, as the watch hub holds them
@@ -1367,61 +1359,8 @@ fluxor_rt::define_params! {
 // `FIRST_EPOCH` and does not rebind on its own; a worker move is driven
 // by a relocation command on `relocate_in`. Every session-scoped data
 // envelope opens with `[session_id:16][epoch:4 LE]`, and the worker
-// admits it only at the session's current epoch.
-
-/// Write `[msg][len][session_id:16][epoch:4]…]` framing prefix for a
-/// session identified by `app_id` into `anchor.scratch`, returning the
-/// offset just past the session header (envelope header + session
-/// header). The caller appends the body and calls `sc_finish`.
-fn sc_begin(anchor: &mut AnchorState, msg: u8, app_id: u64) -> usize {
-    let sid = mint_session_id(&anchor.anchor_id, app_id);
-    anchor.scratch[0] = msg;
-    // len patched by sc_finish
-    let hdr = sc::put_session_header(&mut anchor.scratch[3..SCRATCH_BUF_SIZE], &sid, FIRST_EPOCH);
-    3 + hdr
-}
-
-/// Patch the length and write the envelope to `chan`. `end` is the
-/// total offset in `anchor.scratch` (including the 3-byte envelope
-/// header). Returns whether the channel took it.
-fn sc_finish(anchor: &mut AnchorState, chan: i32, end: usize) -> bool {
-    let body_len = end - 3;
-    anchor.scratch[1] = (body_len & 0xFF) as u8;
-    anchor.scratch[2] = ((body_len >> 8) & 0xFF) as u8;
-    let sys = anchor.syscalls;
-    if sys.is_null() || chan < 0 || end > SCRATCH_BUF_SIZE {
-        return false;
-    }
-    unsafe { ((*sys).channel_write)(chan, anchor.scratch.as_mut_ptr(), end) == end as i32 }
-}
-
-/// Send `CMD_SC_ATTACH` for `app_id` on `chan`. Idempotent at the
-/// worker: a re-attach at the same epoch is accepted without reset.
-fn sc_attach(anchor: &mut AnchorState, chan: i32, app_id: u64) {
-    let sid = mint_session_id(&anchor.anchor_id, app_id);
-    let aid = anchor.anchor_id;
-    let mut body = [0u8; sc::ATTACH_PAYLOAD_LEN];
-    let n = sc::put_attach(
-        &mut body,
-        &sid,
-        &aid,
-        FIRST_EPOCH,
-        sc::CC_EDGE_ANCHORED,
-        &NO_WORKER,
-    );
-    anchor.scratch[0] = sc::CMD_SC_ATTACH;
-    anchor.scratch[1] = (n & 0xFF) as u8;
-    anchor.scratch[2] = ((n >> 8) & 0xFF) as u8;
-    anchor.scratch[3..3 + n].copy_from_slice(&body[..n]);
-    let _ = sc_finish(anchor, chan, 3 + n);
-}
-
-/// Send `CMD_SC_DETACH` for `app_id` on `chan`.
-fn sc_detach(anchor: &mut AnchorState, chan: i32, app_id: u64, reason: u8) {
-    let end = sc_begin(anchor, sc::CMD_SC_DETACH, app_id);
-    anchor.scratch[end] = reason;
-    let _ = sc_finish(anchor, chan, end + 1);
-}
+// admits it only at the session's current epoch. The two `SessionAnchor`s,
+// `lsa` for leases and `wsa` for watches, mint and frame these sessions.
 
 // ── Frame send helpers (into slot.send_buf, flushed in batch) ─────────
 
@@ -4035,6 +3974,11 @@ unsafe fn poll_routed_in(anchor: &mut AnchorState) -> bool {
     true
 }
 
+#[allow(
+    clippy::too_many_arguments,
+    reason = "an etcd KV answer's frames name the stream's slot, stream and id, and the answer's \
+              method, result, revision and body lengths"
+)]
 fn write_response_frames(
     anchor: &mut AnchorState,
     slot_idx: usize,
@@ -6152,6 +6096,11 @@ unsafe fn poll_lease_in(anchor: &mut AnchorState) -> bool {
     true
 }
 
+#[allow(
+    clippy::too_many_arguments,
+    reason = "a lease answer's frames name the stream's slot, stream and id, and the lease \
+              answer's method, status, id and TTL"
+)]
 fn write_lease_response_frames(
     anchor: &mut AnchorState,
     slot_idx: usize,
@@ -6565,6 +6514,11 @@ fn dispatch_watch_message(anchor: &mut AnchorState, slot_idx: usize, strm: usize
 /// Encode a `WatchResponse` and write it as HTTP/2 frames on the
 /// open stream. The first response on the stream sends a response
 /// HEADERS frame; subsequent events skip HEADERS (single open stream).
+#[allow(
+    clippy::too_many_arguments,
+    reason = "a WatchResponse names its stream's slot, stream and id, the watch id, its created \
+              and canceled flags and the event"
+)]
 fn send_watch_response(
     anchor: &mut AnchorState,
     slot_idx: usize,
@@ -7186,33 +7140,6 @@ unsafe fn net_send_close_pic(anchor: &mut AnchorState, conn_id: u16) -> bool {
     wrote > 0
 }
 
-unsafe fn net_send_data_pic(anchor: &mut AnchorState, conn_id: u16, data: &[u8]) -> bool {
-    let sys = anchor.syscalls;
-    let out_chan = anchor.net_out;
-    if sys.is_null() || out_chan < 0 {
-        return false;
-    }
-    let payload_len = CONN_ID_LEN + data.len();
-    if payload_len + NET_FRAME_HDR > SCRATCH_BUF_SIZE {
-        return false;
-    }
-    let id = conn_id.to_le_bytes();
-    let scratch = anchor.scratch.as_mut_ptr();
-    *scratch = NET_CMD_SEND;
-    *scratch.add(1) = (payload_len & 0xFF) as u8;
-    *scratch.add(2) = ((payload_len >> 8) & 0xFF) as u8;
-    *scratch.add(NET_FRAME_HDR) = id[0];
-    *scratch.add(NET_FRAME_HDR + 1) = id[1];
-    core::ptr::copy_nonoverlapping(
-        data.as_ptr(),
-        scratch.add(NET_FRAME_HDR + CONN_ID_LEN),
-        data.len(),
-    );
-    let total = NET_FRAME_HDR + payload_len;
-    let n = ((*sys).channel_write)(out_chan, scratch, total);
-    n == total as i32
-}
-
 /// Process whatever's in `slot.recv_buf`: validate the HTTP/2
 /// preface on first call, then loop consuming frames until nothing
 /// more fits or a fatal error fires.
@@ -7316,8 +7243,8 @@ fn split_send_borrow(anchor: &mut AnchorState, slot_idx: usize) -> (&[u8], &mut 
     (src, dst)
 }
 
-/// Variant of net_send_data_pic that reads the payload from
-/// anchor.frame_payload[..data_len] (not a borrowed slice).
+/// Send `anchor.frame_payload[..data_len]` to `conn_id` as one
+/// `NET_CMD_SEND` frame on `net_out`. Returns whether the channel took it.
 unsafe fn net_send_data_pic_from_frame(
     anchor: &mut AnchorState,
     conn_id: u16,
@@ -7355,10 +7282,6 @@ fluxor_rt::module_facts! {
     state: AnchorState,
     records: [in 0 NET_IN_ACCEPTS_RECORD = SCRATCH_BUF_SIZE, out 0 NET_OUT_MAX_RECORD = NET_FRAME_HDR + CONN_ID_LEN + NET_CHUNK],
 }
-
-#[no_mangle]
-#[link_section = ".text.module_init"]
-pub extern "C" fn module_init(_syscalls: *const c_void) {}
 
 #[no_mangle]
 #[link_section = ".text.module_new"]
@@ -7439,7 +7362,6 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
             }
         },
         AnchorPhase::WaitBound | AnchorPhase::Listening => {}
-        AnchorPhase::Error => return StepReturn::error(-1),
     }
 
     // Drain both channels in a per-tick loop so we don't gate every

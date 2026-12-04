@@ -81,14 +81,15 @@
 
 #![no_std]
 #![allow(
-    dead_code,
-    reason = "dead_code: mounts shared cores from modules/common whole and uses a subset of each"
+    clippy::not_unsafe_ptr_arg_deref,
+    reason = "range_supervisor's module_new and module_step dereference the state, params and \
+              syscall-table pointers the runtime hands them; their validity is the module \
+              ABI's contract, which also fixes their signatures"
 )]
 #![allow(
-    clippy::not_unsafe_ptr_arg_deref,
-    clippy::too_many_arguments,
     clippy::duplicate_mod,
-    reason = "fluxor module ABI: raw-pointer entry points are the contract, ABI fns carry a fixed arity, and the PIC build #[path]-remounts shared common code"
+    reason = "range_supervisor reaches range_lifecycle.rs through more than one mount: its own \
+              and a mounted core's, which must agree on one set of types"
 )]
 use core::ffi::c_void;
 
@@ -98,27 +99,27 @@ use fluxor_abi as abi;
 use fluxor_rt::*;
 
 #[path = "../../common/types.rs"]
-mod types;
+pub mod types;
 
 #[path = "../../common/wire.rs"]
-mod wire;
+pub mod wire;
 
 // range_lifecycle mounts partition_map itself; one mount chain, one
 // set of types (the same rule sql_exec follows for sql_core).
 #[path = "../../common/range_lifecycle.rs"]
-mod range_lifecycle;
+pub mod range_lifecycle;
 
 // The relocation driver core carries its own `range_lifecycle` copy (its
 // `RelocatePhase` is used only on the relocation path); this coexists with the
 // direct mount above, which serves split/merge. The two never exchange values.
 #[path = "../../common/relocation_driver.rs"]
-mod relocation_driver;
+pub mod relocation_driver;
 
 #[path = "../../common/telemetry.rs"]
-mod telemetry;
+pub mod telemetry;
 
 #[path = "../../common/envelope.rs"]
-mod envelope;
+pub mod envelope;
 use envelope::{read_envelope, Inbox, ENVELOPE_HDR};
 
 use range_lifecycle::partition_map::{
@@ -1600,10 +1601,6 @@ fn on_settled(sup: &mut SupState) {
 // ── Module ABI ───────────────────────────────────────────────────────
 
 fluxor_rt::module_facts! { state: SupState }
-
-#[no_mangle]
-#[link_section = ".text.module_init"]
-pub extern "C" fn module_init(_syscalls: *const c_void) {}
 
 #[no_mangle]
 #[link_section = ".text.module_new"]

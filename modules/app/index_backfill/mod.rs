@@ -29,10 +29,6 @@
 //! about, and index builds are rare operator-initiated events.
 
 #![no_std]
-#![allow(
-    dead_code,
-    reason = "dead_code: mounts shared cores from modules/common whole and uses a subset of each"
-)]
 use core::ffi::c_void;
 
 use abi::SyscallTable;
@@ -41,21 +37,21 @@ use fluxor_abi as abi;
 use fluxor_rt::*;
 
 #[path = "../../common/types.rs"]
-mod types;
+pub mod types;
 
 #[path = "../../common/wire.rs"]
-mod wire;
+pub mod wire;
 
 // One mount chain: sql_exec → sql_core → relational (→ db_ops), the
 // same rule every relational consumer follows.
 #[path = "../../common/sql_exec.rs"]
-mod sql_exec;
+pub mod sql_exec;
 
 #[path = "../../common/telemetry.rs"]
-mod telemetry;
+pub mod telemetry;
 
 #[path = "../../common/envelope.rs"]
-mod envelope;
+pub mod envelope;
 use envelope::{read_envelope, Inbox, ENVELOPE_HDR};
 
 use sql_exec::relational::{self, IndexDescriptor, ObjectKind, TableDescriptor, Value};
@@ -638,10 +634,6 @@ fn on_kv_response(bf: &mut BfState, result: u8, body: &[u8]) {
 // ── Module ABI ───────────────────────────────────────────────────────
 
 fluxor_rt::module_facts! { state: BfState }
-
-#[no_mangle]
-#[link_section = ".text.module_init"]
-pub extern "C" fn module_init(_syscalls: *const c_void) {}
 
 #[no_mangle]
 #[link_section = ".text.module_new"]

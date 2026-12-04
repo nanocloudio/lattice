@@ -37,15 +37,15 @@
 
 #![no_std]
 #![allow(
-    dead_code,
-    unreachable_patterns,
-    reason = "dead_code: mounts shared cores from modules/common whole and uses a subset of each; unreachable_patterns: defensive `_ =>` arms are intentional so a new variant cannot silently bypass the error path"
+    clippy::not_unsafe_ptr_arg_deref,
+    reason = "redis_edge_anchor's module_new and module_step dereference the state, params and \
+              syscall-table pointers the runtime hands them; their validity is the module \
+              ABI's contract, which also fixes their signatures"
 )]
 #![allow(
-    clippy::not_unsafe_ptr_arg_deref,
-    clippy::too_many_arguments,
     clippy::duplicate_mod,
-    reason = "fluxor module ABI: raw-pointer entry points are the contract, ABI fns carry a fixed arity, and the PIC build #[path]-remounts shared common code"
+    reason = "redis_edge_anchor reaches types.rs through more than one mount: its own and a \
+              mounted core's, which must agree on one set of types"
 )]
 use core::ffi::c_void;
 
@@ -55,27 +55,27 @@ use fluxor_abi as abi;
 use fluxor_rt::*;
 
 #[path = "../../common/types.rs"]
-mod types;
+pub mod types;
 
 #[path = "../../common/kv_large.rs"]
-mod kv_large;
+pub mod kv_large;
 
 #[path = "../../common/wire.rs"]
-mod wire;
+pub mod wire;
 
 #[path = "../../common/redis_codec.rs"]
-mod redis_codec;
+pub mod redis_codec;
 
 #[path = "../../common/telemetry.rs"]
-mod telemetry;
+pub mod telemetry;
 
 #[path = "../../common/session_anchor.rs"]
-mod session_anchor;
+pub mod session_anchor;
 
 #[path = "../../common/envelope.rs"]
-mod envelope;
+pub mod envelope;
 #[path = "../../common/secret_param.rs"]
-mod secret_param;
+pub mod secret_param;
 use envelope::{read_envelope, Inbox, ENVELOPE_HDR};
 
 use redis_codec::{
@@ -616,7 +616,6 @@ enum AnchorPhase {
     Init = 0,
     WaitBound = 1,
     Listening = 2,
-    Error = 0xFF,
 }
 
 /// Subscriber sessions the anchor can front.
@@ -2823,10 +2822,6 @@ fluxor_rt::module_facts! {
 }
 
 #[no_mangle]
-#[link_section = ".text.module_init"]
-pub extern "C" fn module_init(_syscalls: *const c_void) {}
-
-#[no_mangle]
 #[link_section = ".text.module_new"]
 pub extern "C" fn module_new(
     in_chan: i32,
@@ -2893,11 +2888,6 @@ pub extern "C" fn module_new(
     0
 }
 
-/// Scheduler re-step signal: returning this re-runs the exec-order pass this
-/// tick (see fluxor scheduler `StepOutcome::Burst`). Used to drain a backlogged
-/// input within one tick instead of one frame per tick.
-const STEP_BURST: i32 = 2;
-
 #[no_mangle]
 #[link_section = ".text.module_step"]
 pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
@@ -2913,12 +2903,11 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
             }
         },
         AnchorPhase::WaitBound | AnchorPhase::Listening => { /* event-driven below */ }
-        AnchorPhase::Error => return StepReturn::error(-1),
     }
 
     let more = unsafe {
         // Burst-on-productive-work: if either input loop drained its full
-        // per-tick budget with more still queued, return STEP_BURST so the
+        // per-tick budget with more still queued, return `StepReturn::Burst` so the
         // scheduler re-passes and the whole pipeline drains this tick instead
         // of one frame/tick. This is what lets the graph batch under load.
         let m_net = poll_net_in(anchor);

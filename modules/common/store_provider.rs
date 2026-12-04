@@ -7,7 +7,7 @@
 //! clock, one history and one store for them, lattice's own surfaces and
 //! the document executor alike. The wire is the host store's
 //! (`fluxor/src/platform/linux/store.rs`) where a consumer can observe it,
-//! and stricter where the host is lax: a short argument is `EINVAL`, never
+//! and stricter where the host is lax: a short argument is `INVALID`, never
 //! a panic, and a LIST cursor is the key the next page starts at, stable
 //! across writes (the host's is an index into a list that moves).
 //!
@@ -32,7 +32,7 @@
 //!
 //! On a replica of a replicated store a write is not applied in the call:
 //! it is proposed to the group's log under this replica's origin
-//! (`origin.rs`), decided where it lands, and answered `EINPROGRESS` until
+//! (`origin.rs`), decided where it lands, and answered `IN_PROGRESS` until
 //! it has applied here and a position marker covers it — then with its
 //! outcome and a `ReplicatedDurable` fence. The caller asks again with the
 //! same request, which finds the same write: writes in flight are keyed by
@@ -77,7 +77,7 @@
 //! any other.)
 //!
 //! Fault injection (TEST ONLY, off unless configured): [`Provider::
-//! fault_read_eagain_every`] makes the provider answer reads `EAGAIN` the
+//! fault_read_eagain_every`] makes the provider answer reads `RETRY` the
 //! way a board's store does while its device is busy, so a Linux E2E can
 //! prove its consumers never read "not yet" as absence. See [`Fault`].
 //!
@@ -89,7 +89,9 @@
 
 #![allow(
     unexpected_cfgs,
-    reason = "capacity profiles: `profile_rp2350` / `profile_server` are features the [[variant]]s of the modules that build them declare; a module without variants builds the Pi 5 default and declares neither"
+    reason = "store_provider sizes its tables by `profile_rp2350` / `profile_server`, features only the \
+              [[variant]]s of the modules that build them declare; a module without \
+              variants builds the Pi 5 default and declares neither"
 )]
 use super::change_ring::{ChangeRing, Cursor, ORD_END};
 use super::doc_tree::utf8_is_valid;
@@ -120,7 +122,7 @@ pub const OBJ_HEAD: u32 = crate::abi::registry::storage_object::HEAD;
 pub const OBJ_RANGE_GET: u32 = crate::abi::registry::storage_object::RANGE_GET;
 pub const OBJ_DELETE: u32 = crate::abi::registry::storage_object::DELETE;
 pub const OBJ_CLOSE: u32 = crate::abi::registry::storage_object::CLOSE;
-/// Not served: this store keeps no retention. Answered `ENOSYS`, store or no
+/// Not served: this store keeps no retention. Answered `UNKNOWN_OP`, store or no
 /// store, never "ask again".
 pub const OBJ_RETAIN: u32 = crate::abi::registry::storage_object::RETAIN;
 pub const NS_LIST: u32 = crate::abi::registry::storage_namespace::LIST;
@@ -141,17 +143,12 @@ pub const OBJ_CAPS_SERVED: u32 = crate::abi::contracts::storage::object::caps::W
     | crate::abi::contracts::storage::object::caps::IF_ABSENT
     | crate::abi::contracts::storage::object::caps::IF_ETAG;
 
-pub const ERROR: i32 = -1;
-pub const ENXIO: i32 = -6;
-pub const EBADF: i32 = -9;
-pub const EAGAIN: i32 = -11;
-pub const ENOMEM: i32 = -12;
-pub const EEXIST: i32 = -17;
-pub const EINVAL: i32 = -22;
-/// A write taken and not yet decided: ask again with the same request.
-pub const EINPROGRESS: i32 = -36;
-pub const ENOSYS: i32 = -38;
-pub const EOVERFLOW: i32 = -75;
+// The answers this provider gives, by their registry names. `IN_PROGRESS` is a
+// write taken and not yet decided: ask again with the same request.
+use crate::abi::kernel_abi::answer::{
+    BAD_HANDLE, EXISTS, FAILED, INVALID, IN_PROGRESS, NOT_FOUND, NO_MEMORY, OVERFLOW, RETRY,
+    UNKNOWN_OP,
+};
 
 pub const PRE_ANY: u8 = 0;
 pub const PRE_ABSENT: u8 = 1;
@@ -211,7 +208,7 @@ const _: () = assert!(SLOTS <= SUB_BAND);
 const SUB_RING_NOW: u8 = 1;
 /// SUBSCRIBE flag bit 1: a durable subscription — `[shard u16]
 /// [owner_len u8][owner]` follow the flags, naming the cursor the provider
-/// keeps for it (`watch_cursor.rs`). Refused `ENOSYS` on a replica (a
+/// keeps for it (`watch_cursor.rs`). Refused `UNKNOWN_OP` on a replica (a
 /// cursor write there would not be the group's).
 pub const SUB_DURABLE: u8 = 2;
 // A subscription record holds the whole owner name a cursor key carries:
@@ -313,7 +310,7 @@ pub const REOFFER_STEPS: u32 = 2000;
 pub const IDLE_STEPS: u32 = 60_000;
 /// A single store's write answers held for their callers at once
 /// ([`Provider::answers`]): one for each caller writing at the same time.
-/// Full, a new write is not taken (`EINPROGRESS`) until one is collected or
+/// Full, a new write is not taken (`IN_PROGRESS`) until one is collected or
 /// expires — never by dropping another caller's.
 pub const LOCAL_ANSWERS: usize = 1024;
 
@@ -386,7 +383,7 @@ pub trait Backend {
     /// Ring doorbell `doorbell` (`kernel::DOORBELL_RING`): 0, or negative
     /// when it rings nothing any more.
     fn ring(&mut self, _doorbell: u32) -> i32 {
-        ENOSYS
+        UNKNOWN_OP
     }
     /// `bytes` of fresh heap that live as long as the provider (registry
     /// pages), or null when the heap is spent.
@@ -622,7 +619,7 @@ pub struct Provider {
     fault: Fault,
 }
 
-/// TEST-ONLY fault injection: reads answered `EAGAIN`, as a board's store
+/// TEST-ONLY fault injection: reads answered `RETRY`, as a board's store
 /// answers them while its device is busy with a write; and (`hold`) a
 /// write's log record kept pending, as a board's device keeps it while it
 /// writes.
@@ -630,7 +627,7 @@ pub struct Provider {
 /// With `every = N` (N >= 2), one step of the store in N is BUSY: from the
 /// worker's step that opens it ([`Provider::step`], every Nth) to its
 /// next, every read the provider is asked — `GET`, `HEAD`, `RANGE_GET`,
-/// `LIST` and `CHANGES`, by any module — answers `EAGAIN`, as the board's
+/// `LIST` and `CHANGES`, by any module — answers `RETRY`, as the board's
 /// store answers every read while its device is taken by a write. A read
 /// answered so has moved nothing: no handle is opened, none is closed (a
 /// `RANGE_GET`'s handle stays valid, at the offset it was asked), no page
@@ -639,7 +636,7 @@ pub struct Provider {
 /// `CHANGES` that names one of the caller's subscriptions has it rung again
 /// once the wait clears. So a busy step is invisible to a consumer that
 /// keeps the contract — it holds the read and asks again on a later step,
-/// or when its doorbell rings — and fatal to one that reads `EAGAIN` as
+/// or when its doorbell rings — and fatal to one that reads `RETRY` as
 /// absent, empty or failed (a NotFound for a key it has just written), or
 /// asks again inside the same step (it spins: the step stays busy until the
 /// worker steps, which it never does while the spinner holds the core).
@@ -649,8 +646,8 @@ pub struct Provider {
 /// step, and starve them), and N - 1 steps in N are clear, so a pass that
 /// restarts from its first read still gets through. Every other call —
 /// writes, `CLOSE`, `SUBSCRIBE`, `BIND_DOORBELL`, the fence query and `CAPS` —
-/// is never faulted: a write has its own "not yet" (`EINPROGRESS`), and
-/// `EAGAIN` on a write means an etag was lost.
+/// is never faulted: a write has its own "not yet" (`IN_PROGRESS`), and
+/// `RETRY` on a write means an etag was lost.
 /// Deterministic: busy steps are the worker's step count modulo N, from the
 /// knob's setting. `every = 1` would make every step busy and never let a
 /// read through: refused. 0 is off.
@@ -660,7 +657,7 @@ pub struct Provider {
 /// op the read applies answers `KV_RESULT_INTERNAL` with
 /// [`Backend::busy`] set, exactly as the worker's store answers while its
 /// device makes the op wait, so the provider's own read paths are what
-/// must answer `EAGAIN`.
+/// must answer `RETRY`.
 ///
 /// `hold`: every single-store write applied keeps the log pending for
 /// this many further worker steps, so another caller's write lands between
@@ -670,7 +667,7 @@ struct Fault {
     every: u32,
     /// The worker's steps since the knob was set.
     steps: u32,
-    /// This step is busy: every read answers `EAGAIN`.
+    /// This step is busy: every read answers `RETRY`.
     busy: bool,
     /// A busy step reaches the store rather than ending at dispatch.
     deep: bool,
@@ -678,7 +675,7 @@ struct Fault {
     hold: u32,
     held: u32,
     /// Reads a busy step met by injection (telemetry): at dispatch, each
-    /// one answered `EAGAIN`; in the store, each one sent there.
+    /// one answered `RETRY`; in the store, each one sent there.
     injected: u32,
 }
 
@@ -708,7 +705,7 @@ struct Answer {
     /// Its log record is durable: the answer may be collected. At most one
     /// answer is not (a write is taken only once the log has settled).
     durable: bool,
-    /// The decision (0, or the errno), and the revision a success is at.
+    /// The decision (0, or the answer), and the revision a success is at.
     rc: i32,
     rev: u64,
     /// Steps since it was decided or last asked for.
@@ -828,7 +825,7 @@ impl Provider {
     }
 
     /// TEST ONLY: make one store step in `every` busy, every read in it
-    /// answered `EAGAIN` (see [`Fault`]). 0 is off; 1 is refused (`false`,
+    /// answered `RETRY` (see [`Fault`]). 0 is off; 1 is refused (`false`,
     /// and off): every step would be busy.
     pub fn fault_read_eagain_every(&mut self, every: u32) -> bool {
         let f = &mut self.fault;
@@ -886,7 +883,7 @@ impl Provider {
         });
     }
 
-    /// Reads answered `EAGAIN` by injection, and whether it is on.
+    /// Reads answered `RETRY` by injection, and whether it is on.
     pub fn fault_injected(&self) -> (bool, u32) {
         (self.fault.every != 0, self.fault.injected)
     }
@@ -1018,15 +1015,11 @@ impl Provider {
     /// scope `name`'s own (see [`Scope`]). `false`, and no scope, for a
     /// name with a `/` or past [`SCOPE_NAME_MAX`], or a prefix list past
     /// [`SCOPED_MAX`] or naming a prefix not from `/`.
-    #[allow(
-        clippy::manual_contains,
-        reason = "slice::contains links core's memchr, which PIC modules cannot resolve"
-    )]
     pub fn scope(&mut self, name: &[u8], prefixes: &[u8]) -> bool {
         self.scope = NO_SCOPE;
         let ok = !name.is_empty()
             && name.len() <= SCOPE_NAME_MAX
-            && !name.iter().any(|&b| b == b'/')
+            && !fluxor_rt::has_byte(name, b'/')
             && utf8_is_valid(name)
             && prefixes.len() <= SCOPED_MAX
             && prefixes
@@ -1185,7 +1178,7 @@ unsafe fn caller_out<'a>(ptr: u64, len: usize) -> &'a mut [u8] {
 /// The index this provider answers for slot `slot`; the kernel wraps it in
 /// a handle of its own minting.
 fn index(slot: usize) -> i32 {
-    i32::try_from(slot).unwrap_or(EINVAL)
+    i32::try_from(slot).unwrap_or(INVALID)
 }
 
 /// The slot a handle-bound op names: the index the kernel hands back;
@@ -1338,7 +1331,7 @@ fn run<B: Backend>(b: &mut B, op: u8, body: &[u8], out: &mut [u8]) -> (u8, usize
 /// A read the store did not answer now: its device made the read wait
 /// (`busy`, whatever result came with it), or its walk is still paused
 /// after every re-drive (the store keeps its place). Either way nothing
-/// moved, and the contract's word is `EAGAIN`: the caller asks again with
+/// moved, and the contract's word is `RETRY`: the caller asks again with
 /// the same request. Every read path checks this before it reads the
 /// answer — a busy store's answer is not an answer, and read as one an
 /// object that exists would be told absent.
@@ -1355,32 +1348,32 @@ fn read<B: Backend>(
     op: u8,
     len: usize,
 ) -> Result<(u8, usize), i32> {
-    let req = bufs.req.get(..len).ok_or(EINVAL)?;
+    let req = bufs.req.get(..len).ok_or(INVALID)?;
     let (r, n) = run(b, op, req, bufs.ans);
     if read_waits(b, r) {
-        return Err(EAGAIN);
+        return Err(RETRY);
     }
-    let ans = bufs.ans.get(..n).ok_or(ERROR)?;
+    let ans = bufs.ans.get(..n).ok_or(FAILED)?;
     if !Expander::wants(op, r) {
         copy(bufs.cache, ans);
         return Ok((r, n.min(bufs.cache.len())));
     }
     let mut ex = Expander::new();
-    ex.start(op, req, r, ans, bufs.cache).map_err(|_| ERROR)?;
+    ex.start(op, req, r, ans, bufs.cache).map_err(|_| FAILED)?;
     let mut chunk = [0u8; CHUNK_MAX + 8];
     loop {
-        match ex.step().map_err(|_| ERROR)? {
+        match ex.step().map_err(|_| FAILED)? {
             Need::Chunk(h) => {
                 let (cr, cn) =
                     b.apply(kv_large::FETCH_OP, &kv_large::chunk_request(&h), &mut chunk);
                 if read_waits(b, cr) {
-                    return Err(EAGAIN);
+                    return Err(RETRY);
                 }
                 if cr != KV_RESULT_OK {
-                    return Err(ERROR);
+                    return Err(FAILED);
                 }
-                ex.take(chunk.get(..cn).ok_or(ERROR)?, bufs.cache)
-                    .map_err(|_| ERROR)?;
+                ex.take(chunk.get(..cn).ok_or(FAILED)?, bufs.cache)
+                    .map_err(|_| FAILED)?;
             }
             Need::Done(result, n) => return Ok((result, n)),
         }
@@ -1435,28 +1428,28 @@ fn lookup<B: Backend>(
     bufs: &mut Bufs<'_>,
     key: &[u8],
 ) -> Result<Option<(u64, u32)>, i32> {
-    let n = range_meta(bufs.req, key, &[], 0, 1, false).ok_or(EINVAL)?;
+    let n = range_meta(bufs.req, key, &[], 0, 1, false).ok_or(INVALID)?;
     let (r, an) = run(
         b,
         KV_OP_RANGE_META,
-        bufs.req.get(..n).ok_or(EINVAL)?,
+        bufs.req.get(..n).ok_or(INVALID)?,
         bufs.ans,
     );
     if read_waits(b, r) {
-        return Err(EAGAIN);
+        return Err(RETRY);
     }
     if r != KV_RESULT_KVS {
-        return Err(ERROR);
+        return Err(FAILED);
     }
-    let a = bufs.ans.get(..an).ok_or(ERROR)?;
-    if kvs_head(a).ok_or(ERROR)?.1 == 0 {
+    let a = bufs.ans.get(..an).ok_or(FAILED)?;
+    if kvs_head(a).ok_or(FAILED)?.1 == 0 {
         return Ok(None);
     }
     // A marked entry ends `[flags u8]` after its metadata.
-    let (_, val, _, modr, end) = kvs_at(a, 11).ok_or(ERROR)?;
-    if a.get(end).ok_or(ERROR)? & RECORD_FLAG_MANIFEST != 0 {
-        let m = Manifest::parse(val).ok_or(ERROR)?;
-        return Ok(Some((modr, u32::try_from(m.total).map_err(|_| EOVERFLOW)?)));
+    let (_, val, _, modr, end) = kvs_at(a, 11).ok_or(FAILED)?;
+    if a.get(end).ok_or(FAILED)? & RECORD_FLAG_MANIFEST != 0 {
+        let m = Manifest::parse(val).ok_or(FAILED)?;
+        return Ok(Some((modr, u32::try_from(m.total).map_err(|_| OVERFLOW)?)));
     }
     Ok(Some((modr, val.len() as u32)))
 }
@@ -1464,35 +1457,35 @@ fn lookup<B: Backend>(
 /// Upload `value`'s chunks straight from the caller's buffer: its
 /// manifest.
 fn upload<B: Backend>(b: &mut B, bufs: &mut Bufs<'_>, value: &[u8]) -> Result<Manifest, i32> {
-    let mut builder = Builder::new(value.len() as u64).ok_or(EOVERFLOW)?;
+    let mut builder = Builder::new(value.len() as u64).ok_or(OVERFLOW)?;
     let mut chunk = [0u8; CHUNK_MAX];
     let mut fed = 0usize;
     loop {
         while let Some((n, h)) = builder.next(&mut chunk) {
             let mut p = 0usize;
-            put(bufs.req, &mut p, &h).ok_or(ERROR)?;
-            put(bufs.req, &mut p, &(n as u16).to_le_bytes()).ok_or(ERROR)?;
-            put(bufs.req, &mut p, chunk.get(..n).ok_or(ERROR)?).ok_or(ERROR)?;
+            put(bufs.req, &mut p, &h).ok_or(FAILED)?;
+            put(bufs.req, &mut p, &(n as u16).to_le_bytes()).ok_or(FAILED)?;
+            put(bufs.req, &mut p, chunk.get(..n).ok_or(FAILED)?).ok_or(FAILED)?;
             let (r, _) = b.apply(
                 kv_large::UPLOAD_OP,
-                bufs.req.get(..p).ok_or(ERROR)?,
+                bufs.req.get(..p).ok_or(FAILED)?,
                 bufs.ans,
             );
             // A store making room refuses the chunk for now, as it refuses
-            // a commit: not yet, so asked again (`EAGAIN` would say an etag
+            // a commit: not yet, so asked again (`RETRY` would say an etag
             // was lost). The chunks already sent are stored, so the same
             // value uploaded again resends them as no-ops.
             if r != KV_RESULT_OK {
-                return Err(if b.busy() { EINPROGRESS } else { ERROR });
+                return Err(if b.busy() { IN_PROGRESS } else { FAILED });
             }
         }
         if fed == value.len() {
-            return builder.manifest().ok_or(ERROR);
+            return builder.manifest().ok_or(FAILED);
         }
         let take = builder.room().min(value.len() - fed);
         builder
-            .feed(value.get(fed..fed + take).ok_or(ERROR)?)
-            .ok_or(ERROR)?;
+            .feed(value.get(fed..fed + take).ok_or(FAILED)?)
+            .ok_or(FAILED)?;
         fed += take;
     }
 }
@@ -1552,13 +1545,13 @@ fn txn(
 /// Run a write: `Ok(true)` when its comparison held and it applied,
 /// `Ok(false)` when the key had moved.
 fn commit<B: Backend>(b: &mut B, bufs: &mut Bufs<'_>, len: usize, put: bool) -> Result<bool, i32> {
-    let (r, n) = b.apply(KV_OP_TXN, bufs.req.get(..len).ok_or(EINVAL)?, bufs.ans);
+    let (r, n) = b.apply(KV_OP_TXN, bufs.req.get(..len).ok_or(INVALID)?, bufs.ans);
     if r == KV_RESULT_MISSING_CHUNK {
         return Err(RESTAGE);
     }
     if r != KV_RESULT_TXN {
         // Not applied: a store making room takes it when asked again.
-        return Err(if b.busy() { EINPROGRESS } else { ERROR });
+        return Err(if b.busy() { IN_PROGRESS } else { FAILED });
     }
     // `[succeeded u8][op_count u16]`, then each op's `[result][len u16]
     // [answer]`: a write is one op, and it must have done what it said.
@@ -1569,7 +1562,7 @@ fn commit<B: Backend>(b: &mut B, bufs: &mut Bufs<'_>, len: usize, put: bool) -> 
     match a.get(3).copied() {
         Some(r) if op_done(put, r) => Ok(true),
         Some(KV_RESULT_MISSING_CHUNK) => Err(RESTAGE),
-        _ => Err(ERROR),
+        _ => Err(FAILED),
     }
 }
 
@@ -1602,7 +1595,7 @@ fn precondition(a: &[u8], p: &mut usize) -> Option<(u8, u64)> {
 /// The kept block `[key_ref_len u8][key_ref][retain_until_ms u64]
 /// [legal_hold u8]` at `a[*p..]`: whether it asks for anything, `None` when
 /// malformed. This store keeps none of it, so its caller answers a request
-/// for any of it `ENOSYS`: a write asked to be immutable is never stored as a
+/// for any of it `UNKNOWN_OP`: a write asked to be immutable is never stored as a
 /// deletable one.
 fn kept_asked(a: &[u8], p: &mut usize) -> Option<bool> {
     let len = *a.get(*p)? as usize;
@@ -1619,7 +1612,7 @@ fn kept_asked(a: &[u8], p: &mut usize) -> Option<bool> {
 }
 
 /// A one-shot op's `arg` without its fence trailer, `None` when it holds
-/// none. Every such request is `EINVAL` before the op acts: an answer whose
+/// none. Every such request is `INVALID` before the op acts: an answer whose
 /// fence cannot be delivered is not an answer.
 fn record(a: &[u8]) -> Option<&[u8]> {
     a.get(..a.len().checked_sub(TRAILER_LEN)?)
@@ -1683,19 +1676,19 @@ impl Io {
 /// # Safety
 /// The contract names `io`'s buffers.
 unsafe fn put_args<'a>(a: &'a [u8], io: &Io) -> Result<WriteArgs<'a>, i32> {
-    let a = record(a).ok_or(EINVAL)?;
+    let a = record(a).ok_or(INVALID)?;
     let mut p = 0usize;
-    let key = key_at(a, &mut p).ok_or(EINVAL)?;
+    let key = key_at(a, &mut p).ok_or(INVALID)?;
     // The content type is not kept (nor does the host store keep it).
-    let ctl = *a.get(p).ok_or(EINVAL)?;
+    let ctl = *a.get(p).ok_or(INVALID)?;
     p += 1 + ctl as usize;
-    let (pre, rev) = precondition(a, &mut p).ok_or(EINVAL)?;
-    let asked = kept_asked(a, &mut p).ok_or(EINVAL)?;
+    let (pre, rev) = precondition(a, &mut p).ok_or(INVALID)?;
+    let asked = kept_asked(a, &mut p).ok_or(INVALID)?;
     if p != a.len() || io.fence == 0 {
-        return Err(EINVAL);
+        return Err(INVALID);
     }
     if asked {
-        return Err(ENOSYS);
+        return Err(UNKNOWN_OP);
     }
     Ok(WriteArgs {
         key,
@@ -1710,12 +1703,12 @@ unsafe fn put_args<'a>(a: &'a [u8], io: &Io) -> Result<WriteArgs<'a>, i32> {
 
 /// `[key_len u16][key][precondition]` and the fence trailer.
 fn delete_args<'a>(a: &'a [u8], io: &Io) -> Result<WriteArgs<'a>, i32> {
-    let a = record(a).ok_or(EINVAL)?;
+    let a = record(a).ok_or(INVALID)?;
     let mut p = 0usize;
-    let key = key_at(a, &mut p).ok_or(EINVAL)?;
-    let (pre, rev) = precondition(a, &mut p).ok_or(EINVAL)?;
+    let key = key_at(a, &mut p).ok_or(INVALID)?;
+    let (pre, rev) = precondition(a, &mut p).ok_or(INVALID)?;
     if p != a.len() || io.fence == 0 {
-        return Err(EINVAL);
+        return Err(INVALID);
     }
     Ok(WriteArgs {
         key,
@@ -1748,7 +1741,7 @@ fn obj_put<B: Backend>(
 
 /// A single store's write: decided in the call — and answered so once the
 /// store's own log holds its record durably. A write whose record the
-/// device has not made durable yet is answered `EINPROGRESS` and its
+/// device has not made durable yet is answered `IN_PROGRESS` and its
 /// decision kept for its caller ([`Provider::answers`]); the same request
 /// asked again is answered from it once the log is durable, never applied a
 /// second time.
@@ -1758,14 +1751,14 @@ fn obj_put<B: Backend>(
 ///   this one's answer, so a write asked between a decision and its re-ask
 ///   (a second module writing, which nothing stops) cannot lose it.
 /// - One write in the log at a time: while the log is pending no write is
-///   taken (`EINPROGRESS`: asked again, taken then). A write is applied
+///   taken (`IN_PROGRESS`: asked again, taken then). A write is applied
 ///   only once every record before it is durable, so writes reach the store
 ///   and its log in the order they are taken, each answer's revision is
 ///   exactly its own, and at most one held answer is not yet durable — once
 ///   the log settles, every held answer is (`durable`), and is collected
 ///   even while a later write's record is pending.
 /// - Bounded: [`LOCAL_ANSWERS`]. Full of other callers' answers, a write is
-///   not taken (`EINPROGRESS`) — never by dropping one of theirs.
+///   not taken (`IN_PROGRESS`) — never by dropping one of theirs.
 /// - An answer goes when its caller collects it; when that caller asks a
 ///   different write, which is taken (a caller asks one write at a time:
 ///   it has stopped asking for the old one); or after [`IDLE_STEPS`]
@@ -1787,12 +1780,12 @@ fn local_write<B: Backend, F: FnOnce(&mut Provider, &mut B, &Hash) -> Result<(),
         });
         if !durable {
             if log_pending(pv, b) {
-                return EINPROGRESS;
+                return IN_PROGRESS;
             }
             settled(pv);
         }
         let Some(slot) = pv.answers.get_mut(k) else {
-            return ERROR;
+            return FAILED;
         };
         let x = *slot;
         *slot = NO_ANSWER;
@@ -1804,7 +1797,7 @@ fn local_write<B: Backend, F: FnOnce(&mut Provider, &mut B, &Hash) -> Result<(),
     }
     if log_pending(pv, b) {
         // The log is finishing another record; nothing is applied now.
-        return EINPROGRESS;
+        return IN_PROGRESS;
     }
     settled(pv);
     // A room for its answer, should its record wait: one of this caller's
@@ -1819,16 +1812,16 @@ fn local_write<B: Backend, F: FnOnce(&mut Provider, &mut B, &Hash) -> Result<(),
     let Some(room) = room else {
         // Every answer held is another caller's, uncollected, and the heap
         // holds no room for another: not taken.
-        return EINPROGRESS;
+        return IN_PROGRESS;
     };
     let rc = match apply(pv, b, &id) {
         Err(e) => e,
         Ok(()) => 0,
     };
-    if rc == EINPROGRESS {
+    if rc == IN_PROGRESS {
         // Not taken: the store is making room, or its device made the
         // write wait (and it was undone). Asked again, it is taken then.
-        return EINPROGRESS;
+        return IN_PROGRESS;
     }
     // Taken: this caller's earlier answers go uncollected.
     pv.answers.each_mut(|x| {
@@ -1839,7 +1832,7 @@ fn local_write<B: Backend, F: FnOnce(&mut Provider, &mut B, &Hash) -> Result<(),
     pv.fault.held = pv.fault.hold;
     if log_pending(pv, b) {
         let Some(slot) = pv.answers.get_mut(room) else {
-            return EINPROGRESS;
+            return IN_PROGRESS;
         };
         *slot = Answer {
             used: true,
@@ -1850,7 +1843,7 @@ fn local_write<B: Backend, F: FnOnce(&mut Provider, &mut B, &Hash) -> Result<(),
             caller,
             id,
         };
-        return EINPROGRESS;
+        return IN_PROGRESS;
     }
     if rc == 0 {
         // SAFETY: the contract names `fence_cap` bytes at `fence_ptr`.
@@ -1876,8 +1869,8 @@ fn settled(pv: &mut Provider) {
 }
 
 /// Put `value` at `key` under a precondition (`pre`, and the revision an
-/// ETAG names): `Ok` once applied and told, or the contract's errno —
-/// `EEXIST` when an ABSENT create lost, `EAGAIN` when the key moved.
+/// ETAG names): `Ok` once applied and told, or the contract's answer —
+/// `EXISTS` when an ABSENT create lost, `RETRY` when the key moved.
 pub fn put_value<B: Backend>(
     pv: &mut Provider,
     b: &mut B,
@@ -1911,7 +1904,7 @@ fn put_staged<B: Backend>(
 ) -> Result<(), i32> {
     let (key, value, pre, rev) = (w.key, w.value.unwrap_or(&[]), w.pre, w.rev);
     if key.is_empty() || !key_ok(key) {
-        return Err(EINVAL);
+        return Err(INVALID);
     }
     let what = if value.len() <= INLINE_MAX {
         Put::Value(value)
@@ -1920,13 +1913,13 @@ fn put_staged<B: Backend>(
     } else {
         Put::Manifest(upload(b, bufs, value)?.encode())
     };
-    let n = txn(bufs.req, key, pre != PRE_ANY, rev, Some(&what)).ok_or(EINVAL)?;
+    let n = txn(bufs.req, key, pre != PRE_ANY, rev, Some(&what)).ok_or(INVALID)?;
     let held = match commit(b, bufs, n, true) {
         // The chunks the stage stored are gone (collected while the write
         // waited past their grace): uploaded again when it is asked again.
         Err(RESTAGE) => {
             pv.stage.active = false;
-            return Err(if id.is_some() { EINPROGRESS } else { ERROR });
+            return Err(if id.is_some() { IN_PROGRESS } else { FAILED });
         }
         // Not taken now: the stage keeps the manifest for the re-ask.
         Err(e) => return Err(e),
@@ -1938,9 +1931,9 @@ fn put_staged<B: Backend>(
     }
     match held {
         // Somebody else created it: a create has lost.
-        false if pre == PRE_ABSENT => Err(EEXIST),
+        false if pre == PRE_ABSENT => Err(EXISTS),
         // It moved under a compare-and-swap: read again and retry.
-        false => Err(EAGAIN),
+        false => Err(RETRY),
         true => {
             pump(pv, b, bufs);
             Ok(())
@@ -1964,7 +1957,7 @@ fn staged_upload<B: Backend>(
 ) -> Result<[u8; MANIFEST_LEN], i32> {
     let st = &mut pv.stage;
     if !st.active || st.id != *id {
-        st.builder = Builder::new(value.len() as u64).ok_or(EOVERFLOW)?;
+        st.builder = Builder::new(value.len() as u64).ok_or(OVERFLOW)?;
         st.active = true;
         st.id = *id;
         st.fed = 0;
@@ -1985,40 +1978,40 @@ fn staged_upload<B: Backend>(
                 None => {
                     let fed = st.fed as usize;
                     if fed == value.len() {
-                        let m = st.builder.manifest().ok_or(ERROR)?.encode();
+                        let m = st.builder.manifest().ok_or(FAILED)?.encode();
                         st.done = true;
                         st.manifest = m;
                         return Ok(m);
                     }
                     let take = st.builder.room().min(value.len() - fed);
-                    let piece = value.get(fed..fed + take).ok_or(ERROR)?;
-                    st.builder.feed(piece).ok_or(ERROR)?;
+                    let piece = value.get(fed..fed + take).ok_or(FAILED)?;
+                    st.builder.feed(piece).ok_or(FAILED)?;
                     st.fed += take as u64;
                     continue;
                 }
             }
         }
         let mut p = 0usize;
-        put(bufs.req, &mut p, &st.held_hash).ok_or(ERROR)?;
-        put(bufs.req, &mut p, &(st.held_len as u16).to_le_bytes()).ok_or(ERROR)?;
+        put(bufs.req, &mut p, &st.held_hash).ok_or(FAILED)?;
+        put(bufs.req, &mut p, &(st.held_len as u16).to_le_bytes()).ok_or(FAILED)?;
         put(
             bufs.req,
             &mut p,
-            st.held_chunk.get(..st.held_len).ok_or(ERROR)?,
+            st.held_chunk.get(..st.held_len).ok_or(FAILED)?,
         )
-        .ok_or(ERROR)?;
+        .ok_or(FAILED)?;
         let (r, _) = b.apply(
             kv_large::UPLOAD_OP,
-            bufs.req.get(..p).ok_or(ERROR)?,
+            bufs.req.get(..p).ok_or(FAILED)?,
             bufs.ans,
         );
         if r != KV_RESULT_OK {
             if b.busy() {
                 // Not now: the chunk stays held for the re-ask.
-                return Err(EINPROGRESS);
+                return Err(IN_PROGRESS);
             }
             st.active = false;
-            return Err(ERROR);
+            return Err(FAILED);
         }
         st.held = false;
     }
@@ -2035,11 +2028,11 @@ pub fn delete_key<B: Backend>(
     rev: u64,
 ) -> Result<(), i32> {
     if key.is_empty() || !key_ok(key) {
-        return Err(EINVAL);
+        return Err(INVALID);
     }
-    let n = txn(bufs.req, key, pre != PRE_ANY, rev, None).ok_or(EINVAL)?;
+    let n = txn(bufs.req, key, pre != PRE_ANY, rev, None).ok_or(INVALID)?;
     if !commit(b, bufs, n, false)? {
-        return Err(EAGAIN);
+        return Err(RETRY);
     }
     pump(pv, b, bufs);
     Ok(())
@@ -2049,7 +2042,7 @@ pub fn delete_key<B: Backend>(
 /// `value` at `key` (`None`: delete it) as this replica's write, carrying
 /// how far the import has come once it is in — `offset` into the log and
 /// the CRC state `crc` of the bytes before it — which every replica
-/// records under `origin::imported_key` as it applies the record. `EINPROGRESS`
+/// records under `origin::imported_key` as it applies the record. `IN_PROGRESS`
 /// until it is decided here (asked again with the same record, it is the
 /// same write), then 0 or what refused it.
 pub fn import_record<B: Backend>(
@@ -2061,12 +2054,12 @@ pub fn import_record<B: Backend>(
     crc: u32,
 ) -> i32 {
     if key.is_empty() || !key_ok(key) {
-        return EINVAL;
+        return INVALID;
     }
     // In the store's names, as a graph's write would be.
     let mut name = [0u8; KEY_MAX];
     let Some(n) = pv.scope.inward(key, &mut name) else {
-        return EINVAL;
+        return INVALID;
     };
     let key = name.get(..n).unwrap_or(&[]);
     let mut mark = [0u8; IMPORT_MARK_LEN];
@@ -2114,18 +2107,18 @@ fn read_value<B: Backend>(
     bufs: &mut Bufs<'_>,
     key: &[u8],
 ) -> Result<Option<(u64, usize, usize)>, i32> {
-    let n = range_meta(bufs.req, key, &[], 0, 1, false).ok_or(EINVAL)?;
+    let n = range_meta(bufs.req, key, &[], 0, 1, false).ok_or(INVALID)?;
     let (r, an) = read(b, bufs, KV_OP_RANGE_META, n)?;
     match r {
         KV_RESULT_KVS => {}
-        KV_RESULT_TOO_LARGE => return Err(ENOMEM),
-        _ => return Err(ERROR),
+        KV_RESULT_TOO_LARGE => return Err(NO_MEMORY),
+        _ => return Err(FAILED),
     }
-    let page = bufs.cache.get(..an).ok_or(ERROR)?;
-    if kvs_head(page).ok_or(ERROR)?.1 == 0 {
+    let page = bufs.cache.get(..an).ok_or(FAILED)?;
+    if kvs_head(page).ok_or(FAILED)?.1 == 0 {
         return Ok(None);
     }
-    let (_, val, at, modr, _) = kvs_at(page, 11).ok_or(ERROR)?;
+    let (_, val, at, modr, _) = kvs_at(page, 11).ok_or(FAILED)?;
     Ok(Some((modr, at, val.len())))
 }
 
@@ -2134,24 +2127,24 @@ fn read_value<B: Backend>(
 fn obj_get<B: Backend>(pv: &mut Provider, b: &mut B, bufs: &mut Bufs<'_>, a: &[u8]) -> i32 {
     let mut p = 0usize;
     let Some(a) = key_at(a, &mut p).filter(|_| p == a.len()) else {
-        return EINVAL;
+        return INVALID;
     };
     let owner = b.caller();
     let mut alloc = |n: usize| b.alloc(n);
     let Some(i) = pv.slots.take(&mut alloc, NO_SLOT, |s| s.used) else {
-        return ENOMEM;
+        return NO_MEMORY;
     };
     let (modr, at, len) = match read_value(b, bufs, a) {
         Err(e) => return e,
-        Ok(None) => return ENXIO,
+        Ok(None) => return NOT_FOUND,
         Ok(Some(v)) => v,
     };
     let Ok(len32) = u32::try_from(len) else {
-        return EOVERFLOW;
+        return OVERFLOW;
     };
     let large = len > INLINE_MAX;
     let Some(s) = pv.slots.get_mut(i) else {
-        return ENOMEM;
+        return NO_MEMORY;
     };
     s.used = true;
     s.owner = owner;
@@ -2174,22 +2167,22 @@ fn obj_get<B: Backend>(pv: &mut Provider, b: &mut B, bufs: &mut Bufs<'_>, a: &[u
 /// Bring large slot `i`'s value back into the cache: the key read now,
 /// which must still be at the slot's revision (a memory store keeps no
 /// point reads in the past). A slot whose value has since been replaced
-/// cannot be served: `ERROR`, and the caller opens the key again.
+/// cannot be served: `FAILED`, and the caller opens the key again.
 fn recache<B: Backend>(
     pv: &mut Provider,
     b: &mut B,
     bufs: &mut Bufs<'_>,
     i: usize,
 ) -> Result<(), i32> {
-    let s = *pv.slots.get(i).ok_or(ERROR)?;
-    let key = s.key.get(..s.key_len as usize).ok_or(ERROR)?;
+    let s = *pv.slots.get(i).ok_or(FAILED)?;
+    let key = s.key.get(..s.key_len as usize).ok_or(FAILED)?;
     let Some((modr, at, len)) = read_value(b, bufs, key)? else {
         pv.cached = 0;
-        return Err(ERROR);
+        return Err(FAILED);
     };
     if modr != s.rev || len != s.len as usize {
         pv.cached = 0;
-        return Err(ERROR);
+        return Err(FAILED);
     }
     pv.cached = (i + 1) as u32;
     pv.cache_at = at as u32;
@@ -2206,14 +2199,14 @@ fn obj_range_get<B: Backend>(
     io: &Io,
 ) -> i32 {
     if !pv.slots.get(slot).is_some_and(|s| s.opened_by(b.caller())) {
-        return ENOSYS;
+        return UNKNOWN_OP;
     }
     let Some(off) = crate::abi::contracts::storage::object::range_get::parse(a) else {
-        return EINVAL;
+        return INVALID;
     };
     let len = io.data_len;
     let Some(&s) = pv.slots.get(slot) else {
-        return ENOSYS;
+        return UNKNOWN_OP;
     };
     let total = u64::from(s.len);
     if off >= total {
@@ -2236,7 +2229,7 @@ fn obj_range_get<B: Backend>(
             .unwrap_or(&[])
     };
     if src.len() != n {
-        return ERROR;
+        return FAILED;
     }
     // SAFETY: the contract names `data_len` writable bytes in `data`.
     copy(unsafe { io.data_out() }, src);
@@ -2246,26 +2239,26 @@ fn obj_range_get<B: Backend>(
 /// `[key_len u16][key]`, room for the answer, and the fence trailer: the
 /// [`HEAD_LEN`]-byte record written over the caller's `arg` from byte 0
 /// (`out`, its bytes before the trailer). An `arg` without a trailer is
-/// `EINVAL`, whatever the key holds; one whose record part cannot hold the
-/// record of a key that is there is `ENOMEM`.
+/// `INVALID`, whatever the key holds; one whose record part cannot hold the
+/// record of a key that is there is `NO_MEMORY`.
 fn obj_head<B: Backend>(b: &mut B, bufs: &mut Bufs<'_>, a: &[u8], out: &mut [u8], io: &Io) -> i32 {
     let Some(r) = record(a) else {
-        return EINVAL;
+        return INVALID;
     };
     let mut p = 0usize;
     let Some(key) = key_at(r, &mut p) else {
-        return EINVAL;
+        return INVALID;
     };
     if io.fence == 0 {
-        return EINVAL;
+        return INVALID;
     }
     let (rev, len) = match lookup(b, bufs, key) {
         Err(e) => return e,
-        Ok(None) => return ENXIO,
+        Ok(None) => return NOT_FOUND,
         Ok(Some(v)) => v,
     };
     if out.len() < HEAD_LEN {
-        return ENOMEM;
+        return NO_MEMORY;
     }
     // The etag's tail and the kept block stay zero: this store keeps nothing
     // with an object besides its bytes.
@@ -2289,21 +2282,21 @@ fn obj_head<B: Backend>(b: &mut B, bufs: &mut Bufs<'_>, a: &[u8], out: &mut [u8]
 /// the next page resumes strictly after; none at the end.
 fn ns_list<B: Backend>(b: &mut B, bufs: &mut Bufs<'_>, a: &[u8], io: &Io) -> i32 {
     let Some(a) = record(a) else {
-        return EINVAL;
+        return INVALID;
     };
     let mut p = 0usize;
     let Some(prefix) = field16(a, &mut p).filter(|k| key_ok(k)) else {
-        return EINVAL;
+        return INVALID;
     };
     let Some(cursor) = field16(a, &mut p) else {
-        return EINVAL;
+        return INVALID;
     };
     // A cursor is a key under the prefix; anything else is not ours.
     if p != a.len()
         || io.fence == 0
         || (!cursor.is_empty() && (!key_ok(cursor) || !cursor.starts_with(prefix)))
     {
-        return EINVAL;
+        return INVALID;
     }
     // SAFETY: the contract names `data_len` writable bytes in `data`.
     let out = unsafe { io.data_out() };
@@ -2350,17 +2343,17 @@ fn ns_list<B: Backend>(b: &mut B, bufs: &mut Bufs<'_>, a: &[u8], io: &Io) -> i32
         },
     );
     match walked {
-        Ok(_) if overflow => return EOVERFLOW,
+        Ok(_) if overflow => return OVERFLOW,
         Ok(_) => {}
         Err(e) => return e,
     }
     // Too small for one entry and a trailer: paging cannot help.
     if stopped && at == 0 {
-        return ENOMEM;
+        return NO_MEMORY;
     }
     let next_len = if stopped { last_len } else { 0 };
     if at + 3 + next_len > out_cap {
-        return ENOMEM;
+        return NO_MEMORY;
     }
     let _ = put(out, &mut at, &[TRAILER_MARK, TRAILER_MARK, next_len as u8]);
     let _ = put(out, &mut at, &last[..next_len]);
@@ -2404,25 +2397,25 @@ fn current<B: Backend, F: FnMut(&mut B, &mut [u8], u64, &[u8], &[u8]) -> bool>(
             u32::from(PAGE_KEYS),
             keys_only,
         )
-        .ok_or(EINVAL)?;
+        .ok_or(INVALID)?;
         let (r, an) = read(b, bufs, KV_OP_RANGE_META, n)?;
         match r {
             KV_RESULT_KVS => {}
-            KV_RESULT_TOO_LARGE => return Err(ENOMEM),
-            _ => return Err(ERROR),
+            KV_RESULT_TOO_LARGE => return Err(NO_MEMORY),
+            _ => return Err(FAILED),
         }
         let Bufs { req, cache, .. } = &mut *bufs;
-        let page = cache.get(..an).ok_or(ERROR)?;
-        let (more, count) = kvs_head(page).ok_or(ERROR)?;
+        let page = cache.get(..an).ok_or(FAILED)?;
+        let (more, count) = kvs_head(page).ok_or(FAILED)?;
         let mut e = 11usize;
         for _ in 0..count {
-            let (key, val, _, modr, nx) = kvs_at(page, e).ok_or(ERROR)?;
+            let (key, val, _, modr, nx) = kvs_at(page, e).ok_or(FAILED)?;
             e = nx;
             if !f(b, req, modr, key, val) {
                 return Ok(Walk::Stopped);
             }
             if key.len() > KEY_MAX {
-                return Err(EOVERFLOW);
+                return Err(OVERFLOW);
             }
             // The next page starts just past this key.
             copy(&mut from, key);
@@ -2449,22 +2442,22 @@ fn history<B: Backend, F: FnMut(&mut B, &mut [u8], u64, u8, &[u8], &[u8]) -> boo
 ) -> Result<Walk, i32> {
     let mut cursor = 0u64;
     loop {
-        let n = scan_versions(bufs.req, start, end, from, to, cursor).ok_or(EINVAL)?;
+        let n = scan_versions(bufs.req, start, end, from, to, cursor).ok_or(INVALID)?;
         let (r, an) = read(b, bufs, KV_OP_SCAN_VERSIONS, n)?;
         match r {
             KV_RESULT_VERSIONS => {}
             KV_RESULT_COMPACTED => return Ok(Walk::Lost),
-            KV_RESULT_TOO_LARGE => return Err(ENOMEM),
-            _ => return Err(ERROR),
+            KV_RESULT_TOO_LARGE => return Err(NO_MEMORY),
+            _ => return Err(FAILED),
         }
         let Bufs { req, cache, .. } = &mut *bufs;
-        let page = cache.get(..an).ok_or(ERROR)?;
+        let page = cache.get(..an).ok_or(FAILED)?;
         // `[next_cursor u64][count u16]`, then the changes.
-        let next = rd64(page, 0).ok_or(ERROR)?;
-        let count = rd16(page, 8).ok_or(ERROR)?;
+        let next = rd64(page, 0).ok_or(FAILED)?;
+        let count = rd16(page, 8).ok_or(FAILED)?;
         let mut e = 10usize;
         for _ in 0..count {
-            let (rev, kind, key, val, nx) = version_at(page, e).ok_or(ERROR)?;
+            let (rev, kind, key, val, nx) = version_at(page, e).ok_or(FAILED)?;
             e = nx;
             if !f(b, req, rev, kind, key, val) {
                 return Ok(Walk::Stopped);
@@ -2523,8 +2516,8 @@ struct Durable<'a> {
 /// rings whenever something under the prefix changes. The kernel mints a
 /// handle for the index answered and hands its doorbell over with
 /// `BIND_DOORBELL` ([`sub_bind_doorbell`]); a ring due before then is owed.
-/// `ENOSYS` for a durable subscription on a replica. A durable
-/// subscription's cursor is read from the store here (`EAGAIN` while the
+/// `UNKNOWN_OP` for a durable subscription on a replica. A durable
+/// subscription's cursor is read from the store here (`RETRY` while the
 /// store is busy: ask again).
 fn ns_subscribe<B: Backend>(
     pv: &mut Provider,
@@ -2535,21 +2528,21 @@ fn ns_subscribe<B: Backend>(
 ) -> i32 {
     let mut p = 0usize;
     let Some(prefix) = field16(a, &mut p).filter(|k| key_ok(k)) else {
-        return EINVAL;
+        return INVALID;
     };
     let Some(&flags) = a.get(p) else {
-        return EINVAL;
+        return INVALID;
     };
     p += 1;
     let durable = if flags & SUB_DURABLE != 0 {
         let (Some(shard), Some(&olen)) = (rd16(a, p), a.get(p + 2)) else {
-            return EINVAL;
+            return INVALID;
         };
         let Some(owner) = a.get(p + 3..p + 3 + usize::from(olen)) else {
-            return EINVAL;
+            return INVALID;
         };
         if !watch_cursor::owner_ok(owner) {
-            return EINVAL;
+            return INVALID;
         }
         p += 3 + usize::from(olen);
         Some(Durable {
@@ -2560,14 +2553,14 @@ fn ns_subscribe<B: Backend>(
         None
     };
     if a.len() != p {
-        return EINVAL;
+        return INVALID;
     }
     if durable.is_some() && b.replicated() {
-        return ENOSYS;
+        return UNKNOWN_OP;
     }
     let owner = b.caller();
     let Some(module) = b.module() else {
-        return EINVAL;
+        return INVALID;
     };
     let ring_now = flags & SUB_RING_NOW != 0;
     // A workload owner's quota (the system owner, slot 0, holds the node's
@@ -2582,7 +2575,7 @@ fn ns_subscribe<B: Backend>(
         if owned_subs(&mut pv.reg, b, owner) >= quota {
             pv.m.refused = pv.m.refused.wrapping_add(1);
             b.ledger_deny();
-            return ENOMEM;
+            return NO_MEMORY;
         }
     }
     // A durable subscription's cursor, read before the record is made: a
@@ -2618,7 +2611,7 @@ fn ns_subscribe<B: Backend>(
     let Ok(id) = added else {
         m.refused = m.refused.wrapping_add(1);
         b.ledger_deny();
-        return ENOMEM;
+        return NO_MEMORY;
     };
     // An index past what a handle names cannot be handed out.
     let slot = reg
@@ -2629,32 +2622,32 @@ fn ns_subscribe<B: Backend>(
         reg.remove_sub(id);
         m.refused = m.refused.wrapping_add(1);
         b.ledger_deny();
-        return ENOMEM;
+        return NO_MEMORY;
     };
     index(slot)
 }
 
 /// `kernel::BIND_DOORBELL` for subscription index `slot`
 /// (`[doorbell u32][contract u16][0 u16]`): keep the doorbell, and ring it
-/// at once when a ring is owed. `EBADF` for anything but a subscription of
+/// at once when a ring is owed. `BAD_HANDLE` for anything but a subscription of
 /// the caller's owner whose doorbell has not arrived.
 fn sub_bind_doorbell<B: Backend>(pv: &mut Provider, b: &mut B, slot: usize, a: &[u8]) -> i32 {
     let Some((doorbell, _)) = crate::abi::kernel_abi::doorbell::parse_bind(a) else {
-        return EINVAL;
+        return INVALID;
     };
     let Ok(d) = i32::try_from(doorbell) else {
-        return EINVAL;
+        return INVALID;
     };
     let caller = b.caller();
     let Some(id) = sub_id(&pv.reg, slot) else {
-        return EBADF;
+        return BAD_HANDLE;
     };
     let Some(s) = pv
         .reg
         .sub_mut(id)
         .filter(|s| s.owner == caller && s.doorbell < 0)
     else {
-        return EBADF;
+        return BAD_HANDLE;
     };
     s.doorbell = d;
     if s.rung {
@@ -2663,19 +2656,6 @@ fn sub_bind_doorbell<B: Backend>(pv: &mut Provider, b: &mut B, slot: usize, a: &
         ring_sub(&mut pv.reg, &mut pv.m, b, id);
     }
     0
-}
-
-/// Whether a subscription record is the durable (or plain) subscription
-/// asked for.
-fn same_durable(rec: &super::store_registry::Sub, d: Option<Durable<'_>>) -> bool {
-    match d {
-        None => !rec.durable,
-        Some(d) => {
-            rec.durable
-                && rec.shard == d.shard
-                && rec.owner_key.get(..usize::from(rec.owner_len)) == Some(d.owner)
-        }
-    }
 }
 
 /// A durable subscription's cursor as read from the store.
@@ -2688,14 +2668,14 @@ struct Loaded {
 }
 
 /// Read the cursor record `d` names: none (a first subscription), held,
-/// or corrupt. `EAGAIN` while the store is busy.
+/// or corrupt. `RETRY` while the store is busy.
 fn load_cursor<B: Backend>(b: &mut B, bufs: &mut Bufs<'_>, d: Durable<'_>) -> Result<Loaded, i32> {
     let mut key = [0u8; watch_cursor::KEY_MAX];
-    let n = watch_cursor::key(d.owner, d.shard, &mut key).ok_or(EINVAL)?;
+    let n = watch_cursor::key(d.owner, d.shard, &mut key).ok_or(INVALID)?;
     let Some((modr, at, len)) = read_value(b, bufs, &key[..n])? else {
         return Ok(Loaded::default());
     };
-    let rec = bufs.cache.get(at..at + len).ok_or(ERROR)?;
+    let rec = bufs.cache.get(at..at + len).ok_or(FAILED)?;
     match WatchCursor::decode(rec) {
         Ok(c) if c.shard == d.shard => Ok(Loaded {
             state: CUR_HELD,
@@ -3015,7 +2995,7 @@ impl<'a> PageOut<'a> {
         if put(o, &mut at, &(token.len() as u16).to_le_bytes()).is_none()
             || put(o, &mut at, token).is_none()
         {
-            return ENOMEM;
+            return NO_MEMORY;
         }
         at as i32
     }
@@ -3024,7 +3004,7 @@ impl<'a> PageOut<'a> {
 /// A LOST page.
 fn page_lost(out: &mut [u8]) -> i32 {
     let Some(o) = out.get_mut(..CH_HEAD + CH_TRAILER) else {
-        return ENOMEM;
+        return NO_MEMORY;
     };
     o.fill(0);
     o[0] = CH_LOST;
@@ -3035,7 +3015,7 @@ fn page_lost(out: &mut [u8]) -> i32 {
 /// [count 0][token_len 0]`.
 fn page_resync(out: &mut [u8], reason: u8, cursor: u64) -> i32 {
     let Some(o) = out.get_mut(..CH_HEAD + CH_TRAILER) else {
-        return ENOMEM;
+        return NO_MEMORY;
     };
     o.fill(0);
     o[0] = CH_RESYNC_REQUIRED;
@@ -3064,7 +3044,7 @@ fn change_into(
 /// `[prefix_len u16][prefix][token_len u16][token]` and the fence trailer:
 /// what changed under the prefix from the token on, one bounded page into
 /// `data` (the contract's `CHANGES`). `slot` is the subscription the read
-/// serves (`usize::MAX`: none); one that is not the caller's is `EBADF`.
+/// serves (`usize::MAX`: none); one that is not the caller's is `BAD_HANDLE`.
 ///
 /// The token says where: empty, a relist (every entry now, by key); eight
 /// bytes, a bare revision `since`; else one this provider issued — `[T_LOG]
@@ -3086,24 +3066,24 @@ fn ns_changes<B: Backend>(
     io: &Io,
 ) -> i32 {
     let Some(a) = record(a) else {
-        return EINVAL;
+        return INVALID;
     };
     let mut p = 0usize;
     let Some(prefix) = field16(a, &mut p).filter(|k| key_ok(k)) else {
-        return EINVAL;
+        return INVALID;
     };
     let Some(token) = field16(a, &mut p).filter(|t| t.len() <= TOKEN_MAX) else {
-        return EINVAL;
+        return INVALID;
     };
     if a.len() != p || io.fence == 0 {
-        return EINVAL;
+        return INVALID;
     }
     let sub = if slot == usize::MAX {
         None
     } else {
         match reader_sub(pv, b.caller(), slot) {
             Some(id) => Some(id),
-            None => return EBADF,
+            None => return BAD_HANDLE,
         }
     };
     // A read through the subscription takes its ring: a change after this
@@ -3120,7 +3100,7 @@ fn ns_changes<B: Backend>(
         if let Some(id) = sub {
             pv.reg.defer(id);
         }
-        return EAGAIN;
+        return RETRY;
     }
     // Asking on from a token is the subscriber's word that it holds
     // everything before it: a durable subscription's cursor moves first —
@@ -3170,15 +3150,15 @@ fn ns_changes<B: Backend>(
                         strip,
                     )
                 }
-                _ => EINVAL,
+                _ => INVALID,
             },
         }
     };
-    if rc == EAGAIN {
+    if rc == RETRY {
         if let Some(id) = sub {
             pv.reg.defer(id);
         }
-        return EAGAIN;
+        return RETRY;
     }
     if rc >= 0 {
         // SAFETY: the contract names the trailer at the end of `arg`.
@@ -3295,7 +3275,8 @@ fn from_revision<B: Backend>(
 /// idempotent.
 #[allow(
     clippy::too_many_arguments,
-    reason = "one read's prefix, place and page"
+    reason = "one log read: its prefix, the revision and order it resumes from, and the \
+              page it fills"
 )]
 fn log_page<B: Backend>(
     pv: &mut Provider,
@@ -3311,7 +3292,7 @@ fn log_page<B: Backend>(
         return page_lost(out);
     };
     let Some(mut page) = PageOut::new(out, 13, strip) else {
-        return ENOMEM;
+        return NO_MEMORY;
     };
     let frontier = pv.ring.frontier();
     let mut key = [0u8; KEY_MAX];
@@ -3349,7 +3330,7 @@ fn log_page<B: Backend>(
             };
             if !fits {
                 if page.count == 0 {
-                    return ENOMEM;
+                    return NO_MEMORY;
                 }
                 resume = Some((erev, eord));
                 cur = before;
@@ -3389,7 +3370,8 @@ fn log_page<B: Backend>(
 /// revision the relist hands back.
 #[allow(
     clippy::too_many_arguments,
-    reason = "one read's prefix, place and page"
+    reason = "one relist: its prefix, the pinned revision and cursor it resumes from, and \
+              the page it fills"
 )]
 fn relist_page<B: Backend>(
     pv: &mut Provider,
@@ -3402,12 +3384,12 @@ fn relist_page<B: Backend>(
     strip: usize,
 ) -> i32 {
     if !cursor.is_empty() && (!key_ok(cursor) || !cursor.starts_with(prefix)) {
-        return EINVAL;
+        return INVALID;
     }
     // Room for the shortest token; a record keeps room for the cursor that
     // would name it.
     let Some(mut page) = PageOut::new(out, TOKEN_REV, strip) else {
-        return ENOMEM;
+        return NO_MEMORY;
     };
     let mut end = [0u8; KEY_MAX + 1];
     let en = prefix_end(prefix, &mut end);
@@ -3452,8 +3434,8 @@ fn relist_page<B: Backend>(
     );
     let _ = pv;
     match walked {
-        Ok(_) if overflow => EOVERFLOW,
-        Ok(Walk::Stopped) if page.count == 0 => ENOMEM,
+        Ok(_) if overflow => OVERFLOW,
+        Ok(Walk::Stopped) if page.count == 0 => NO_MEMORY,
         Ok(Walk::Stopped) => {
             let mut t = [0u8; 9 + KEY_MAX];
             t[0] = T_RELIST;
@@ -3490,7 +3472,7 @@ fn hist_page<B: Backend>(
     strip: usize,
 ) -> i32 {
     if !cursor.is_empty() && (!key_ok(cursor) || !cursor.starts_with(prefix)) {
-        return EINVAL;
+        return INVALID;
     }
     if b.history() > 0 && since < b.revision().saturating_sub(b.history()) {
         return page_lost(out);
@@ -3502,7 +3484,7 @@ fn hist_page<B: Backend>(
         .is_some_and(|s| s.prio == pv.epoch && s.prio != 0);
     if pv.walk_left == 0 || (pv.prio_pending > 0 && !prio) {
         pv.m.walk_refused = pv.m.walk_refused.wrapping_add(1);
-        return EAGAIN;
+        return RETRY;
     }
     if prio {
         pv.prio_pending = pv.prio_pending.saturating_sub(1);
@@ -3577,7 +3559,7 @@ fn hist_page<B: Backend>(
     pv.walk_left = pv.walk_left.saturating_sub(visits);
     let done = match walked {
         // A key no token can name: the window cannot be paged past it.
-        Ok(_) if overflow => return EOVERFLOW,
+        Ok(_) if overflow => return OVERFLOW,
         Ok(Walk::Done) => true,
         Ok(Walk::Stopped) => false,
         Ok(Walk::Lost) => return page_lost(out),
@@ -3589,7 +3571,7 @@ fn hist_page<B: Backend>(
     // holds a record can always end. `later[i]`: the longest of those for
     // record `i`.
     let Some(mut page) = PageOut::new(out, TOKEN_REV, strip) else {
-        return ENOMEM;
+        return NO_MEMORY;
     };
     let stride = HIST_ENTRY_FIXED + KEY_MAX;
     let mut later = [0u8; HIST_KEYS];
@@ -3631,7 +3613,7 @@ fn hist_page<B: Backend>(
         };
         if !fits {
             if page.count == 0 {
-                return ENOMEM;
+                return NO_MEMORY;
             }
             resume_len = kl;
             copy(&mut resume_key, k);
@@ -3888,10 +3870,10 @@ impl Replication {
 }
 
 /// A write asked of a replica: taken, moved on as far as it goes now, and
-/// answered — `EINPROGRESS` until it is decided.
+/// answered — `IN_PROGRESS` until it is decided.
 fn replicated_write<B: Backend>(pv: &mut Provider, b: &mut B, w: &WriteArgs<'_>) -> i32 {
     if pv.rep.superseded {
-        return ERROR;
+        return FAILED;
     }
     let caller = b.caller();
     let id = identity(pv, b, caller, w);
@@ -3905,7 +3887,7 @@ fn replicated_write<B: Backend>(pv: &mut Provider, b: &mut B, w: &WriteArgs<'_>)
         None => {
             let Some(i) = rep.writes.iter().position(|x| x.state == W_FREE) else {
                 // No room to take it yet: asked again, it is taken then.
-                return EINPROGRESS;
+                return IN_PROGRESS;
             };
             let x = &mut rep.writes[i];
             x.state = W_QUEUED;
@@ -3928,19 +3910,19 @@ fn replicated_write<B: Backend>(pv: &mut Provider, b: &mut B, w: &WriteArgs<'_>)
     offer(rep, b);
     let x = &rep.writes[i];
     if x.state != W_DECIDED {
-        return EINPROGRESS;
+        return IN_PROGRESS;
     }
     let rc = if x.refused != 0 {
         x.refused
     } else {
         match (x.outcome.succeeded, x.outcome.result) {
             (true, r) if op_done(x.put, r) => 0,
-            (true, _) => ERROR,
+            (true, _) => FAILED,
             // Somebody else created it: a create has lost.
-            (false, KV_RESULT_TXN) if x.put && x.pre == PRE_ABSENT => EEXIST,
+            (false, KV_RESULT_TXN) if x.put && x.pre == PRE_ABSENT => EXISTS,
             // It moved under a compare-and-swap: read again and retry.
-            (false, KV_RESULT_TXN) => EAGAIN,
-            (false, _) => ERROR,
+            (false, KV_RESULT_TXN) => RETRY,
+            (false, _) => FAILED,
         }
     };
     if rc == 0 {
@@ -4100,7 +4082,7 @@ fn advance<B: Backend>(rep: &mut Replication, b: &mut B, i: usize, w: &WriteArgs
             }
             // A delete is a key and a comparison: it always fits.
             (None, None) => {
-                rep.refuse(i, EINVAL);
+                rep.refuse(i, INVALID);
                 return;
             }
             (None, Some(v)) => {
@@ -4109,7 +4091,7 @@ fn advance<B: Backend>(rep: &mut Replication, b: &mut B, i: usize, w: &WriteArgs
                     return;
                 }
                 if !rep.upload.start(v.len() as u64) {
-                    rep.refuse(i, EOVERFLOW);
+                    rep.refuse(i, OVERFLOW);
                     return;
                 }
                 rep.end_upload();
@@ -4135,7 +4117,7 @@ fn upload_chunks<B: Backend>(rep: &mut Replication, b: &mut B, i: usize, w: &Wri
     // The value a write was taken with is the one its caller asks with
     // again; a length that changed is a request that did.
     if rep.upload.total() != value.len() as u64 {
-        rep.refuse(i, EINVAL);
+        rep.refuse(i, INVALID);
         return;
     }
     loop {
@@ -4152,7 +4134,7 @@ fn upload_chunks<B: Backend>(rep: &mut Replication, b: &mut B, i: usize, w: &Wri
             .get_mut(HASH_LEN + 2..)
             .and_then(|o| <&mut [u8; CHUNK_MAX]>::try_from(o).ok())
         else {
-            rep.refuse(i, ERROR);
+            rep.refuse(i, FAILED);
             return;
         };
         if let Some((n, h)) = rep.upload.next(out) {
@@ -4172,7 +4154,7 @@ fn upload_chunks<B: Backend>(rep: &mut Replication, b: &mut B, i: usize, w: &Wri
                 .get(fed..fed + take)
                 .and_then(|bytes| rep.upload.feed(bytes));
             if fits.is_none() {
-                rep.refuse(i, ERROR);
+                rep.refuse(i, FAILED);
                 return;
             }
             continue;
@@ -4183,14 +4165,14 @@ fn upload_chunks<B: Backend>(rep: &mut Replication, b: &mut B, i: usize, w: &Wri
             return;
         }
         let Some(m) = rep.upload.manifest() else {
-            rep.refuse(i, ERROR);
+            rep.refuse(i, FAILED);
             return;
         };
         if !rep.may_sequence() {
             return;
         }
         let Some(n) = write_body(&mut rep.writes[i], w, Some(&Put::Manifest(m.encode()))) else {
-            rep.refuse(i, EINVAL);
+            rep.refuse(i, INVALID);
             return;
         };
         rep.end_upload();
@@ -4417,7 +4399,7 @@ pub fn origin_resync(pv: &mut Provider, rec: Option<&Record>, term: u64, index: 
             Some(o) => took(rep, x.seq, o),
             // Past what the record keeps: no more than `RING` writes are
             // in the log at once, so this is not one of them.
-            None => rep.refuse(k, ERROR),
+            None => rep.refuse(k, FAILED),
         }
     }
     origin_position(pv, term, index);
@@ -4541,24 +4523,24 @@ fn scoped_arg(
 ) -> Result<(usize, bool), i32> {
     let mut name = [0u8; KEY_MAX];
     let mut p = 0usize;
-    let first = field16(a, &mut p).ok_or(EINVAL)?;
+    let first = field16(a, &mut p).ok_or(INVALID)?;
     let scoped = sc.holds(first);
     let mut at = 0usize;
-    let n = sc.inward(first, &mut name).ok_or(EINVAL)?;
-    put(out, &mut at, &(n as u16).to_le_bytes()).ok_or(EINVAL)?;
-    put(out, &mut at, name.get(..n).unwrap_or(&[])).ok_or(EINVAL)?;
+    let n = sc.inward(first, &mut name).ok_or(INVALID)?;
+    put(out, &mut at, &(n as u16).to_le_bytes()).ok_or(INVALID)?;
+    put(out, &mut at, name.get(..n).unwrap_or(&[])).ok_or(INVALID)?;
     if op == NS_LIST {
-        let cursor = field16(a, &mut p).ok_or(EINVAL)?;
+        let cursor = field16(a, &mut p).ok_or(INVALID)?;
         let c = if scoped && !cursor.is_empty() {
-            sc.inward(cursor, &mut name).ok_or(EINVAL)?
+            sc.inward(cursor, &mut name).ok_or(INVALID)?
         } else {
             copy(&mut name, cursor);
             cursor.len()
         };
-        put(out, &mut at, &(c as u16).to_le_bytes()).ok_or(EINVAL)?;
-        put(out, &mut at, name.get(..c).unwrap_or(&[])).ok_or(EINVAL)?;
+        put(out, &mut at, &(c as u16).to_le_bytes()).ok_or(INVALID)?;
+        put(out, &mut at, name.get(..c).unwrap_or(&[])).ok_or(INVALID)?;
     }
-    put(out, &mut at, a.get(p..).unwrap_or(&[])).ok_or(EINVAL)?;
+    put(out, &mut at, a.get(p..).unwrap_or(&[])).ok_or(INVALID)?;
     Ok((at, scoped))
 }
 
@@ -4662,7 +4644,7 @@ pub unsafe fn dispatch<B: Backend>(
         &[]
     } else if op == OBJ_HEAD {
         let Some(t) = tr.get_mut(..raw.len()) else {
-            return EINVAL;
+            return INVALID;
         };
         t.copy_from_slice(raw);
         tr.get(..raw.len()).unwrap_or(&[])
@@ -4682,7 +4664,7 @@ pub unsafe fn dispatch<B: Backend>(
                     pv.reg.defer(id);
                 }
             }
-            EAGAIN
+            RETRY
         }
         Injected::InStore => serve(
             pv,
@@ -4802,7 +4784,7 @@ unsafe fn serve<B: Backend>(
         QUERY_OP => {
             let out = arg_out(arg, arg_len);
             if out.len() < FENCE_WIRE_MAX {
-                return EINVAL;
+                return INVALID;
             }
             let caller = b.caller();
             let module = b.module();
@@ -4817,7 +4799,7 @@ unsafe fn serve<B: Backend>(
             } else if sub.is_some_and(|s| s.owner == caller && Some(s.module) == module) {
                 b.revision()
             } else {
-                return ENOSYS;
+                return UNKNOWN_OP;
             };
             encode_fence(FENCE_VIEW_CONSISTENT, rev, out) as i32
         }
@@ -4869,6 +4851,6 @@ unsafe fn serve<B: Backend>(
             }
             0
         }
-        _ => ENOSYS,
+        _ => UNKNOWN_OP,
     }
 }

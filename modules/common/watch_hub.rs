@@ -37,11 +37,9 @@
 
 #![allow(
     unexpected_cfgs,
-    reason = "capacity profiles: `profile_rp2350` / `profile_server` are features the [[variant]]s of the modules that build them declare; a module without variants builds the Pi 5 default and declares neither"
-)]
-#![allow(
-    dead_code,
-    reason = "shared via #[path] into multiple modules; each consumer uses a subset of the surface so single-module rustc invocations see unused items"
+    reason = "watch_hub sizes its watch tables by `profile_rp2350` / `profile_server`, features only the \
+              [[variant]]s of the modules that build them declare; a module without \
+              variants builds the Pi 5 default and declares neither"
 )]
 
 use core::cmp::Ordering;
@@ -49,7 +47,8 @@ use core::cmp::Ordering;
 #[path = "session_core.rs"]
 #[allow(
     clippy::duplicate_mod,
-    reason = "dual-target core mounted per consumer; each uses a subset"
+    reason = "watch_hub's own mount of session_core; watch_registry reaches the core by its \
+              own path too"
 )]
 pub mod session_core;
 

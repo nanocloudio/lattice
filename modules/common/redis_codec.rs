@@ -21,13 +21,8 @@
 //! SELECT db_index) and the NET_CMD_* TCP state machine. Those are
 //! genuinely stateful per connection; the codec is stateless.
 
-#![allow(
-    dead_code,
-    reason = "shared via #[path] into the PIC anchor and host tests; each consumer uses a subset"
-)]
-
 #[path = "types.rs"]
-mod types;
+pub mod types;
 
 use types::{
     KV_ARRAY_ELEMENT_NULL, KV_OP_APPEND, KV_OP_DECR, KV_OP_DELETE, KV_OP_EXISTS, KV_OP_FLUSH,

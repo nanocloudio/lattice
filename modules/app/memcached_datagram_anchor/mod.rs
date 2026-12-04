@@ -49,42 +49,44 @@
 
 #![no_std]
 #![allow(
-    dead_code,
-    reason = "dead_code: mounts shared cores from modules/common whole and uses a subset of each"
+    clippy::not_unsafe_ptr_arg_deref,
+    reason = "memcached_datagram_anchor's module_new and module_step dereference the state, \
+              params and syscall-table pointers the runtime hands them; their validity is the \
+              module ABI's contract, which also fixes their signatures"
 )]
 #![allow(
-    clippy::not_unsafe_ptr_arg_deref,
-    clippy::too_many_arguments,
     clippy::duplicate_mod,
-    reason = "fluxor module ABI: raw-pointer entry points are the contract, ABI fns carry a fixed arity, and the PIC build #[path]-remounts shared common code"
+    reason = "memcached_datagram_anchor reaches types.rs through more than one mount: its own \
+              and a mounted core's, which must agree on one set of types"
 )]
 use core::ffi::c_void;
 
+use abi::contracts::net::datagram;
 use abi::SyscallTable;
 use fluxor_abi as abi;
 
 use fluxor_rt::*;
 
 #[path = "../../common/types.rs"]
-mod types;
+pub mod types;
 
 #[path = "../../common/kv_large.rs"]
-mod kv_large;
+pub mod kv_large;
 
 #[path = "../../common/wire.rs"]
-mod wire;
+pub mod wire;
 
 #[path = "../../common/telemetry.rs"]
-mod telemetry;
+pub mod telemetry;
 
 #[path = "../../common/collections.rs"]
-mod collections;
+pub mod collections;
 
 #[path = "../../common/memcached_codec.rs"]
-mod memcached_codec;
+pub mod memcached_codec;
 
 #[path = "../../common/envelope.rs"]
-mod envelope;
+pub mod envelope;
 use envelope::{read_envelope, Inbox, ENVELOPE_HDR};
 
 use collections::InflightTable;
@@ -241,6 +243,9 @@ struct AnchorState {
     routed_inbox: Inbox,
 
     bind_phase: BindPhase,
+    /// The requester tag the pending `CMD_DG_BIND` carried (this module's):
+    /// its BOUND or refusal is claimed by it.
+    bind_tag: datagram::RequesterTag,
     ep_id: u8,
     listen_port: u16,
     local_port: u16,
@@ -284,7 +289,8 @@ impl AnchorState {
         self.dgram_inbox = Inbox::new();
         self.routed_inbox = Inbox::new();
         self.bind_phase = BindPhase::Init;
-        self.ep_id = 0xFF;
+        self.bind_tag = datagram::REQUESTER_TAG_NONE;
+        self.ep_id = datagram::NO_ENDPOINT;
         self.listen_port = DEFAULT_PORT;
         self.local_port = 0;
         self.corr_seq = 0;
@@ -358,11 +364,11 @@ unsafe fn try_bind(anchor: &mut AnchorState) {
     if sys.is_null() || anchor.dgram_out < 0 {
         return;
     }
-    let mut body = [0u8; 3];
-    body[0..2].copy_from_slice(&anchor.listen_port.to_le_bytes());
-    body[2] = 0; // flags
+    let tag = dev_requester_tag(&*sys);
+    let body = datagram::bind(anchor.listen_port, 0, tag);
     let mut scratch = [0u8; 16];
     if channel_write_frame(&*sys, anchor.dgram_out, DG_CMD_BIND, &body, &mut scratch) {
+        anchor.bind_tag = tag;
         anchor.bind_phase = BindPhase::Pending;
     }
 }
@@ -390,12 +396,14 @@ unsafe fn drain_dgram_in(anchor: &mut AnchorState) -> bool {
         };
     match msg_type {
         DG_MSG_BOUND => {
-            // Payload: [ep_id:1][local_port:u16 LE]. A provider output
-            // fanned to several consumers shows each of them every
-            // BOUND: claim only the one for the port asked for.
-            if plen >= 3 && anchor.bind_phase == BindPhase::Pending {
-                let (ep, port) = (local[0], u16::from_le_bytes([local[1], local[2]]));
-                if anchor.listen_port == 0 || port == anchor.listen_port {
+            // A provider output fanned to several consumers shows each of
+            // them every BOUND: claim only the one carrying this bind's tag
+            // (and the port asked for, when one was).
+            if let Some((ep, port, tag)) = datagram::dg_bound_parts(&local[..plen]) {
+                if anchor.bind_phase == BindPhase::Pending
+                    && tag == anchor.bind_tag
+                    && (anchor.listen_port == 0 || port == anchor.listen_port)
+                {
                     anchor.ep_id = ep;
                     anchor.local_port = port;
                     anchor.bind_phase = BindPhase::Bound;
@@ -405,14 +413,23 @@ unsafe fn drain_dgram_in(anchor: &mut AnchorState) -> bool {
         DG_MSG_RX_FROM => {
             handle_rx_from(anchor, &local[..plen]);
         }
-        DG_MSG_CLOSED | DG_MSG_ERROR => {
-            // [ep_id:1]…: only this anchor's endpoint (or, while its bind
-            // is pending, a refused bind's 0xFF) ends it — another
+        DG_MSG_CLOSED => {
+            // [ep_id:1]: only this anchor's endpoint ends it — another
             // consumer's on a shared provider does not.
-            if plen >= 1 {
-                let ep = local[0];
+            if plen >= 1 && anchor.bind_phase == BindPhase::Bound && local[0] == anchor.ep_id {
+                anchor.bind_phase = BindPhase::Error;
+            }
+        }
+        DG_MSG_ERROR => {
+            // This anchor's bound endpoint's error, or, while its bind is
+            // pending, a refused bind (`NO_ENDPOINT`) on this bind's tag — the
+            // tag alone claims a refusal — ends it. Another consumer's, on a
+            // shared provider, does not.
+            if let Some((ep, _answer, tag)) = datagram::error_parts(&local[..plen]) {
                 let ours = (anchor.bind_phase == BindPhase::Bound && ep == anchor.ep_id)
-                    || (anchor.bind_phase == BindPhase::Pending && ep == 0xFF);
+                    || (anchor.bind_phase == BindPhase::Pending
+                        && ep == datagram::NO_ENDPOINT
+                        && tag == anchor.bind_tag);
                 if ours {
                     anchor.bind_phase = BindPhase::Error;
                 }
@@ -648,6 +665,11 @@ fn build_request(
     Some(total)
 }
 
+#[allow(
+    clippy::too_many_arguments,
+    reason = "a memcached request's envelope carries the op, its key, the datagram's request id \
+              and source, and the body"
+)]
 unsafe fn send_envelope(
     anchor: &mut AnchorState,
     op: u8,
@@ -820,6 +842,11 @@ unsafe fn send_text(
 
 /// Datagram `seq` of `reply` to `(addr, port)` on `dgram_out`: `false`
 /// when the channel had no room for it.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "CMD_DG_SEND_TO's fields in wire order: endpoint, IPv4 peer, the memcached UDP \
+              header and the reply"
+)]
 unsafe fn emit_datagram(
     sys: &SyscallTable,
     chan: i32,
@@ -1102,10 +1129,6 @@ fluxor_rt::module_facts! {
     state: AnchorState,
     records: [in 0 DGRAM_IN_ACCEPTS_RECORD = ENVELOPE_HDR + RECV_BUF, out 0 DGRAM_OUT_MAX_RECORD = DG_FRAME],
 }
-
-#[no_mangle]
-#[link_section = ".text.module_init"]
-pub extern "C" fn module_init(_syscalls: *const c_void) {}
 
 #[no_mangle]
 #[link_section = ".text.module_new"]

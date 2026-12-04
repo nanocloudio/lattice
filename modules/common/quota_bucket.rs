@@ -3,8 +3,6 @@
 //! Dual-target: PIC `quota_manager` mounts this; host tests under
 //! `tests/integration_phase6b.rs` exercise the bucket arithmetic.
 
-#![allow(dead_code, reason = "consumed by both PIC and host paths")]
-
 pub const MAX_TENANTS: usize = 64;
 pub const DEFAULT_BURST: i32 = 1000;
 pub const DEFAULT_RATE: i32 = 100;
