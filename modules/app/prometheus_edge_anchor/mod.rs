@@ -48,6 +48,8 @@ use fluxor_abi as abi;
 
 use fluxor_rt::*;
 
+#[path = "../../common/conn_close.rs"]
+pub mod conn_close;
 #[path = "../../common/envelope.rs"]
 pub mod envelope;
 #[path = "../../common/http_min.rs"]
@@ -75,9 +77,9 @@ pub mod metricsql_front;
 pub mod prom_result;
 
 use abi::contracts::net::net_proto::{
-    conn_id, CMD_BIND as NET_CMD_BIND, CMD_CLOSE as NET_CMD_CLOSE, CMD_SEND as NET_CMD_SEND,
-    CONN_ID_LEN, MSG_ACCEPTED as NET_MSG_ACCEPTED, MSG_BOUND as NET_MSG_BOUND,
-    MSG_CLOSED as NET_MSG_CLOSED, MSG_DATA as NET_MSG_DATA, MSG_ERROR as NET_MSG_ERROR,
+    conn_id, CMD_BIND as NET_CMD_BIND, CMD_SEND as NET_CMD_SEND, CONN_ID_LEN,
+    MSG_ACCEPTED as NET_MSG_ACCEPTED, MSG_BOUND as NET_MSG_BOUND, MSG_CLOSED as NET_MSG_CLOSED,
+    MSG_DATA as NET_MSG_DATA, MSG_ERROR as NET_MSG_ERROR,
 };
 use types::{
     KV_OP_RANGE_SCAN, KV_OP_TXN, KV_RESULT_OK, KV_RESULT_RANGE, KV_RESULT_TXN, PROTO_MEMCACHED,
@@ -131,6 +133,9 @@ const T_RATE: u8 = 1;
 struct Slot {
     conn_id: u16,
     state: u8,
+    /// The peer has finished sending. What it asked for is answered, then
+    /// the connection is closed.
+    peer_done: bool,
     recv: [u8; RECV_BUF],
     recv_len: usize,
     send: [u8; SEND_BUF],
@@ -142,6 +147,7 @@ impl Slot {
         Slot {
             conn_id: SLOT_FREE,
             state: S_READY,
+            peer_done: false,
             recv: [0; RECV_BUF],
             recv_len: 0,
             send: [0; SEND_BUF],
@@ -164,9 +170,10 @@ struct AnchorState {
     net_out: i32,
     kv_in: i32,
     kv_out: i32,
-    metrics_out: i32,
     /// Each input's envelope reading (`common/envelope.rs`).
     net_inbox: Inbox,
+    /// The close the network channel has not taken.
+    owed_close: conn_close::OwedClose,
     kv_inbox: Inbox,
 
     listen_port: u16,
@@ -246,8 +253,8 @@ impl AnchorState {
         self.net_out = -1;
         self.kv_in = -1;
         self.kv_out = -1;
-        self.metrics_out = -1;
         self.net_inbox = Inbox::new();
+        self.owed_close = conn_close::OwedClose::new();
         self.kv_inbox = Inbox::new();
         self.listen_port = DEFAULT_LISTEN_PORT;
         self.phase = PHASE_INIT;
@@ -2073,6 +2080,11 @@ fn parse_seconds_ms(s: &[u8]) -> Option<u64> {
 
 fn drain_slot(anchor: &mut AnchorState, idx: usize) {
     loop {
+        // One request runs at a time: another connection's waits in its
+        // buffer rather than take the place, and the answer, of this one.
+        if anchor.d_phase != D_IDLE {
+            return;
+        }
         let len = anchor.slots[idx].recv_len;
         if len == 0 {
             return;
@@ -2124,12 +2136,8 @@ unsafe fn dispatch_net(anchor: &mut AnchorState, msg_type: u8, payload: &[u8]) {
             if payload.len() >= CONN_ID_LEN {
                 let new_id = conn_id(payload);
                 if anchor.alloc_slot(new_id).is_none() {
-                    let _ = net_send(
-                        anchor,
-                        NET_CMD_CLOSE,
-                        new_id,
-                        &[abi::contracts::net::net_proto::CLOSE_ORDERLY],
-                    );
+                    let net_out = anchor.net_out;
+                    anchor.owed_close.close(&*anchor.syscalls, net_out, new_id);
                 }
             }
         }
@@ -2140,7 +2148,9 @@ unsafe fn dispatch_net(anchor: &mut AnchorState, msg_type: u8, payload: &[u8]) {
                 if let Some(idx) = anchor.find_slot(conn_id) {
                     let slot = &mut anchor.slots[idx];
                     let room = RECV_BUF - slot.recv_len;
-                    if data.len() > room {
+                    if slot.state == S_CLOSING {
+                        // Nothing more is run on it.
+                    } else if data.len() > room {
                         slot.state = S_CLOSING;
                     } else {
                         let at = slot.recv_len;
@@ -2155,7 +2165,13 @@ unsafe fn dispatch_net(anchor: &mut AnchorState, msg_type: u8, payload: &[u8]) {
             if payload.len() >= CONN_ID_LEN {
                 let conn_id = conn_id(payload);
                 if let Some(idx) = anchor.find_slot(conn_id) {
+                    if msg_type == NET_MSG_CLOSED && conn_close::peer_finished(payload) {
+                        anchor.slots[idx].peer_done = true;
+                        return;
+                    }
                     anchor.free_slot(idx);
+                    let net_out = anchor.net_out;
+                    anchor.owed_close.close(&*anchor.syscalls, net_out, conn_id);
                 }
             }
         }
@@ -2200,7 +2216,6 @@ pub extern "C" fn module_new(
         let sys = &*sys_ptr;
         anchor.kv_in = dev_channel_port(sys, 0, 1);
         anchor.kv_out = dev_channel_port(sys, 1, 1);
-        anchor.metrics_out = dev_channel_port(sys, 1, 2);
     }
     0
 }
@@ -2222,6 +2237,11 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
     unsafe {
         let sys = &*sys_ptr;
         for _ in 0..8 {
+            // Nothing more is read while a close is owed: the channel that
+            // has no room for it would have none for the next.
+            if !anchor.owed_close.settled(sys, anchor.net_out) {
+                break;
+            }
             let mut env = [0u8; ENVELOPE_HDR + SCRATCH_BUF];
             let Some((msg, len)) =
                 read_envelope(&mut anchor.net_inbox, sys, anchor.net_in, &mut env)
@@ -2246,25 +2266,27 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
         }
     }
     for idx in 0..MAX_CONNS {
-        if anchor.slots[idx].conn_id == SLOT_FREE {
-            continue;
-        }
-        if anchor.slots[idx].state == S_CLOSING {
-            let conn = anchor.slots[idx].conn_id;
-            let _ = unsafe {
-                net_send(
-                    anchor,
-                    NET_CMD_CLOSE,
-                    conn,
-                    &[abi::contracts::net::net_proto::CLOSE_ORDERLY],
-                )
-            };
-            anchor.free_slot(idx);
+        let conn = anchor.slots[idx].conn_id;
+        if conn == SLOT_FREE {
             continue;
         }
         flush_slot(anchor, idx);
         if anchor.slots[idx].state == S_READY && anchor.slots[idx].recv_len > 0 {
             drain_slot(anchor, idx);
+        }
+        // A slot that is over closes once its replies are out, and is kept
+        // until the close is written. A peer that has finished sending is
+        // over when nothing it asked for is unanswered; a command it left
+        // incomplete never completes.
+        let idle = anchor.d_phase == D_IDLE;
+        let s = &anchor.slots[idx];
+        let over =
+            s.state == S_CLOSING || (s.peer_done && s.state != S_BUSY && (idle || s.recv_len == 0));
+        if over
+            && s.send_len == 0
+            && unsafe { conn_close::send_close(&*sys_ptr, anchor.net_out, conn) }
+        {
+            anchor.free_slot(idx);
         }
     }
     anchor.step_ctr = anchor.step_ctr.wrapping_add(1);
@@ -2272,7 +2294,6 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
         unsafe {
             telemetry::emit_counters(
                 &*sys_ptr,
-                anchor.metrics_out,
                 &[anchor.m_sessions, anchor.m_commands, anchor.m_errors],
             );
         }

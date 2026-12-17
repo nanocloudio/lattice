@@ -5,7 +5,9 @@
 //!
 //! What's here:
 //!
-//! - Line tokeniser (`parse_line`, `find_crlf`, `token_bytes`).
+//! - Line tokeniser (`parse_line`, `next_token`, `token_bytes`).
+//! - Storage commands: their line (`parse_storage`), expiry and the
+//!   store request they become (`storage_body`).
 //! - Small ASCII helpers (`eq_ascii_ci`, `parse_u32_dec`,
 //!   `parse_i64_dec`).
 //! - `MemOp` enum identifying the originating memcached command —
@@ -15,12 +17,11 @@
 //! - `encode_reply(send_buf, send_len, mem_op, key, result, revision, body)`
 //!   translates a `KV_RESULT_*` code from `kv_state_worker` into the
 //!   memcached wire byte sequence the client expects.
-//! - Integer formatters (`itoa_u64`, `itoa_i64`).
+//! - Integer formatter (`itoa_u64`).
 //!
 //! What stays in the anchor: TCP NET_CMD I/O, slot table, AnchorState,
-//! the per-corr_id `InflightTable<InflightVal>`, and the per-command
-//! `handle_get/storage/delete/incr/...` functions that build typed
-//! KV bodies and call `send_envelope`. Those tie into channel I/O
+//! the reply order, and the per-command functions that send the
+//! KV requests. Those tie into channel I/O
 //! and slot lifecycle; they can't be host-testable in isolation.
 
 #[path = "types.rs"]
@@ -33,7 +34,11 @@ use types::{
 
 // ── Tokeniser ─────────────────────────────────────────────────────────
 
-pub const MAX_TOKENS: usize = 32;
+/// Tokens a line is cut into: every command but `get`/`gets` (whose keys
+/// are walked with [`next_token`]) has fewer.
+pub const MAX_TOKENS: usize = 8;
+/// The longest key, memcached's own bound.
+pub const MEMCACHED_KEY_MAX: usize = 250;
 
 #[derive(Clone, Copy)]
 pub struct Token {
@@ -42,6 +47,7 @@ pub struct Token {
 }
 
 pub struct Line {
+    /// The line's first [`MAX_TOKENS`] tokens.
     pub tokens: [Token; MAX_TOKENS],
     pub count: u8,
     /// Index just past the trailing `\r\n` of the parsed line.
@@ -59,39 +65,41 @@ pub fn find_crlf(buf: &[u8]) -> Option<usize> {
     None
 }
 
-/// Tokenise the first CRLF-terminated line in `buf`. Returns `None`
-/// if the line isn't fully present yet (caller waits for more data),
-/// or if the line has more than `MAX_TOKENS` tokens.
+/// The token at or after `at` in `line` (its CRLF excluded): where it
+/// starts and ends.
+pub fn next_token(line: &[u8], at: usize) -> Option<(usize, usize)> {
+    let blank = |b: &u8| *b == b' ' || *b == b'\t';
+    let rest = line.get(at..)?;
+    let start = at + rest.iter().position(|b| !blank(b))?;
+    let end = line[start..]
+        .iter()
+        .position(blank)
+        .map_or(line.len(), |n| start + n);
+    Some((start, end))
+}
+
+/// Cut the first CRLF-terminated line in `buf` into tokens. `None` until
+/// the whole line is present.
 pub fn parse_line(buf: &[u8]) -> Option<Line> {
     let crlf_at = find_crlf(buf)?;
-    let mut tokens = [Token { offset: 0, len: 0 }; MAX_TOKENS];
-    let mut count = 0usize;
-    let mut i = 0usize;
-    while i < crlf_at {
-        while i < crlf_at && (buf[i] == b' ' || buf[i] == b'\t') {
-            i += 1;
-        }
-        if i >= crlf_at {
-            break;
-        }
-        let start = i;
-        while i < crlf_at && buf[i] != b' ' && buf[i] != b'\t' {
-            i += 1;
-        }
-        if count >= MAX_TOKENS {
-            return None;
-        }
-        tokens[count] = Token {
-            offset: start as u16,
-            len: (i - start) as u16,
-        };
-        count += 1;
-    }
-    Some(Line {
-        tokens,
-        count: count as u8,
+    let mut line = Line {
+        tokens: [Token { offset: 0, len: 0 }; MAX_TOKENS],
+        count: 0,
         line_end: crlf_at + 2,
-    })
+    };
+    let mut at = 0usize;
+    for t in line.tokens.iter_mut() {
+        let Some((start, end)) = next_token(&buf[..crlf_at], at) else {
+            break;
+        };
+        *t = Token {
+            offset: start as u16,
+            len: (end - start) as u16,
+        };
+        line.count += 1;
+        at = end;
+    }
+    Some(line)
 }
 
 pub fn token_bytes(buf: &[u8], t: Token) -> &[u8] {
@@ -111,15 +119,19 @@ pub fn eq_ascii_ci(a: &[u8], b: &[u8]) -> bool {
 }
 
 pub fn parse_u32_dec(bytes: &[u8]) -> Option<u32> {
+    parse_u64_dec(bytes).and_then(|n| u32::try_from(n).ok())
+}
+
+pub fn parse_u64_dec(bytes: &[u8]) -> Option<u64> {
     if bytes.is_empty() {
         return None;
     }
-    let mut acc: u32 = 0;
+    let mut acc: u64 = 0;
     for &b in bytes {
         if !b.is_ascii_digit() {
             return None;
         }
-        acc = acc.checked_mul(10)?.checked_add((b - b'0') as u32)?;
+        acc = acc.checked_mul(10)?.checked_add(u64::from(b - b'0'))?;
     }
     Some(acc)
 }
@@ -146,7 +158,139 @@ pub fn parse_i64_dec(bytes: &[u8]) -> Option<i64> {
     Some(if neg { -acc } else { acc })
 }
 
-// ── Integer formatters ────────────────────────────────────────────────
+// ── Storage commands ──────────────────────────────────────────────────
+
+/// What a storage command's line asks.
+#[derive(Clone, Copy)]
+pub struct Storage {
+    pub op: MemOp,
+    pub key: Token,
+    pub exptime: i64,
+    /// The data block's length, its CRLF excluded.
+    pub bytes: usize,
+    pub noreply: bool,
+}
+
+/// A storage command's line, read.
+pub enum StorageLine {
+    Take(Storage),
+    /// Malformed, or a command not served, with a data block of `bytes` to
+    /// pass over.
+    Refuse {
+        bytes: usize,
+        noreply: bool,
+        cas: bool,
+    },
+    /// The data block's length is not known: what follows the line cannot
+    /// be told from commands.
+    Lost,
+}
+
+/// The storage command `cmd` names.
+pub fn storage_op(cmd: &[u8]) -> Option<MemOp> {
+    if eq_ascii_ci(cmd, b"set") {
+        Some(MemOp::Set)
+    } else if eq_ascii_ci(cmd, b"add") {
+        Some(MemOp::Add)
+    } else if eq_ascii_ci(cmd, b"replace") {
+        Some(MemOp::Replace)
+    } else if eq_ascii_ci(cmd, b"append") {
+        Some(MemOp::Append)
+    } else if eq_ascii_ci(cmd, b"prepend") {
+        Some(MemOp::Prepend)
+    } else if eq_ascii_ci(cmd, b"cas") {
+        Some(MemOp::Cas)
+    } else {
+        None
+    }
+}
+
+/// The line's last token is `noreply`.
+pub fn is_noreply(buf: &[u8], line: &Line) -> bool {
+    let n = (line.count as usize).min(MAX_TOKENS);
+    n > 1 && token_bytes(buf, line.tokens[n - 1]) == b"noreply"
+}
+
+/// Read `<op> <key> <flags> <exptime> <bytes> [<cas>] [noreply]`. The flags
+/// are checked and not kept: the store has no place for them.
+pub fn parse_storage(buf: &[u8], line: &Line, op: MemOp) -> StorageLine {
+    if line.count < 5 {
+        return StorageLine::Lost;
+    }
+    let tok = |i: usize| token_bytes(buf, line.tokens[i]);
+    let Some(bytes) = parse_u32_dec(tok(4)) else {
+        return StorageLine::Lost;
+    };
+    let bytes = bytes as usize;
+    let noreply = is_noreply(buf, line);
+    let cas = op == MemOp::Cas;
+    match (parse_u32_dec(tok(2)), parse_i64_dec(tok(3))) {
+        (Some(_), Some(exptime)) if !cas && tok(1).len() <= MEMCACHED_KEY_MAX => {
+            StorageLine::Take(Storage {
+                op,
+                key: line.tokens[1],
+                exptime,
+                bytes,
+                noreply,
+            })
+        }
+        _ => StorageLine::Refuse {
+            bytes,
+            noreply,
+            cas,
+        },
+    }
+}
+
+/// The longest `exptime` counted from now; a larger one is a Unix time.
+const EXPTIME_RELATIVE_MAX: i64 = 60 * 60 * 24 * 30;
+
+/// `exptime` as the store takes it: milliseconds from now, 0 for never.
+/// A negative one, or a Unix time already past, has expired: 1 ms.
+pub fn expiry_ms(exptime: i64, unix_ms: u64) -> u64 {
+    if exptime == 0 {
+        0
+    } else if exptime < 0 {
+        1
+    } else if exptime <= EXPTIME_RELATIVE_MAX {
+        exptime as u64 * 1000
+    } else {
+        (exptime as u64)
+            .saturating_mul(1000)
+            .saturating_sub(unix_ms)
+            .max(1)
+    }
+}
+
+/// The store request a storage command becomes: its op, its body written
+/// into `out`. `None`: `out` is short, or `op` stores nothing.
+pub fn storage_body(
+    op: MemOp,
+    key: &[u8],
+    value: &[u8],
+    expiry_ms: u64,
+    out: &mut [u8],
+) -> Option<(u8, usize)> {
+    let mut n = 0usize;
+    let mut put = |b: &[u8]| append(out, &mut n, b);
+    let whole = put(&(key.len() as u16).to_le_bytes())
+        && put(key)
+        && put(&(value.len() as u32).to_le_bytes())
+        && put(value);
+    let (kv_op, flags) = match op {
+        MemOp::Set => (types::KV_OP_PUT, 0),
+        MemOp::Add => (types::KV_OP_PUT, types::PUT_FLAG_NX),
+        MemOp::Replace => (types::KV_OP_PUT, types::PUT_FLAG_XX),
+        MemOp::Append => (types::KV_OP_APPEND, types::MODIFY_FLAG_MEMCACHED),
+        MemOp::Prepend => (types::KV_OP_PREPEND, types::MODIFY_FLAG_MEMCACHED),
+        _ => return None,
+    };
+    let whole =
+        whole && put(&[flags]) && (kv_op != types::KV_OP_PUT || put(&expiry_ms.to_le_bytes()));
+    whole.then_some((kv_op, n))
+}
+
+// ── Integer formatter ─────────────────────────────────────────────────
 
 pub fn itoa_u64(mut n: u64, out: &mut [u8]) -> usize {
     if n == 0 {
@@ -163,15 +307,6 @@ pub fn itoa_u64(mut n: u64, out: &mut [u8]) -> usize {
     let digits = 24 - idx;
     out[..digits].copy_from_slice(&buf[idx..]);
     digits
-}
-
-pub fn itoa_i64(n: i64, out: &mut [u8]) -> usize {
-    if n < 0 {
-        out[0] = b'-';
-        1 + itoa_u64((-(n as i128)) as u64, &mut out[1..])
-    } else {
-        itoa_u64(n as u64, out)
-    }
 }
 
 // ── Send-buffer append helper ─────────────────────────────────────────
@@ -237,11 +372,45 @@ impl MemOp {
     }
 }
 
+/// Says why a result no memcached reply word covers was not served, as a
+/// `SERVER_ERROR` line: never a miss, `NOT_STORED` or `NOT_FOUND`, which
+/// would tell the client something about its key.
+fn refuse(sb: &mut [u8], sl: &mut usize, result: u8) {
+    let _ = append(sb, sl, b"SERVER_ERROR ");
+    let _ = match result {
+        // A write past what its path carries, or a stored value past what
+        // the anchor reads back (a manifest it could not expand).
+        types::KV_RESULT_TOO_LARGE | types::KV_RESULT_MANIFEST => {
+            append(sb, sl, b"object too large for cache")
+        }
+        // Connector and store built against different contracts.
+        types::KV_RESULT_UNSUPPORTED => append(sb, sl, b"unsupported operation"),
+        // A write the group did not take (no leader, a superseded
+        // position): safe to send again.
+        types::KV_RESULT_NO_LEADER => append(sb, sl, b"no leader: not stored"),
+        // A forwarded write whose leader failed before confirming it: it
+        // may have been stored.
+        types::KV_RESULT_OUTCOME_UNKNOWN => {
+            append(sb, sl, b"outcome unknown: the leader failed mid-write")
+        }
+        _ => append(sb, sl, b"not served, retry"),
+    };
+    let _ = append(sb, sl, b"\r\n");
+}
+
+/// A `KV_RESULT_INTEGER` body.
+fn integer(body: &[u8]) -> Option<i64> {
+    let mut n = [0u8; 8];
+    n.copy_from_slice(body.get(..8)?);
+    Some(i64::from_le_bytes(n))
+}
+
 /// Translate a KV result into the memcached wire reply for a given
 /// originating `MemOp`. `key` and `body` are the key the request was
 /// for and the body returned by `kv_store::apply` respectively;
 /// `revision` is the new `mod_revision` from the worker (used as the
-/// CAS token for `gets`).
+/// CAS token for `gets`). A `get` miss writes nothing: the `END` that
+/// closes the batch is the caller's.
 pub fn encode_reply(
     send_buf: &mut [u8],
     send_len: &mut usize,
@@ -253,139 +422,53 @@ pub fn encode_reply(
 ) {
     let sb = send_buf;
     let sl = send_len;
-
-    // A write past what its path carries: memcached's own answer.
-    if result == types::KV_RESULT_TOO_LARGE {
-        let _ = append(sb, sl, b"SERVER_ERROR object too large for cache\r\n");
-        return;
-    }
-    // An op the store does not implement (connector and store built
-    // against different contracts): said as such, whatever the command.
-    if result == types::KV_RESULT_UNSUPPORTED {
-        let _ = append(sb, sl, b"SERVER_ERROR unsupported operation\r\n");
-        return;
-    }
-    // A large value (stored as chunks under a manifest) that reached the
-    // formatter unexpanded (both anchors expand a manifest GET through
-    // `kv_large` first; one that could not be): too large, never a miss.
-    if result == types::KV_RESULT_MANIFEST {
-        let _ = append(sb, sl, b"SERVER_ERROR object too large for cache\r\n");
-        return;
-    }
-    // A replicated write the group did not take (no leader, a superseded
-    // position): not stored, safe to send again.
-    if result == types::KV_RESULT_NO_LEADER {
-        let _ = append(sb, sl, b"SERVER_ERROR no leader: not stored\r\n");
-        return;
-    }
-    // A forwarded write whose leader failed before confirming it: it may
-    // have been stored. Never answered NOT_STORED, which would say it was
-    // not.
-    if result == types::KV_RESULT_OUTCOME_UNKNOWN {
-        let _ = append(
-            sb,
-            sl,
-            b"SERVER_ERROR outcome unknown: the leader failed mid-write\r\n",
-        );
-        return;
-    }
-    match mem_op {
-        MemOp::Get | MemOp::Gets => match result {
-            KV_RESULT_OK if !body.is_empty() => {
-                // VALUE <key> <flags=0> <bytes> [<cas>]\r\n<data>\r\n
-                let _ = append(sb, sl, b"VALUE ");
-                let _ = append(sb, sl, key);
-                let _ = append(sb, sl, b" 0 ");
-                let _ = append_decimal_u64(sb, sl, body.len() as u64);
-                if matches!(mem_op, MemOp::Gets) {
-                    let _ = append(sb, sl, b" ");
-                    let _ = append_decimal_u64(sb, sl, revision);
-                }
-                let _ = append(sb, sl, b"\r\n");
-                let _ = append(sb, sl, body);
-                let _ = append(sb, sl, b"\r\n");
+    match (mem_op, result) {
+        (MemOp::Get | MemOp::Gets, KV_RESULT_OK) => {
+            // VALUE <key> <flags=0> <bytes> [<cas>]\r\n<data>\r\n
+            let _ = append(sb, sl, b"VALUE ");
+            let _ = append(sb, sl, key);
+            let _ = append(sb, sl, b" 0 ");
+            let _ = append_decimal_u64(sb, sl, body.len() as u64);
+            if matches!(mem_op, MemOp::Gets) {
+                let _ = append(sb, sl, b" ");
+                let _ = append_decimal_u64(sb, sl, revision);
             }
-            _ => {
-                // Missing key — caller emits the trailing END\r\n once
-                // every key in the batch has been resolved.
-            }
-        },
-        MemOp::Set => match result {
-            KV_RESULT_OK => {
-                let _ = append(sb, sl, b"STORED\r\n");
-            }
-            _ => {
-                let _ = append(sb, sl, b"NOT_STORED\r\n");
-            }
-        },
-        MemOp::Add | MemOp::Replace => match result {
-            KV_RESULT_OK => {
-                let _ = append(sb, sl, b"STORED\r\n");
-            }
-            KV_RESULT_CAS_FAILED => {
-                let _ = append(sb, sl, b"NOT_STORED\r\n");
-            }
-            _ => {
-                let _ = append(sb, sl, b"NOT_STORED\r\n");
-            }
-        },
-        MemOp::Append | MemOp::Prepend => match result {
-            KV_RESULT_INTEGER => {
-                let _ = append(sb, sl, b"STORED\r\n");
-            }
-            _ => {
-                let _ = append(sb, sl, b"NOT_STORED\r\n");
-            }
-        },
-        MemOp::Cas => {
-            let _ = append(sb, sl, b"SERVER_ERROR not yet supported\r\n");
+            let _ = append(sb, sl, b"\r\n");
+            let _ = append(sb, sl, body);
+            let _ = append(sb, sl, b"\r\n");
         }
-        MemOp::Delete => {
-            if result == KV_RESULT_INTEGER && body.len() >= 8 {
-                let mut buf = [0u8; 8];
-                buf.copy_from_slice(&body[..8]);
-                let count = i64::from_le_bytes(buf);
-                if count > 0 {
-                    let _ = append(sb, sl, b"DELETED\r\n");
-                } else {
-                    let _ = append(sb, sl, b"NOT_FOUND\r\n");
-                }
-            } else {
-                let _ = append(sb, sl, b"NOT_FOUND\r\n");
-            }
+        (MemOp::Get | MemOp::Gets, KV_RESULT_NOT_FOUND) => {}
+        (MemOp::Set | MemOp::Add | MemOp::Replace, KV_RESULT_OK)
+        | (MemOp::Append | MemOp::Prepend, KV_RESULT_INTEGER) => {
+            let _ = append(sb, sl, b"STORED\r\n");
         }
-        MemOp::Incr | MemOp::Decr => match result {
-            KV_RESULT_INTEGER if body.len() >= 8 => {
-                let mut buf = [0u8; 8];
-                buf.copy_from_slice(&body[..8]);
-                let n = i64::from_le_bytes(buf);
-                let mut tmp = [0u8; 32];
-                let w = itoa_i64(n, &mut tmp);
-                let _ = append(sb, sl, &tmp[..w]);
-                let _ = append(sb, sl, b"\r\n");
-            }
-            KV_RESULT_NOT_FOUND => {
-                let _ = append(sb, sl, b"NOT_FOUND\r\n");
-            }
-            KV_RESULT_WRONG_TYPE => {
-                let _ = append(
-                    sb,
-                    sl,
-                    b"CLIENT_ERROR cannot increment or decrement non-numeric value\r\n",
-                );
-            }
-            _ => {
-                let _ = append(sb, sl, b"NOT_FOUND\r\n");
-            }
-        },
-        MemOp::FlushAll => match result {
-            KV_RESULT_OK => {
-                let _ = append(sb, sl, b"OK\r\n");
-            }
-            _ => {
-                let _ = append(sb, sl, b"SERVER_ERROR flush failed\r\n");
-            }
-        },
+        (MemOp::Add | MemOp::Replace, KV_RESULT_CAS_FAILED)
+        | (MemOp::Append | MemOp::Prepend, KV_RESULT_NOT_FOUND) => {
+            let _ = append(sb, sl, b"NOT_STORED\r\n");
+        }
+        (MemOp::Delete, KV_RESULT_INTEGER) if integer(body).is_some_and(|n| n > 0) => {
+            let _ = append(sb, sl, b"DELETED\r\n");
+        }
+        (MemOp::Delete, KV_RESULT_INTEGER)
+        | (MemOp::Delete | MemOp::Incr | MemOp::Decr, KV_RESULT_NOT_FOUND) => {
+            let _ = append(sb, sl, b"NOT_FOUND\r\n");
+        }
+        (MemOp::Incr | MemOp::Decr, KV_RESULT_INTEGER) if body.len() >= 8 => {
+            // An unsigned 64-bit number (`MODIFY_FLAG_MEMCACHED`).
+            let _ = append_decimal_u64(sb, sl, integer(body).unwrap_or(0) as u64);
+            let _ = append(sb, sl, b"\r\n");
+        }
+        (MemOp::Incr | MemOp::Decr, KV_RESULT_WRONG_TYPE) => {
+            let _ = append(
+                sb,
+                sl,
+                b"CLIENT_ERROR cannot increment or decrement non-numeric value\r\n",
+            );
+        }
+        (MemOp::FlushAll, KV_RESULT_OK) => {
+            let _ = append(sb, sl, b"OK\r\n");
+        }
+        _ => refuse(sb, sl, result),
     }
 }
 

@@ -7,8 +7,8 @@ hardware_targets = ["bcm2712", "linux"]
 #
 # Polls the catalog for indexes at SchemaPhase::Backfilling, walks the
 # table's existing rows in bounded pages, writes their index entries
-# through the canonical KV path, persists its cursor per page in
-# KS_RELATIONAL_JOB (resumable across a crash), and flips the
+# through the canonical KV path, persists the key to resume after per
+# page in KS_RELATIONAL_JOB (resumable across a crash), and flips the
 # descriptor to Public when the span is exhausted. Writers maintain a
 # Backfilling index inside their own transactions, so backfill +
 # maintenance together cover every row exactly like a stop-the-world
@@ -27,13 +27,8 @@ direction = "output"
 content_type = "OctetStream"
 buffer_size = 16384
 
-[[ports]]
-name = "metrics"
-direction = "output"
-content_type = "OctetStream"
-
 [observability]
 #   0 indexed    entries written by backfill (maintenance not counted)
 #   1 published  indexes flipped to Public
-#   2 errors     faulted sub-operations (retried from the durable cursor)
+#   2 errors     faulted sub-operations (retried from the saved key)
 metrics = ["indexed", "published", "errors"]

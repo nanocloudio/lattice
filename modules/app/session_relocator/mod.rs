@@ -63,7 +63,6 @@ struct RelocatorState {
     epoch_events_inbox: Inbox,
     cmd_inbox: Inbox,
     relocate_out: i32,
-    metrics_out: i32,
 
     /// The worker the next placement event moves sessions ONTO. It
     /// alternates: a graph has an active worker and a standby, and a
@@ -105,7 +104,6 @@ impl RelocatorState {
         self.epoch_events_inbox = Inbox::new();
         self.cmd_inbox = Inbox::new();
         self.relocate_out = -1;
-        self.metrics_out = -1;
         self.next_target = 1;
         self.last_epoch = 0;
         self.m_relocations = 0;
@@ -165,7 +163,6 @@ pub extern "C" fn module_new(
     unsafe {
         let sys = &*sys_ptr;
         st.cmd_in = dev_channel_port(sys, 0, 1);
-        st.metrics_out = dev_channel_port(sys, 1, 1);
     }
     0
 }
@@ -217,7 +214,7 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
             emit_relocate(st, target);
         }
         if st.step_ctr.is_multiple_of(5000) && !st.syscalls.is_null() {
-            telemetry::emit_counters(&*st.syscalls, st.metrics_out, &[st.m_relocations]);
+            telemetry::emit_counters(&*st.syscalls, &[st.m_relocations]);
         }
     }
     StepReturn::Continue

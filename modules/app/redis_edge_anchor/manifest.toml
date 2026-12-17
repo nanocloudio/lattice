@@ -99,16 +99,11 @@ name = "relocate_in"
 direction = "input"
 content_type = "OctetStream"
 
-# Adapter events out to adapter_metrics.
-[[ports]]
-name = "metrics"
-direction = "output"
-content_type = "OctetStream"
-
 # SessionCtrlV1 frames + MSG_PUBSUB_CTRL/PUBLISH out to the active
 # pub/sub worker.
 [[ports]]
 name = "pubsub_out"
+index = 4
 direction = "output"
 content_type = "OctetStream"
 buffer_size = 16384

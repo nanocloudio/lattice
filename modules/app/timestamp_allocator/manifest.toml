@@ -28,9 +28,11 @@ name = "lease_request"
 direction = "input"
 content_type = "OctetStream"
 
-# Committed allocator records replayed/streamed from consensus. This is
-# the ONLY input that may advance the durable high water, and on restart
-# it is the ONLY source of the recovered position — never local state.
+# Committed allocator records, from the state worker's `records_out`. This
+# is the ONLY input that may advance the durable high water, and on restart
+# it is the ONLY source of the recovered position — never local state. The
+# worker sends the newest committed record before any later one, so the
+# position survives a log trimmed below it.
 # MSG_TS_LEASE `[encoded TimestampLease: 40 bytes]`
 [[ports]]
 name = "committed_state"
@@ -56,12 +58,6 @@ index = 1
 direction = "output"
 content_type = "OctetStream"
 buffer_size = 16384
-
-[[ports]]
-name = "metrics"
-index = 2
-direction = "output"
-content_type = "OctetStream"
 
 # ── Observability ─────────────────────────────────────────────────────
 # Module-scope counters emitted on `metrics` at a coarse step cadence.

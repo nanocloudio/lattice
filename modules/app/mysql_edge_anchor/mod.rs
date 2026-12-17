@@ -70,6 +70,9 @@ pub mod mysql_core;
 #[path = "../../common/telemetry.rs"]
 pub mod telemetry;
 
+#[path = "../../common/conn_close.rs"]
+pub mod conn_close;
+use conn_close::{peer_finished, send_close, OwedClose};
 #[path = "../../common/envelope.rs"]
 pub mod envelope;
 #[path = "../../common/secret_param.rs"]
@@ -77,9 +80,9 @@ pub mod secret_param;
 use envelope::{read_envelope, Inbox, ENVELOPE_HDR};
 
 use abi::contracts::net::net_proto::{
-    conn_id, CMD_BIND as NET_CMD_BIND, CMD_CLOSE as NET_CMD_CLOSE, CMD_SEND as NET_CMD_SEND,
-    CONN_ID_LEN, MSG_ACCEPTED as NET_MSG_ACCEPTED, MSG_BOUND as NET_MSG_BOUND,
-    MSG_CLOSED as NET_MSG_CLOSED, MSG_DATA as NET_MSG_DATA, MSG_ERROR as NET_MSG_ERROR,
+    conn_id, CMD_BIND as NET_CMD_BIND, CMD_SEND as NET_CMD_SEND, CONN_ID_LEN,
+    MSG_ACCEPTED as NET_MSG_ACCEPTED, MSG_BOUND as NET_MSG_BOUND, MSG_CLOSED as NET_MSG_CLOSED,
+    MSG_DATA as NET_MSG_DATA, MSG_ERROR as NET_MSG_ERROR,
 };
 use my::relational::LogicalType;
 use my::sql_exec;
@@ -132,8 +135,16 @@ const S_CLOSING: u8 = 3;
 #[derive(Clone, Copy)]
 struct Slot {
     conn_id: u16,
+    /// The peer has finished sending. What it asked for is answered, then
+    /// the connection is closed.
+    peer_done: bool,
+    /// This client's number among the executor's sessions, taken with its
+    /// first statement; 0 until then.
+    session: u32,
     state: u8,
-    in_transaction: bool,
+    /// The executor's last word on the session (`sql_exec::SESSION_*`),
+    /// which every OK and EOF packet reports.
+    session_state: u8,
     /// The sequence number the NEXT reply packet must carry. Reset to
     /// the command's sequence plus one on every command, because MySQL
     /// restarts the count per command and a gap makes the client hang up.
@@ -152,8 +163,10 @@ impl Slot {
     const fn free() -> Self {
         Self {
             conn_id: SLOT_FREE,
+            peer_done: false,
+            session: 0,
             state: S_WAIT_HANDSHAKE,
-            in_transaction: false,
+            session_state: 0,
             next_seq: 0,
             corr_id: 0,
             scramble: [0; 20],
@@ -165,11 +178,14 @@ impl Slot {
     }
 
     fn status(&self) -> u16 {
-        if self.in_transaction {
-            my::SERVER_STATUS_AUTOCOMMIT | my::SERVER_STATUS_IN_TRANS
-        } else {
-            my::SERVER_STATUS_AUTOCOMMIT
+        let mut status = 0;
+        if self.session_state & sql_exec::SESSION_MANUAL_COMMIT == 0 {
+            status |= my::SERVER_STATUS_AUTOCOMMIT;
         }
+        if self.session_state & sql_exec::SESSION_IN_TRANSACTION != 0 {
+            status |= my::SERVER_STATUS_IN_TRANS;
+        }
+        status
     }
 }
 
@@ -185,9 +201,11 @@ struct AnchorState {
     net_out: i32,
     sql_out: i32,
     sql_in: i32,
-    metrics_out: i32,
     /// Each input's envelope reading (`common/envelope.rs`).
     net_inbox: Inbox,
+    /// A connection's close the network channel had no room for; nothing
+    /// more is read from the network until it has gone.
+    owed: OwedClose,
     sql_inbox: Inbox,
 
     phase: u8,
@@ -201,6 +219,14 @@ struct AnchorState {
     secret: secret_param::SecretTake,
 
     corr_seq: u64,
+    /// Sessions announced to the executor so far. Never 0 in a slot that
+    /// has sent a statement.
+    session_seq: u32,
+    /// Per slot, a session that is over and that the executor has not
+    /// been told about (0: none). The slot is not given out again until
+    /// it has: what the executor holds for the old client must not be
+    /// there to meet the new one.
+    ended: [u32; MAX_CONNS],
     /// Counter feeding the per-session challenge. Not a CSPRNG, and the
     /// module says so: with no password configured the challenge is
     /// unused, and with one configured the deployment posture is a
@@ -247,8 +273,8 @@ impl AnchorState {
         self.net_out = -1;
         self.sql_out = -1;
         self.sql_in = -1;
-        self.metrics_out = -1;
         self.net_inbox = Inbox::new();
+        self.owed = OwedClose::new();
         self.sql_inbox = Inbox::new();
         self.phase = PHASE_INIT;
         self.server_conn_id = 0;
@@ -256,6 +282,8 @@ impl AnchorState {
         self.password_len = 0;
         self.secret = secret_param::SecretTake::new();
         self.corr_seq = 0;
+        self.session_seq = 0;
+        self.ended = [0; MAX_CONNS];
         self.challenge_ctr = 0x9E37_79B9_7F4A_7C15;
         let mut i = 0;
         while i < MAX_CONNS {
@@ -272,7 +300,7 @@ impl AnchorState {
 
     fn alloc_slot(&mut self, conn_id: u16) -> Option<usize> {
         for (i, s) in self.slots.iter_mut().enumerate() {
-            if s.conn_id == SLOT_FREE {
+            if s.conn_id == SLOT_FREE && self.ended[i] == 0 {
                 *s = Slot::free();
                 s.conn_id = conn_id;
                 return Some(i);
@@ -292,6 +320,7 @@ impl AnchorState {
     }
 
     fn free_slot(&mut self, idx: usize) {
+        self.ended[idx] = self.slots[idx].session;
         self.slots[idx] = Slot::free();
     }
 
@@ -491,14 +520,24 @@ fn forward_statement(anchor: &mut AnchorState, idx: usize, sql: &[u8]) {
     let corr = anchor.corr_seq;
     // The executor head's conn byte carries this anchor's SLOT INDEX,
     // not the net conn id — net conn ids are u16 and do not fit
-    // the 1-byte field. Replies are matched by `corr`, so the byte only
-    // has to be stable for the statement's lifetime, which the slot
-    // index is.
+    // the 1-byte field. With the session number it names the client to
+    // the executor; replies are matched by `corr`.
     let conn = idx as u8;
+    if anchor.slots[idx].session == 0 {
+        anchor.session_seq = anchor.session_seq.wrapping_add(1).max(1);
+        anchor.slots[idx].session = anchor.session_seq;
+    }
+    let session = anchor.slots[idx].session;
     let mut payload = [0u8; SCRATCH_BUF];
-    let Some(n) =
-        sql_exec::encode_sql_request(&mut payload, corr, sql_exec::DIALECT_MYSQL, 0, conn, sql)
-    else {
+    let Some(n) = sql_exec::encode_sql_request(
+        &mut payload,
+        corr,
+        sql_exec::DIALECT_MYSQL,
+        0,
+        conn,
+        session,
+        sql,
+    ) else {
         send_error(anchor, idx, sql_exec::ERR_TOO_LONG);
         return;
     };
@@ -613,16 +652,12 @@ fn on_sql_response(anchor: &mut AnchorState, payload: &[u8]) {
         return;
     };
 
+    anchor.slots[idx].session_state = h.session_state;
+
     if h.outcome != sql_exec::OUTCOME_OK {
         send_error(anchor, idx, h.outcome);
         anchor.slots[idx].state = S_READY;
         return;
-    }
-
-    match h.tag {
-        sql_exec::TAG_BEGIN => anchor.slots[idx].in_transaction = true,
-        sql_exec::TAG_COMMIT | sql_exec::TAG_ROLLBACK => anchor.slots[idx].in_transaction = false,
-        _ => {}
     }
 
     if h.col_count == 0 {
@@ -862,6 +897,13 @@ unsafe fn net_bind(anchor: &mut AnchorState) -> bool {
 
 // ── Net frame dispatch ────────────────────────────────────────────────
 
+/// Give connection `id` back to the transport.
+unsafe fn release(anchor: &mut AnchorState, id: u16) {
+    if let Some(sys) = anchor.syscalls.as_ref() {
+        anchor.owed.close(sys, anchor.net_out, id);
+    }
+}
+
 unsafe fn dispatch_net(anchor: &mut AnchorState, msg_type: u8, payload: &[u8]) {
     match msg_type {
         NET_MSG_BOUND => {
@@ -895,12 +937,7 @@ unsafe fn dispatch_net(anchor: &mut AnchorState, msg_type: u8, payload: &[u8]) {
                     // sends anything.
                     Some(idx) => send_handshake(anchor, idx),
                     None => {
-                        let _ = net_send(
-                            anchor,
-                            NET_CMD_CLOSE,
-                            new_id,
-                            &[abi::contracts::net::net_proto::CLOSE_ORDERLY],
-                        );
+                        release(anchor, new_id);
                     }
                 }
             }
@@ -923,24 +960,51 @@ unsafe fn dispatch_net(anchor: &mut AnchorState, msg_type: u8, payload: &[u8]) {
                 }
             }
         }
-        NET_MSG_CLOSED => {
+        NET_MSG_CLOSED | NET_MSG_ERROR => {
+            // Both are broadcast, so they also name connections other
+            // modules own. React only to ours.
             if payload.len() >= CONN_ID_LEN {
                 let conn_id = conn_id(payload);
                 if let Some(idx) = anchor.find_slot(conn_id) {
+                    if msg_type == NET_MSG_CLOSED && peer_finished(payload) {
+                        anchor.slots[idx].peer_done = true;
+                        return;
+                    }
+                    if msg_type == NET_MSG_ERROR {
+                        anchor.m_net_errors = anchor.m_net_errors.wrapping_add(1);
+                    }
                     anchor.free_slot(idx);
-                }
-            }
-        }
-        NET_MSG_ERROR => {
-            if payload.len() >= CONN_ID_LEN {
-                let conn_id = conn_id(payload);
-                if let Some(idx) = anchor.find_slot(conn_id) {
-                    anchor.free_slot(idx);
-                    anchor.m_net_errors = anchor.m_net_errors.wrapping_add(1);
+                    release(anchor, conn_id);
                 }
             }
         }
         _ => {}
+    }
+}
+
+/// Tell the executor of sessions that are over. One its channel cannot
+/// take now is kept for the next step.
+unsafe fn flush_ended(anchor: &mut AnchorState) {
+    for i in 0..MAX_CONNS {
+        if anchor.ended[i] == 0 || anchor.syscalls.is_null() {
+            continue;
+        }
+        let mut end = [0u8; sql_exec::SQL_REQUEST_HEAD];
+        let dialect = sql_exec::DIALECT_MYSQL;
+        let Some(n) = sql_exec::encode_session_end(&mut end, dialect, i as u8, anchor.ended[i])
+        else {
+            return;
+        };
+        if !envelope_write(
+            &*anchor.syscalls,
+            anchor.sql_out,
+            MSG_SQL_REQUEST,
+            &end[..n],
+            &mut anchor.scratch[..SCRATCH_BUF],
+        ) {
+            return;
+        }
+        anchor.ended[i] = 0;
     }
 }
 
@@ -969,14 +1033,20 @@ unsafe fn flush_slots(anchor: &mut AnchorState) {
         }
         // Close only once the buffer has drained, so an ERR packet
         // reaches the client before the socket goes.
-        if state == S_CLOSING && anchor.slots[i].send_len == 0 {
-            let _ = net_send(
-                anchor,
-                NET_CMD_CLOSE,
-                conn_id,
-                &[abi::contracts::net::net_proto::CLOSE_ORDERLY],
-            );
-            anchor.free_slot(i);
+        //
+        // A peer that has finished sending is closed once it has its
+        // answers: whatever is still unparsed is not a whole message.
+        let s = &anchor.slots[i];
+        let done = state == S_CLOSING || (s.peer_done && state != S_BUSY);
+        if done && s.send_len == 0 {
+            let sent = match anchor.syscalls.as_ref() {
+                Some(sys) => send_close(sys, anchor.net_out, conn_id),
+                None => false,
+            };
+            // Kept until the close is sent: the slot is what remembers it.
+            if sent {
+                anchor.free_slot(i);
+            }
         }
         i += 1;
     }
@@ -1025,14 +1095,13 @@ pub extern "C" fn module_new(
     }
 
     // inputs:  net_in[0], sql_in[1]
-    // outputs: net_out[0], sql_out[1], metrics[2]
+    // outputs: net_out[0], sql_out[1]
     anchor.net_in = in_chan;
     anchor.net_out = out_chan;
     unsafe {
         let sys = &*sys_ptr;
         anchor.sql_in = dev_channel_port(sys, 0, 1);
         anchor.sql_out = dev_channel_port(sys, 1, 1);
-        anchor.metrics_out = dev_channel_port(sys, 1, 2);
     }
     // Without an executor this connector would complete a handshake and
     // then answer nothing. Refuse to start: a client that connects and
@@ -1087,24 +1156,26 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
             }
         }
 
-        if let Some((msg_type, len)) = read_envelope(
-            &mut anchor.net_inbox,
-            sys,
-            anchor.net_in,
-            &mut anchor.scratch[..SCRATCH_BUF],
-        ) {
-            let mut tmp = [0u8; SCRATCH_BUF];
-            tmp[..len].copy_from_slice(&anchor.scratch[..len]);
-            dispatch_net(anchor, msg_type, &tmp[..len]);
+        if anchor.owed.settled(sys, anchor.net_out) {
+            if let Some((msg_type, len)) = read_envelope(
+                &mut anchor.net_inbox,
+                sys,
+                anchor.net_in,
+                &mut anchor.scratch[..SCRATCH_BUF],
+            ) {
+                let mut tmp = [0u8; SCRATCH_BUF];
+                tmp[..len].copy_from_slice(&anchor.scratch[..len]);
+                dispatch_net(anchor, msg_type, &tmp[..len]);
+            }
         }
 
         flush_slots(anchor);
+        flush_ended(anchor);
 
         anchor.step_ctr = anchor.step_ctr.wrapping_add(1);
         if anchor.step_ctr.is_multiple_of(5000) {
             telemetry::emit_counters(
                 sys,
-                anchor.metrics_out,
                 &[
                     anchor.m_sessions,
                     anchor.m_queries,

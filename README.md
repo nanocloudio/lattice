@@ -62,15 +62,20 @@ through the lockfile.
 
 ## Architecture
 
+<p align="center">
+  <img src="docs/diagrams/architecture.svg"
+       alt="One node of a replicated graph. The protocol anchors and the change feed send KV requests to the request router. Writes go through clustor's gateway and consensus, backed by its log and peers, and come back to the state worker as committed entries. Reads go straight to the state worker, which keeps the store and feeds watches, leases and TTL."
+       width="920">
+</p>
+
 Client traffic enters through a per-protocol **anchor** module
 (`modules/app/*_edge_anchor`), which translates wire semantics into a
 common KV request envelope. The **request router**
 (`kv_request_router`) routes each request by key to a partition,
 sends writes into the clustor proposal pipeline, and serves reads
 either directly from local state or through a ReadIndex fence. The
-**apply bridge** (`lattice_apply_bridge`) re-emits Raft-committed
-entries, in commit order, to the **state worker**
-(`kv_state_worker`), which hosts the deterministic MVCC state machine
+**state worker** (`kv_state_worker`) applies Raft-committed entries in
+commit order; it hosts the deterministic MVCC state machine
 (`modules/common/kv_store.rs`) in memory or on disk. In a replicated
 graph, replication, WAL durability, quorum tracking, leadership, and
 snapshots are the substrate's, and every observable effect derives
@@ -159,7 +164,7 @@ The full mapping is in the
 | Surface | State |
 |---|---|
 | KV core (`kv_state_worker`, `kv_store.rs`) | MVCC with per-key revisions, memory and disk state stores, snapshot export/import: working. |
-| Replicated write path | Anchor → router → gateway → consensus → WAL → apply bridge → worker: working, single node and three-node. |
+| Replicated write path | Anchor → router → gateway → consensus → WAL → worker: working, single node and three-node. |
 | Linearizable reads | ReadIndex fence path (`lin_reads`, per-request consistency byte): wired. An etcd Range is linearizable unless `serializable`; the Redis and Memcached surfaces read serializable unless the router runs `lin_reads: 1`. |
 | Partitioning | Ordered key-range and hash-slot maps, routing epochs, range split/merge with cutover barriers: working. |
 | Watch / lease / TTL | In-memory watch registry with revision-window replay, lease table, deterministic tick-driven expiry: working; etcd watch and lease state is held in memory and does not survive a restart. A replay the fanout cannot serve and a mutation matching more watches than the match budget reaches are explicit resyncs (the client relists), never silent. The watch registry and the etcd surface take a key and range end of up to 256 bytes together in every build; watch capacity is set by the capacity profile: 1,024 watches in the default (`pi5`) build, 64 in `rp2350`, 8,192 in `server`. |
@@ -196,7 +201,7 @@ The full mapping is in the
 | `packaging/stack/` | Published stacks: lattice's store with its in-graph fronts, for an application graph to include ([`docs/guides/fronts.md`](docs/guides/fronts.md)). |
 | `modules/common/` | Shared `no_std` cores: the KV state machine, codecs, partition maps, wire constants. Pulled into each app module via `#[path]`. |
 | `docs/` | Reference documentation, indexed by [`docs/overview.md`](docs/overview.md): architecture (`docs/architecture/`) and guides (`docs/guides/`). |
-| `tools/` | Host-side helpers: `lattice-loadgen` and `lattice-scrape` (decodes the binary `/metrics` export) in `tools/load/lattice-bench`, `lattice-store-dump` (a disk store's live keys), the CI gates in `tools/ci/`, and the end-to-end scripts in `tools/e2e/`. |
+| `tools/` | Host-side helpers: `lattice-loadgen` and `lattice-scrape` (records a window of `fluxor-collect` metrics) in `tools/load/lattice-bench`, `lattice-store-dump` (a disk store's live keys), the CI gates in `tools/ci/`, and the end-to-end scripts in `tools/e2e/`. |
 | `telemetry/` | Telemetry catalog (`telemetry/catalog.json`). |
 | `wire/` | Per-protocol wire catalogs. |
 | `fluxor.toml` | Project manifest for the `fluxor` CLI: identity, dependencies, project policy. |

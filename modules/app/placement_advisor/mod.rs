@@ -18,13 +18,11 @@
 //!
 //! ## What it can and cannot measure, stated rather than implied
 //!
-//! Key count is observable here: it is a scan. Write rate and hot-key
-//! concentration come from the router's telemetry on `signal_in` (below);
-//! with that port unwired, or before the router has been heard from,
-//! they are UNMEASURED (`0`) rather than zero-load. A range with no
-//! attributed writes is not a quiet range, it is an unmeasured one, and
-//! the contract honours that: an unmeasured concentration cannot satisfy
-//! the hot-key clause.
+//! Key count is observable here: it is a scan. How fast the count grows
+//! between two surveys stands in for the write rate, and the share of the
+//! busiest key is not measured at all: it is given to the recommender as
+//! `0`, which the contract reads as unmeasured and never as low, so it
+//! cannot satisfy the hot-key clause.
 //!
 //! What it CAN still recommend is the point. Size and key count are
 //! valid inputs on their own, so an oversized range
@@ -36,23 +34,11 @@
 //!
 //! ## The load signal
 //!
-//! Two rates are available. The MEASURED one is the router's per-range
-//! write count, differenced across surveys — the real signal, since the
-//! router is the only place that sees both a write and its range. The
-//! DERIVED one is how fast this range's key count grows, and it is an
-//! ESTIMATE OF UNKNOWN DIRECTION: one write can create several keys (a
-//! single `KV_OP_TXN` inserting a row plus its secondary-index entries
-//! moves the count by more than one), so growth can exceed the write rate
-//! as readily as fall short of it. It is used only when nothing better
-//! exists and is never preferred over a measurement — a rate that may
-//! over-report would make the advisor MORE eager, the direction every
-//! policy knob here avoids. A divergence between the two is informative:
-//! growth above the counted rate means batched writes, growth below means
-//! overwrites.
-//!
-//! Per-KEY concentration is neither rate: it is the router's sampled
-//! busiest-key share for range 0 (`TM_ID_RANGE0_HOTKEY`), which
-//! under-reports multi-op transactions; other ranges have none.
+//! Growth is an ESTIMATE OF UNKNOWN DIRECTION: one write can create several
+//! keys (a single `KV_OP_TXN` inserting a row plus its secondary-index
+//! entries moves the count by more than one) and an overwrite creates none,
+//! so it can exceed the write rate as readily as fall short of it. The first
+//! survey has no predecessor, and says unmeasured rather than zero.
 
 #![no_std]
 #![allow(
@@ -84,44 +70,22 @@ pub mod telemetry;
 pub mod envelope;
 use envelope::{read_envelope, Inbox, ENVELOPE_HDR};
 
+#[path = "../../common/kv_call.rs"]
+pub mod kv_call;
+use kv_call::{KvCall, Retry, BODY_AT};
+
 use placement::{forecast_to_ceiling, recommend, Forecast, LoadPolicy, RangeLoad, Recommendation};
 
-// ── The router's per-range write counters (the measured signal) ─────
-//
-// Frame layout, fixed by fluxor's telemetry contract:
-//   [0] signal (2 = metric)  [1] kind  [2..4] module  [4..12] t_micros
-//   [12..14] metric id       [14..16] pad            [16..24] value
-// 24 bytes, little-endian throughout.
-//
-// Parsing this here — rather than having the router PUT its counts to
-// a key the advisor reads — was a deliberate choice. The router's
-// property that EVERY BYTE IT WRITES IS A CLIENT'S is load-bearing for
-// reasoning about the write path: it is why the router can never
-// itself cause a durability bug. Spending that invariant to feed a
-// recommender, the least safety-critical consumer here, is a bad
-// trade at any implementation cost. This dependency instead sits in an
-// advisory module and degrades gracefully — see `measured_rate`.
-const TM_SIGNAL_METRIC: u8 = 2;
-const TM_SCALAR_SIZE: usize = 24;
-/// Metric ids on the router's port: routed, rejects, lin_reads, then
-/// the per-range write counts.
-const TM_ID_RANGE0_WRITES: u16 = 3;
-/// Range 0's busiest-key share, percent. ⚠ UNDER-reports on
-/// txn-heavy workloads — the router samples only ops with a single
-/// extractable key, and a multi-op txn (SQL row + index entries,
-/// graph edge pair, document insert) contributes nothing. Verified
-/// live: 400 writes at one key produced no hot-key report. See
-/// HOT_KEY_SLOTS in kv_request_router. The router derives it with
-/// Space-Saving, whose counts are OVER-estimates — which is the safe
-/// direction here, because over-reporting concentration can only make
-/// the advisor REFUSE a split (`HotKeyNotSplittable`), never propose
-/// one. An under-estimate would have let a genuinely unsplittable hot
-/// key be recommended for a split it cannot benefit from.
-const TM_ID_RANGE0_HOTKEY: u16 = 5;
-use types::{KV_OP_SCAN, KV_RESULT_SCAN_CURSOR, PROTO_INTERNAL_JOB};
-use wire::{MSG_KV_REQUEST, MSG_KV_RESPONSE};
+use types::{KV_OP_SCAN, KV_RESULT_SCAN_CURSOR, PROTO_INTERNAL_JOB, REQ_SERIALIZABLE};
+use wire::MSG_KV_RESPONSE;
 
-const ENV_BUF: usize = 4096;
+/// The largest answer read: a worker's whole answer body behind its head,
+/// with the fence tail.
+const ANSWER_BUF: usize = 8320;
+/// The one request sent: `[cursor:u64][limit:u16]`.
+const CALL_BUF: usize = BODY_AT + 10;
+/// Attempts at one page before the survey is given up until the next poll.
+const TRIES: Retry = Retry::Times(5);
 /// Poll cadence: slow on purpose. A recommender that samples faster
 /// than an operator can act adds noise, not signal.
 const POLL_MS: u64 = 30_000;
@@ -168,7 +132,6 @@ struct AdvisorState {
     syscalls: *const SyscallTable,
     kv_in: i32,
     kv_out: i32,
-    metrics_out: i32,
 
     min_split_keys: u32,
     max_merge_keys: u32,
@@ -177,7 +140,7 @@ struct AdvisorState {
     state: u8,
     last_poll_ms: u64,
     boot_ms: u64,
-    corr: u64,
+    call: KvCall<CALL_BUF>,
     cursor: u64,
     counted: u64,
     /// Previous survey's key count and the millisecond it completed,
@@ -186,22 +149,6 @@ struct AdvisorState {
     /// than as zero growth.
     prev_counted: u64,
     prev_at_ms: u64,
-    /// Router-counted writes for range 0, and the previous sample, for
-    /// differencing into a rate. `counted_at_ms == 0` means the router
-    /// has not been heard from — reported as absent, never as zero.
-    counted_writes: u64,
-    prev_counted_writes: u64,
-    counted_at_ms: u64,
-    prev_counted_at_ms: u64,
-    /// Busiest-key share for range 0, percent. `0` = no evidence, and
-    /// the placement contract already reads 0 as unmeasured rather
-    /// than as proven-low concentration.
-    busiest_percent: u8,
-    /// Count of concentration frames actually RECEIVED. Distinguishes
-    /// "the signal says zero" from "the signal never arrived" — the
-    /// two look identical in a percentage and demand opposite fixes.
-    hotkey_frames: u64,
-    signal_in: i32,
 
     // Opt-in auto-execution (default off).
     auto_execute: u8,
@@ -216,8 +163,6 @@ struct AdvisorState {
     /// `kv_in`'s envelope reading (`common/envelope.rs`).
     kv_inbox: Inbox,
 
-    env: [u8; ENV_BUF],
-
     m_surveys: u64,
     m_recommendations: u64,
     m_keys: u64,
@@ -229,25 +174,17 @@ impl AdvisorState {
         self.syscalls = sys;
         self.kv_in = -1;
         self.kv_out = -1;
-        self.metrics_out = -1;
         self.min_split_keys = 1024;
         self.max_merge_keys = 512;
         self.cooldown_ms = 60_000;
         self.state = S_IDLE;
         self.last_poll_ms = 0;
         self.boot_ms = 0;
-        self.corr = 0;
+        self.call = KvCall::new(0);
         self.cursor = 0;
         self.counted = 0;
         self.prev_counted = 0;
         self.prev_at_ms = 0;
-        self.counted_writes = 0;
-        self.prev_counted_writes = 0;
-        self.counted_at_ms = 0;
-        self.prev_counted_at_ms = 0;
-        self.busiest_percent = 0;
-        self.hotkey_frames = 0;
-        self.signal_in = -1;
         self.auto_execute = 0;
         self.auto_fired = false;
         self.split_key_hex = [0; SPLIT_KEY_MAX * 2];
@@ -256,7 +193,6 @@ impl AdvisorState {
         self.split_key_len = 0;
         self.exec_out = -1;
         self.kv_inbox = Inbox::new();
-        self.env = [0; ENV_BUF];
         self.m_surveys = 0;
         self.m_recommendations = 0;
         self.m_keys = 0;
@@ -278,49 +214,24 @@ impl AdvisorState {
     }
 }
 
-const BODY_AT: usize = wire::ENVELOPE_HDR + 18;
-
-fn kv_send(a: &mut AdvisorState, op: u8, body_len: usize, next: u8) -> bool {
-    a.corr = a.corr.wrapping_add(1).max(1);
-    const REQ_HEAD: usize = 18;
-    let at = wire::ENVELOPE_HDR;
-    if at + REQ_HEAD + body_len > a.env.len() {
-        return false;
-    }
-    a.env[at..at + 8].copy_from_slice(&a.corr.to_le_bytes());
-    a.env[at + 8] = PROTO_INTERNAL_JOB;
-    a.env[at + 9..at + 13].copy_from_slice(&0u32.to_le_bytes());
-    a.env[at + 13] = 0;
-    a.env[at + 14] = 0;
-    a.env[at + 15] = op;
-    a.env[at + 16..at + 18].copy_from_slice(&(body_len as u16).to_le_bytes());
-    let sent = unsafe {
-        let sys = a.syscalls;
-        !sys.is_null()
-            && write_envelope(
-                &*sys,
-                a.kv_out,
-                MSG_KV_REQUEST,
-                REQ_HEAD + body_len,
-                &mut a.env,
-            )
-    };
+/// Ask for the next page of the count.
+fn send_count(a: &mut AdvisorState, now: u64) -> bool {
+    let cursor = a.cursor;
+    let body = a.call.body_mut();
+    body[..8].copy_from_slice(&cursor.to_le_bytes());
+    body[8..10].copy_from_slice(&PAGE_LIMIT.to_le_bytes());
+    let sent = a.call.start(
+        PROTO_INTERNAL_JOB,
+        REQ_SERIALIZABLE,
+        KV_OP_SCAN,
+        10,
+        TRIES,
+        now,
+    );
     if sent {
-        a.state = next;
+        a.state = S_COUNT;
     }
     sent
-}
-
-/// SCAN body: `[cursor:u64][limit:u16]`.
-fn send_count(a: &mut AdvisorState) -> bool {
-    let cursor = a.cursor;
-    let need = 10;
-    if BODY_AT + need > a.env.len() {
-        return false;
-    }
-    a.env[BODY_AT..BODY_AT + 8].copy_from_slice(&cursor.to_le_bytes());
-    a.env[BODY_AT + 8..BODY_AT + 10].copy_from_slice(&PAGE_LIMIT.to_le_bytes());
-    kv_send(a, KV_OP_SCAN, need, S_COUNT)
 }
 
 /// Emit one recommendation as an operator-readable line. Reporting IS
@@ -385,7 +296,7 @@ fn report_verdict(a: &AdvisorState, r: Recommendation) {
     }
 }
 
-fn on_kv_response(a: &mut AdvisorState, result: u8, body: &[u8]) {
+fn on_kv_response(a: &mut AdvisorState, result: u8, body: &[u8], now: u64) {
     if a.state != S_COUNT {
         return;
     }
@@ -397,16 +308,13 @@ fn on_kv_response(a: &mut AdvisorState, result: u8, body: &[u8]) {
     let count = u16::from_le_bytes([body[8], body[9]]);
     a.counted = a.counted.saturating_add(u64::from(count));
     if a.cursor != 0 {
-        if !send_count(a) {
+        if !send_count(a, now) {
             a.state = S_IDLE;
         }
         return;
     }
 
-    // The survey is complete. Key count is measured; write rate and
-    // hot-key concentration are NOT, and are reported as unmeasured
-    // (0) rather than as zero — see the module docs.
-    // Growth since the previous survey, in keys per second. NOT a
+    // The survey is complete. Growth since the previous survey, in keys per second. NOT a
     // bound in either direction — see the module docs: one TXN write
     // can create a row and its index entries, so growth may exceed the
     // write rate. The first survey has no predecessor and therefore NO
@@ -424,61 +332,11 @@ fn on_kv_response(a: &mut AdvisorState, result: u8, body: &[u8]) {
     a.prev_counted = a.counted;
     a.prev_at_ms = a.last_poll_ms;
 
-    // The MEASURED rate, if the router has been heard from twice.
-    // Kept ALONGSIDE the growth estimate rather than replacing it: a
-    // counted rate that diverges from the growth lower bound is either
-    // overwrite traffic (expected, and exactly what growth cannot see)
-    // or a counting bug — and only having both distinguishes them.
-    let measured_rate = if a.prev_counted_at_ms == 0 || a.counted_at_ms <= a.prev_counted_at_ms {
-        None
-    } else {
-        let ms = a.counted_at_ms - a.prev_counted_at_ms;
-        let d = a.counted_writes.saturating_sub(a.prev_counted_writes);
-        Some(((d.saturating_mul(1000)) / ms).min(u64::from(u32::MAX)) as u32)
-    };
-    // Prefer the MEASUREMENT always; the derived rate is a fallback
-    // with no guaranteed direction, so it must never displace a
-    // counted one. Degrading to a blinder-but-working signal is the
-    // whole reason this dependency was allowed to live here at all.
-    let effective_rate = measured_rate.unwrap_or(write_rate);
-    // Shift the survey-spaced sample now that the rate is computed.
-    if a.counted_at_ms != 0 {
-        a.prev_counted_writes = a.counted_writes;
-        a.prev_counted_at_ms = a.counted_at_ms;
-    }
-    if let Some(m) = measured_rate {
-        let mut msg = *b"[padv] router-counted rate=00000/s (measured)";
-        write_dec(&mut msg[27..32], u64::from(m));
-        unsafe {
-            if !a.syscalls.is_null() {
-                dev_log(&*a.syscalls, 2, msg.as_ptr(), msg.len());
-            }
-        }
-    }
-
-    {
-        // Report arrival separately from value: a 0% concentration and
-        // a never-delivered metric are indistinguishable downstream,
-        // and they need opposite fixes.
-        let mut m = *b"[padv] concentration frames=0000000 pct=000";
-        write_dec(&mut m[28..35], a.hotkey_frames.min(9_999_999));
-        write_dec(&mut m[40..43], u64::from(a.busiest_percent));
-        unsafe {
-            if !a.syscalls.is_null() {
-                dev_log(&*a.syscalls, 2, m.as_ptr(), m.len());
-            }
-        }
-    }
-
     let load = RangeLoad {
         range_index: 0,
         key_count: a.counted,
-        write_rate: effective_rate,
-        // The hot-key clause, measured here: the router's
-        // Space-Saving table over its own dispatch stream. Still 0
-        // when nothing has been observed, which the contract reads as
-        // unmeasured rather than as proven-low.
-        busiest_key_percent: a.busiest_percent,
+        write_rate,
+        busiest_key_percent: 0,
         since_last_op_ms: a
             .last_poll_ms
             .saturating_sub(a.boot_ms)
@@ -515,12 +373,7 @@ fn on_kv_response(a: &mut AdvisorState, result: u8, body: &[u8]) {
     // size at which a split is warranted? Reported separately from the
     // recommendation because a forecast is not an instruction — it is
     // the lead time an operator schedules against.
-    let f = forecast_to_ceiling(
-        a.counted,
-        effective_rate,
-        policy.min_split_keys,
-        measured || measured_rate.is_some(),
-    );
+    let f = forecast_to_ceiling(a.counted, write_rate, policy.min_split_keys, measured);
     let msg: &[u8] = match f {
         Forecast::Unmeasured => b"[padv] forecast: no growth signal yet",
         Forecast::NotGrowing => b"[padv] forecast: flat; no split projected",
@@ -566,11 +419,6 @@ pub extern "C" fn module_new(
     a.kv_out = out_chan;
     unsafe {
         let sys = &*sys_ptr;
-        a.metrics_out = dev_channel_port(sys, 1, 1);
-        // Input index 1: the router's metrics port. Absent in
-        // compositions that do not wire it, which is why every use of
-        // the counted signal is conditional.
-        a.signal_in = dev_channel_port(sys, 0, 1);
         // Output index 2: the opt-in split-command port to a
         // range_supervisor. Absent unless the composition wires it, so
         // auto-execution stays off unless BOTH `auto_execute = 1` AND this
@@ -626,11 +474,9 @@ fn emit_split_command(a: &mut AdvisorState) -> bool {
     let kl = a.split_key_len as usize;
     let at = wire::ENVELOPE_HDR;
     let payload = 2 + kl;
-    if at + payload > a.env.len() {
-        return false;
-    }
-    a.env[at..at + 2].copy_from_slice(&(kl as u16).to_le_bytes());
-    a.env[at + 2..at + 2 + kl].copy_from_slice(&a.split_key[..kl]);
+    let mut env = [0u8; wire::ENVELOPE_HDR + 2 + SPLIT_KEY_MAX];
+    env[at..at + 2].copy_from_slice(&(kl as u16).to_le_bytes());
+    env[at + 2..at + 2 + kl].copy_from_slice(&a.split_key[..kl]);
     unsafe {
         let sys = a.syscalls;
         !sys.is_null()
@@ -639,7 +485,7 @@ fn emit_split_command(a: &mut AdvisorState) -> bool {
                 a.exec_out,
                 wire::MSG_PLACEMENT_SPLIT_CMD,
                 payload,
-                &mut a.env,
+                &mut env,
             )
     }
 }
@@ -662,61 +508,15 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
 
     unsafe {
         let sys = &*sys_ptr;
-        let mut env = [0u8; ENVELOPE_HDR + ENV_BUF];
-        if let Some((msg, len)) = read_envelope(&mut a.kv_inbox, sys, a.kv_in, &mut env) {
-            let payload = &env[..len];
-            if msg == MSG_KV_RESPONSE && payload.len() >= 20 {
-                let corr = u64::from_le_bytes(payload[0..8].try_into().unwrap_or([0; 8]));
-                let result = payload[9];
-                let blen = u16::from_le_bytes([payload[18], payload[19]]) as usize;
-                if corr == a.corr && payload.len() >= 20 + blen {
-                    let mut body = [0u8; ENV_BUF];
-                    body[..blen].copy_from_slice(&payload[20..20 + blen]);
-                    on_kv_response(a, result, &body[..blen]);
-                }
-            }
+        if kv_call::pump(&mut a.call, sys, a.kv_out, now) {
+            // Nobody answered: survey again at the next poll.
+            a.state = S_IDLE;
         }
-    }
-
-    // Drain whatever the router has emitted since the last step.
-    unsafe {
-        let sys = &*sys_ptr;
-        let mut frame = [0u8; TM_SCALAR_SIZE];
-        while a.signal_in >= 0 {
-            let poll = (sys.channel_poll)(a.signal_in, POLL_IN);
-            if poll <= 0 || (poll as u32) & POLL_IN == 0 {
-                break;
-            }
-            // A frame is read only once it is whole on the channel: a read
-            // of part of one would take its bytes and leave every later
-            // frame misaligned.
-            let have = (sys.channel_peek)(a.signal_in, frame.as_mut_ptr(), TM_SCALAR_SIZE);
-            if have < TM_SCALAR_SIZE as i32 {
-                break;
-            }
-            let n = (sys.channel_read)(a.signal_in, frame.as_mut_ptr(), TM_SCALAR_SIZE);
-            if (n as usize) < TM_SCALAR_SIZE {
-                break;
-            }
-            if frame[0] == TM_SIGNAL_METRIC {
-                let id = u16::from_le_bytes([frame[12], frame[13]]);
-                if id == TM_ID_RANGE0_HOTKEY {
-                    let v = u64::from_le_bytes(frame[16..24].try_into().unwrap_or([0; 8]));
-                    a.busiest_percent = v.min(100) as u8;
-                    a.hotkey_frames = a.hotkey_frames.saturating_add(1);
-                } else if id == TM_ID_RANGE0_WRITES {
-                    // Record the LATEST value only. The previous
-                    // sample is shifted at SURVEY boundaries, not
-                    // here: the router emits far faster than the
-                    // survey interval, so differencing consecutive
-                    // frames measures microseconds apart and rounds
-                    // every real rate to zero. That is exactly the
-                    // divergence-from-growth the report was built to
-                    // expose, and it showed up on the first live run.
-                    a.counted_writes =
-                        u64::from_le_bytes(frame[16..24].try_into().unwrap_or([0; 8]));
-                    a.counted_at_ms = now.max(1);
-                }
+        let mut env = [0u8; ENVELOPE_HDR + ANSWER_BUF];
+        if let Some((MSG_KV_RESPONSE, len)) = read_envelope(&mut a.kv_inbox, sys, a.kv_in, &mut env)
+        {
+            if let Some(answer) = a.call.answer(&env[..len], now) {
+                on_kv_response(a, answer.result, answer.body, now);
             }
         }
     }
@@ -725,17 +525,13 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
         a.last_poll_ms = now;
         a.cursor = 0;
         a.counted = 0;
-        let _ = send_count(a);
+        let _ = send_count(a, now);
     }
 
     a.step_ctr = a.step_ctr.wrapping_add(1);
     if a.step_ctr.is_multiple_of(5000) {
         unsafe {
-            telemetry::emit_counters(
-                &*sys_ptr,
-                a.metrics_out,
-                &[a.m_surveys, a.m_recommendations, a.m_keys],
-            );
+            telemetry::emit_counters(&*sys_ptr, &[a.m_surveys, a.m_recommendations, a.m_keys]);
         }
     }
     StepReturn::Continue

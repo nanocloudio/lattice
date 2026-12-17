@@ -5,7 +5,8 @@
 //! the participant ops:
 //!
 //! ```text
-//!   KV_OP_TXN_RECORD    write/advance the home record (the authority)
+//!   KV_OP_TXN_RECORD    write/advance the home record (the authority),
+//!                       and delete it once nothing needs it
 //!   KV_OP_TXN_PREPARE   stage this participant's writes, collect a vote
 //!   KV_OP_TXN_RESOLVE   make the staged writes real, or drop them
 //! ```
@@ -18,8 +19,9 @@
 //!   after boot. Participant ops are addressed to a NAMED partition
 //!   through `KV_OP_TARGETED`, the one door the routing map allows to
 //!   reach a chosen range, so the whole protocol is observable on a
-//!   real
-//!   graph with ordinary clients reading the result.
+//!   real graph with ordinary clients reading the result. The record goes
+//!   where its own key routes, as in the other mode: that is where a help
+//!   looks for it.
 //! - **Dynamic (`mode 2`)** — a transaction submitted at runtime by
 //!   `relational_executor` over `MSG_TXN_SUBMIT`: a `KV_OP_TXN` body the
 //!   router refused as single-range. The coordinator splits it into one
@@ -35,14 +37,38 @@
 //! re-resolves under that decision (`Coordinator::resume_decided`) instead
 //! of reporting the outcome unknown.
 //!
+//! **Identity.** A dynamic transaction's id is random: the record keyed by
+//! it outlives the coordinator, so an id used twice — by a restarted
+//! coordinator, or another node's — would find the first one's decision and
+//! report it as its own.
+//!
+//! **Lost answers.** Every request is judged by a deadline past the router's
+//! own. A record and a resolve say the same thing however often they apply,
+//! so they are sent again; a prepare that may have been delivered is not —
+//! its vote is unknown, which is not a yes, and the transaction aborts
+//! through its record.
+//!
 //! **Helping** lives in `kv_request_router` (`maybe_start_help`): a
 //! `KV_RESULT_TXN_PENDING` reply carries the txn id, and the router reads
 //! the home record and resolves the stranded intent under the decision it
-//! finds there.
+//! finds there. A transaction undecided past `txn::TXN_LIFETIME_MS` it has
+//! aborted through the record's range; a coordinator overtaken by that
+//! finds its next record write refused, and carries the abort out
+//! (`Coordinator::on_overruled`).
 //!
-//! The read timestamp comes from the declaration or the submit, never from
-//! `timestamp_allocator`; `may_commit` refuses zero, so an unleased
-//! transaction cannot commit.
+//! **Records.** A finished transaction's record is deleted as soon as its
+//! outcome is with the submitter, beside whatever transaction comes next. A
+//! record left by a coordinator that died, or whose deletion was refused, is
+//! finished by the sweep every coordinator runs ([`SWEEP_EVERY_MS`],
+//! `txn_sweep.rs`), a declared transaction's too. A declared one keeps its
+//! record, which is what stops its fixed id from running again at the next
+//! start.
+//!
+//! **Timestamps.** A transaction begins at a timestamp cut from a lease of
+//! `timestamp_allocator`, and commits there or at the highest floor a
+//! participant told it (`txn.rs`, "When a transaction commits"). Without a
+//! lease none begins: a submitted one is refused after [`LEASE_WAIT_MS`],
+//! a declared one waits.
 
 #![no_std]
 #![allow(
@@ -70,6 +96,14 @@ pub mod wire;
 #[path = "../../common/txn_coordinator.rs"]
 pub mod coord;
 
+#[path = "../../common/txn_sweep.rs"]
+pub mod sweep;
+
+use coord::txn::mvcc::{
+    decode_grant, LeaseRequest, LEASE_GRANT_WIRE_LEN, LEASE_REQUEST_WIRE_LEN, MSG_TS_LEASE_GRANT,
+    MSG_TS_LEASE_REQUEST,
+};
+
 #[path = "../../common/telemetry.rs"]
 pub mod telemetry;
 
@@ -78,13 +112,15 @@ pub mod envelope;
 use envelope::{read_envelope, Inbox, ENVELOPE_HDR};
 
 use coord::{Coordinator, Participant, Phase, Step, TransactionRecord, TxnOutcome, TxnStatus};
+use sweep::Sweeper;
 use types::{
     KV_OP_PUT, KV_OP_TARGETED, KV_OP_TXN_PREPARE, KV_OP_TXN_RECORD, KV_OP_TXN_RESOLVE,
     KV_RESULT_CAS_FAILED, KV_RESULT_INTEGER, KV_RESULT_OK, PROTO_INTERNAL_LIFECYCLE,
 };
 use wire::{
-    MSG_KV_REQUEST, MSG_KV_RESPONSE, MSG_TXN_SUBMIT, MSG_TXN_SUBMIT_RESULT, TXN_SUBMIT_ABORTED,
-    TXN_SUBMIT_COMMITTED, TXN_SUBMIT_ERROR,
+    MSG_KV_REQUEST, MSG_KV_RESPONSE, MSG_TXN_SUBMIT, MSG_TXN_SUBMIT_RESULT, TXN_SUBMIT_COMMITTED,
+    TXN_SUBMIT_CONFLICT, TXN_SUBMIT_KEY_EXISTS, TXN_SUBMIT_REFUSED, TXN_SUBMIT_UNKNOWN,
+    TXN_SUBMIT_UNSUPPORTED,
 };
 
 /// Bound on a declared key or value. Small on purpose: this declares a
@@ -97,10 +133,56 @@ const OPERAND_MAX: usize = 64;
 const PARTICIPANTS: usize = 2;
 
 const ENV_BUF: usize = 1024;
+/// A `MSG_KV_RESPONSE`'s fixed head: `[corr:8][conn:1][result:1][rev:8]
+/// [body_len:2]`.
+const RESP_HEAD: usize = 20;
+/// Holds the longest response whole: its body, and the metadata the router
+/// appends to some.
+const RX_BUF: usize = ENVELOPE_HDR + RESP_HEAD + sweep::PAGE_MAX + 64;
+/// Bytes of a response body this module reads, the sweep's walk apart.
+const ANSWER_MAX: usize = types::TXN_RECORD_ANSWER_LEN;
+/// Where a `KV_OP_TXN_RECORD` answer has the commit timestamp, and
+/// `opened_at`.
+const COMMIT_TS_AT: usize = 9;
+const OPENED_AT: usize = 17;
 /// Offset in `env` where a KV request body is staged.
 const BODY_AT: usize = wire::ENVELOPE_HDR + 18;
 /// Inner-body staging area (after the 3-byte TARGETED wrapper).
 const INNER_AT: usize = BODY_AT + 3;
+
+/// How long one request may go unanswered: past the router's longest
+/// deadline (12 s for a replicated write), which answers every request it
+/// takes, so this ends only a wait for an answer that was lost.
+const ATTEMPT_TIMEOUT_MS: u64 = 15_000;
+/// How long a transaction may go without a decision before it aborts. A
+/// participant whose partition has no leader is asked again until then.
+const DECISION_TIMEOUT_MS: u64 = 30_000;
+/// The pause before a refused or unsent request goes again.
+const RETRY_PAUSE_MS: u64 = 50;
+
+/// Who the timestamp leases are issued to. Any identity but the workers'
+/// (`auto_grant_to`), whose grants go through the log instead of to the
+/// asker.
+const LEASE_REQUESTER: u32 = u32::from_le_bytes(*b"TXNC");
+/// Timestamps asked for at once: one transaction takes one.
+const LEASE_SIZE: u32 = 1024;
+/// The next lease is asked for with fewer than this left.
+const LEASE_LOW: u64 = 64;
+/// The pause before an unanswered or refused lease request goes again.
+const LEASE_RETRY_MS: u64 = 1_000;
+/// The pause between two passes of the sweep over the transaction records.
+const SWEEP_EVERY_MS: u64 = 10_000;
+/// The pause after a pass that deleted some: it may have stepped over others.
+const SWEEP_AGAIN_MS: u64 = 1_000;
+/// Finished transactions whose records wait to be deleted. One takes a single
+/// write, its transaction at least five, so more than one or two wait only
+/// while the home range refuses them; past this the sweep finds them.
+const SETTLE_MAX: usize = 8;
+
+/// How long a submitted transaction waits for a timestamp before it is
+/// refused: past the allocator's own start on a fresh graph, and short
+/// enough that its submitter still waits.
+const LEASE_WAIT_MS: u64 = 5_000;
 
 // ── Module state ──────────────────────────────────────────────────────
 
@@ -108,21 +190,22 @@ const S_IDLE: u8 = 0;
 const S_WAIT_DELAY: u8 = 1;
 const S_RUNNING: u8 = 2;
 const S_DONE: u8 = 3;
+/// The transaction is set up, and has no timestamp yet.
+const S_WAIT_LEASE: u8 = 4;
 
 #[repr(C)]
 struct CoordState {
     syscalls: *const SyscallTable,
     kv_in: i32,
     kv_out: i32,
-    metrics_out: i32,
     /// `kv_in`'s envelope reading (`common/envelope.rs`).
     kv_inbox: Inbox,
 
     // ── Declaration ──────────────────────────────────────────────────
     mode: u8,
     start_delay_ms: u32,
+    /// Low half of the declared transaction's id.
     txn_id_lo: u64,
-    read_timestamp: u64,
     partition: [u16; PARTICIPANTS],
     key_hex: [[u8; OPERAND_MAX * 2]; PARTICIPANTS],
     key_hex_len: [u16; PARTICIPANTS],
@@ -134,6 +217,20 @@ struct CoordState {
     key_len: [u16; PARTICIPANTS],
     val: [[u8; OPERAND_MAX]; PARTICIPANTS],
     val_len: [u16; PARTICIPANTS],
+    /// How many participants the transaction has.
+    parts: usize,
+
+    // ── The timestamp lease ──────────────────────────────────────────
+    lease_in: i32,
+    lease_out: i32,
+    /// `lease_in`'s envelope reading (`common/envelope.rs`).
+    lease_inbox: Inbox,
+    /// What is left of it.
+    ts_next: u64,
+    ts_end: u64,
+    /// The last request's corr, and when it went (0: none has).
+    lease_corr: u64,
+    lease_asked_ms: u64,
 
     // ── Dynamic mode (mode 2): cross-range txns submitted at runtime by
     //    relational_executor over `submit_in`, answered on `result_out` ──
@@ -141,17 +238,17 @@ struct CoordState {
     /// `submit_in`'s envelope reading (`common/envelope.rs`).
     submit_inbox: Inbox,
     result_out: i32,
-    /// True while a dynamic transaction is in flight, so its terminal
-    /// outcome is reported back to the submitter exactly once.
+    /// A dynamic transaction is in flight, or its outcome is not yet with
+    /// the submitter.
     dyn_active: bool,
-    dyn_reported: bool,
+    /// The outcome to report, until `result_out` takes it.
+    dyn_outcome: Option<u8>,
+    /// Why the transaction will not commit, when something stopped it: what
+    /// its submitter hears unless it committed after all.
+    stopped_by: Option<u8>,
     dyn_client_corr: u64,
     dyn_proto: u8,
     dyn_conn: u8,
-    /// Monotonic id source for dynamic transactions (the config `txn_id`
-    /// is a single declared transaction; dynamic ones need distinct ids).
-    dyn_seq: u64,
-
     // ── Runtime ──────────────────────────────────────────────────────
     machine: Coordinator,
     state: u8,
@@ -160,12 +257,41 @@ struct CoordState {
     /// carries the row's absence comparison (INSERT semantics).
     dynamic: bool,
     boot_ms: u64,
+    txn_id: u128,
+    /// The outstanding request's corr. Every attempt has its own, so an
+    /// answer to one given up on is not taken for its successor's.
     corr: u64,
+    /// The last corr given to any request.
+    last_corr: u64,
     /// What the outstanding request was, so the reply can be
     /// interpreted. `Step::Wait` = nothing outstanding.
     inflight: Step,
+    /// When the outstanding request was sent.
+    sent_ms: u64,
+    /// When the transaction began.
+    begun_ms: u64,
+    /// A `Committed` was sent whose answer never came: it may have been
+    /// admitted.
+    commit_lost: bool,
+    /// No request goes before this.
+    retry_at_ms: u64,
     step_ctr: u32,
     env: [u8; ENV_BUF],
+
+    // ── Upkeep of the records, beside the transaction ────────────────
+    sweeper: Sweeper,
+    /// When the next pass begins.
+    sweep_at_ms: u64,
+    /// Finished transactions to settle, oldest first.
+    settle: [Finished; SETTLE_MAX],
+    settle_n: usize,
+    /// The upkeep's one outstanding request: its corr (0: none), when it was
+    /// sent, and whether it settles `settle[0]` or is the sweeper's.
+    upkeep_corr: u64,
+    upkeep_sent_ms: u64,
+    upkeep_settles: bool,
+    /// One response from `kv_in`: the longest is a page of the sweep's walk.
+    rx: [u8; RX_BUF],
 
     // Telemetry: phase, commits, aborts, refusals.
     m_phase: u64,
@@ -174,27 +300,43 @@ struct CoordState {
     m_errors: u64,
 }
 
+/// A transaction whose record is to be deleted
+/// (`TransactionRecord::settled`).
+#[derive(Clone, Copy)]
+struct Finished {
+    txn_id: u128,
+    home: [u8; 16],
+    epoch: u32,
+    opened_at: u64,
+}
+
 impl CoordState {
     fn init(&mut self, sys: *const SyscallTable) {
         self.syscalls = sys;
         self.kv_in = -1;
         self.kv_out = -1;
-        self.metrics_out = -1;
         self.kv_inbox = Inbox::new();
         self.submit_in = -1;
         self.submit_inbox = Inbox::new();
         self.result_out = -1;
         self.dyn_active = false;
-        self.dyn_reported = false;
+        self.dyn_outcome = None;
+        self.stopped_by = None;
+        self.parts = PARTICIPANTS;
+        self.lease_in = -1;
+        self.lease_out = -1;
+        self.lease_inbox = Inbox::new();
+        self.ts_next = 0;
+        self.ts_end = 0;
+        self.lease_corr = 0;
+        self.lease_asked_ms = 0;
         self.dyn_client_corr = 0;
         self.dyn_proto = 0;
         self.dyn_conn = 0;
-        self.dyn_seq = 0;
         self.dynamic = false;
         self.mode = 0;
         self.start_delay_ms = 3_000;
         self.txn_id_lo = 0;
-        self.read_timestamp = 0;
         self.partition = [0, 1];
         self.key_hex_len = [0; PARTICIPANTS];
         self.val_hex_len = [0; PARTICIPANTS];
@@ -202,8 +344,20 @@ impl CoordState {
         self.val_len = [0; PARTICIPANTS];
         self.state = S_IDLE;
         self.boot_ms = 0;
+        self.txn_id = 0;
         self.corr = 0;
+        self.last_corr = 0;
         self.inflight = Step::Wait;
+        self.sent_ms = 0;
+        self.begun_ms = 0;
+        self.commit_lost = false;
+        self.sweeper.init();
+        self.sweep_at_ms = 0;
+        self.settle_n = 0;
+        self.upkeep_corr = 0;
+        self.upkeep_sent_ms = 0;
+        self.upkeep_settles = false;
+        self.retry_at_ms = 0;
         self.step_ctr = 0;
         self.m_phase = 0;
         self.m_committed = 0;
@@ -229,12 +383,6 @@ fluxor_rt::define_params! {
     // so a declared transaction is recognisable in a record dump. Zero
     // is refused at init, because a zero id is not a transaction.
     3, txn_id, u32, 0 => |s, d, len| { s.txn_id_lo = p_u32(d, len, 0, 0) as u64; };
-
-    // Read timestamp. `may_commit` refuses zero, so a config that
-    // omits this cannot commit — deliberately, since an unleased
-    // timestamp breaks serializability in a way no later check catches.
-    4, read_timestamp, u32, 0
-        => |s, d, len| { s.read_timestamp = p_u32(d, len, 0, 0) as u64; };
 
     5, partition_a, u16, 0 => |s, d, len| { s.partition[0] = p_u16(d, len, 0, 0); };
     6, partition_b, u16, 1 => |s, d, len| { s.partition[1] = p_u16(d, len, 0, 1); };
@@ -287,10 +435,13 @@ fn hex_decode(src: &[u8], out: &mut [u8]) -> Option<usize> {
     Some(src.len() / 2)
 }
 
-/// The declared transaction id. The high half is a fixed marker so a
-/// declared transaction is recognisable in a record dump.
-fn txn_id(s: &CoordState) -> u128 {
-    (0x4C41_5454_4943_4500u128 << 64) | s.txn_id_lo as u128
+/// Draw `N` random bytes. `None` where the platform has none to give.
+fn random<const N: usize>(s: &CoordState) -> Option<[u8; N]> {
+    let mut out = [0u8; N];
+    // SAFETY: `syscalls` is non-null (checked at init and each step), and
+    // `out` is writable for its length.
+    let n = unsafe { dev_csprng_fill(&*s.syscalls, out.as_mut_ptr(), N) };
+    (n >= 0).then_some(out)
 }
 
 /// A participant's range id. Derived from the partition rather than
@@ -303,6 +454,96 @@ fn range_id(partition: u16) -> [u8; 16] {
     id
 }
 
+// ── The timestamp lease ───────────────────────────────────────────────
+
+/// Take what the allocator answered, and ask for the next lease when this
+/// one runs low. A refusal is asked again at the same pace as a lost
+/// request; an idle coordinator asks for nothing.
+fn pump_lease(s: &mut CoordState, now: u64) {
+    let left = s.ts_end.saturating_sub(s.ts_next);
+    let mut frame = [0u8; ENVELOPE_HDR + LEASE_GRANT_WIRE_LEN];
+    // SAFETY: `syscalls` is non-null (checked each step), and `frame` is
+    // writable for its length.
+    let got = unsafe { read_envelope(&mut s.lease_inbox, &*s.syscalls, s.lease_in, &mut frame) };
+    if left >= LEASE_LOW {
+        return;
+    }
+    if let Some((MSG_TS_LEASE_GRANT, len)) = got {
+        // Only forward: a late answer to a request sent twice is a lease
+        // like the other, and one from before this boot may be used up.
+        let grant = frame.get(..len).and_then(decode_grant);
+        if let Some((corr, lease)) = grant {
+            if s.lease_corr.wrapping_sub(corr) < u64::from(LEASE_SIZE)
+                && lease.issued_to == LEASE_REQUESTER
+                && lease.is_well_formed()
+                && lease.interval_start >= s.ts_end
+            {
+                // Zero says "no timestamp".
+                s.ts_next = lease.interval_start.max(1);
+                s.ts_end = lease.interval_end;
+                return;
+            }
+        }
+    }
+    if s.lease_asked_ms != 0 && now.saturating_sub(s.lease_asked_ms) < LEASE_RETRY_MS {
+        return;
+    }
+    s.lease_corr = s.lease_corr.wrapping_add(1);
+    s.lease_asked_ms = now.max(1);
+    let ask = LeaseRequest {
+        corr_id: s.lease_corr,
+        requester: LEASE_REQUESTER,
+        size: LEASE_SIZE,
+    };
+    let mut frame = [0u8; ENVELOPE_HDR + LEASE_REQUEST_WIRE_LEN];
+    if ask.encode(&mut frame[ENVELOPE_HDR..]).is_some() {
+        // A request the channel has no room for goes with the next pause.
+        // SAFETY: `syscalls` as above; the port is checked at init.
+        let _ = unsafe {
+            write_envelope(
+                &*s.syscalls,
+                s.lease_out,
+                MSG_TS_LEASE_REQUEST,
+                LEASE_REQUEST_WIRE_LEN,
+                &mut frame,
+            )
+        };
+    }
+}
+
+/// Cut one timestamp from the lease.
+fn take_timestamp(s: &mut CoordState) -> Option<u64> {
+    if s.ts_next >= s.ts_end {
+        return None;
+    }
+    let ts = s.ts_next;
+    s.ts_next += 1;
+    Some(ts)
+}
+
+/// Begin the transaction set up in `s` at `ts`.
+fn begin_txn(s: &mut CoordState, ts: u64) -> Option<()> {
+    let mut record = TransactionRecord::begin(s.txn_id, home_range(s), ts, 0, 1, 0, 0).ok()?;
+    record.keep = !s.dynamic;
+    for (key, len) in s.key.iter().zip(s.key_len).take(s.parts) {
+        record.add_key(key.get(..usize::from(len))?).ok()?;
+    }
+    let mut participants = [Participant {
+        range_id: [0; 16],
+        generation: 1,
+        prepared: false,
+    }; PARTICIPANTS];
+    let participants = participants.get_mut(..s.parts)?;
+    for (part, partition) in participants.iter_mut().zip(s.partition) {
+        part.range_id = range_id(partition);
+    }
+    s.machine = Coordinator::begin(record, participants).ok()?;
+    s.commit_lost = false;
+    s.inflight = Step::Wait;
+    s.retry_at_ms = 0;
+    Some(())
+}
+
 /// The home range: participant 0's. The record lives there and it is
 /// the only authority on the outcome.
 fn home_range(s: &CoordState) -> [u8; 16] {
@@ -311,11 +552,17 @@ fn home_range(s: &CoordState) -> [u8; 16] {
 
 // ── KV request plumbing ───────────────────────────────────────────────
 
+/// A corr no request of this coordinator has had.
+fn next_corr(s: &mut CoordState) -> u64 {
+    s.last_corr = s.last_corr.wrapping_add(1).max(1);
+    s.last_corr
+}
+
 /// Send one TARGETED KV request with `inner_len` bytes staged at
 /// `INNER_AT`. False on a full channel — retried next step.
 fn kv_send_targeted(s: &mut CoordState, partition: u16, inner_op: u8, inner_len: usize) -> bool {
-    s.corr = s.corr.wrapping_add(1).max(1);
-    let corr = s.corr;
+    let corr = next_corr(s);
+    s.corr = corr;
     const REQ_HEAD: usize = 18;
     let body_len = 3 + inner_len;
     let at = wire::ENVELOPE_HDR;
@@ -351,8 +598,13 @@ fn kv_send_targeted(s: &mut CoordState, partition: u16, inner_op: u8, inner_len:
 /// holds no map. The staged content is shifted down over the 3-byte
 /// TARGETED slot (`INNER_AT` = `BODY_AT + 3`) the helpers leave room for.
 fn kv_send_plain(s: &mut CoordState, inner_op: u8, inner_len: usize) -> bool {
-    s.corr = s.corr.wrapping_add(1).max(1);
-    let corr = s.corr;
+    let corr = next_corr(s);
+    s.corr = corr;
+    kv_send_as(s, corr, inner_op, inner_len)
+}
+
+/// [`kv_send_plain`] under `corr`.
+fn kv_send_as(s: &mut CoordState, corr: u64, inner_op: u8, inner_len: usize) -> bool {
     const REQ_HEAD: usize = 18;
     let at = wire::ENVELOPE_HDR;
     if at + REQ_HEAD + inner_len > s.env.len() {
@@ -384,21 +636,12 @@ fn kv_send_plain(s: &mut CoordState, inner_op: u8, inner_len: usize) -> bool {
 fn send_record(s: &mut CoordState, status: TxnStatus) -> bool {
     let mut rec = s.machine.record;
     rec.status = status;
-    let mut buf = [0u8; 256];
-    let Some(n) = rec.encode(&mut buf) else {
+    let Some(n) = s.env.get_mut(INNER_AT..).and_then(|b| rec.encode(b)) else {
         return false;
     };
-    if INNER_AT + n > s.env.len() {
-        return false;
-    }
-    s.env[INNER_AT..INNER_AT + n].copy_from_slice(&buf[..n]);
-    if s.dynamic {
-        // The router routes a record by `[KS_TXN_RECORD || txn_id]`, so a
-        // plain send lands it on the right range with no map.
-        kv_send_plain(s, KV_OP_TXN_RECORD, n)
-    } else {
-        kv_send_targeted(s, s.partition[0], KV_OP_TXN_RECORD, n)
-    }
+    // Routed by its own key, `[KS_TXN_RECORD || txn_id]`, a declared
+    // transaction's too: whoever has to ask for the record finds it there.
+    kv_send_plain(s, KV_OP_TXN_RECORD, n)
 }
 
 /// Stage + send `KV_OP_TXN_PREPARE` to participant `i`.
@@ -420,7 +663,7 @@ fn send_prepare(s: &mut CoordState, i: usize) -> bool {
     if INNER_AT + need > s.env.len() {
         return false;
     }
-    let id = txn_id(s);
+    let id = s.txn_id;
     let home = home_range(s);
     let ts = s.machine.record.provisional_commit_timestamp;
     let epoch = s.machine.record.epoch;
@@ -494,7 +737,7 @@ fn send_resolve(s: &mut CoordState, i: usize, committed: bool) -> bool {
     if INNER_AT + need > s.env.len() {
         return false;
     }
-    let id = txn_id(s);
+    let id = s.txn_id;
     let home = home_range(s);
     let epoch = s.machine.record.epoch;
     let commit_ts = s.machine.record.provisional_commit_timestamp;
@@ -534,24 +777,24 @@ fn take_u16(b: &[u8], p: &mut usize) -> Option<u16> {
 
 /// Begin a dynamic (mode 2) cross-range transaction from a
 /// `MSG_TXN_SUBMIT` payload. Splits the forwarded `KV_OP_TXN` body into
-/// one participant per PUT (INSERT shape: `cmp_count == then_count`),
-/// builds the machine, and enters `S_RUNNING`. On any malformed or
-/// out-of-scope input it reports `TXN_SUBMIT_ERROR` and stays idle rather
-/// than staging half a transaction.
-fn start_dynamic_txn(s: &mut CoordState, payload: &[u8]) {
-    // Header: [client_corr:8][proto:1][conn:1][read_ts:8][body_len:2].
-    if payload.len() < 20 {
+/// one participant per PUT (INSERT shape: `cmp_count == then_count`), and
+/// waits for a timestamp to begin at. Any malformed or out-of-scope input it
+/// declines rather than staging half a transaction.
+fn start_dynamic_txn(s: &mut CoordState, payload: &[u8], now: u64) {
+    // Header: [client_corr:8][proto:1][conn:1][body_len:2].
+    const HEAD: usize = 12;
+    if payload.len() < HEAD {
         return;
     }
     s.dyn_client_corr = u64::from_le_bytes(payload[0..8].try_into().unwrap_or([0; 8]));
     s.dyn_proto = payload[8];
     s.dyn_conn = payload[9];
-    let read_ts = u64::from_le_bytes(payload[10..18].try_into().unwrap_or([0; 8]));
-    let body_len = u16::from_le_bytes(payload[18..20].try_into().unwrap_or([0; 2])) as usize;
-    s.dyn_reported = false;
+    let body_len = usize::from(u16::from_le_bytes([payload[10], payload[11]]));
+    s.dyn_active = true;
+    s.stopped_by = None;
 
     let ok = (|| -> Option<()> {
-        let body = payload.get(20..20 + body_len)?;
+        let body = payload.get(HEAD..HEAD + body_len)?;
         let mut p = 0usize;
         let cmp_count = take_u16(body, &mut p)? as usize;
         // Skip the comparisons: [op:1][klen:2][key][witness:8]. The
@@ -598,72 +841,110 @@ fn start_dynamic_txn(s: &mut CoordState, payload: &[u8]) {
             s.partition[i] = i as u16;
             p = put_end; // past flags+expiry, whatever their exact width
         }
-        // A fresh id per dynamic transaction.
-        s.dyn_seq = s.dyn_seq.wrapping_add(1);
-        s.txn_id_lo = 0x1000_0000_0000_0000u64.wrapping_add(s.dyn_seq);
-        let n = then_count;
-        let record =
-            TransactionRecord::begin(txn_id(s), home_range(s), read_ts, 0, 1, 0, 0).ok()?;
-        let mut participants = [Participant {
-            range_id: [0; 16],
-            generation: 1,
-            prepared: false,
-        }; PARTICIPANTS];
-        for (i, part) in participants.iter_mut().enumerate().take(n) {
-            part.range_id = range_id(s.partition[i]);
-        }
-        let machine = Coordinator::begin(record, &participants[..n]).ok()?;
-        s.machine = machine;
+        s.parts = then_count;
         Some(())
     })();
 
-    if ok.is_some() {
-        s.dynamic = true;
-        s.dyn_active = true;
-        s.inflight = Step::Wait;
-        s.state = S_RUNNING;
-    } else {
-        // Malformed / out of scope: answer once, stay idle.
-        s.dyn_active = true; // so report runs, then clears it
-        report_dynamic_error(s);
+    if ok.is_none() {
+        s.dyn_outcome = Some(TXN_SUBMIT_UNSUPPORTED);
+        return;
     }
-}
-
-/// Report a dynamic transaction's terminal outcome to the submitter and
-/// return to idle for the next one.
-fn report_dynamic_result(s: &mut CoordState) {
-    let outcome = match s.machine.outcome() {
-        Some(TxnOutcome::Committed) => TXN_SUBMIT_COMMITTED,
-        Some(TxnOutcome::Aborted) => TXN_SUBMIT_ABORTED,
-        _ => TXN_SUBMIT_ERROR,
+    // A fresh id per dynamic transaction.
+    let Some(id) = random(s) else {
+        s.dyn_outcome = Some(TXN_SUBMIT_REFUSED);
+        return;
     };
-    emit_dynamic_result(s, outcome);
+    s.txn_id = u128::from_le_bytes(id);
+    s.dynamic = true;
+    s.begun_ms = now;
+    s.state = S_WAIT_LEASE;
 }
 
-/// Report an immediate error (bad submit) without running a machine.
-fn report_dynamic_error(s: &mut CoordState) {
-    emit_dynamic_result(s, TXN_SUBMIT_ERROR);
-}
-
-fn emit_dynamic_result(s: &mut CoordState, outcome: u8) {
-    let at = wire::ENVELOPE_HDR;
-    if at + 11 <= s.env.len() {
-        s.env[at..at + 8].copy_from_slice(&s.dyn_client_corr.to_le_bytes());
-        s.env[at + 8] = s.dyn_proto;
-        s.env[at + 9] = s.dyn_conn;
-        s.env[at + 10] = outcome;
-        // SAFETY: `syscalls` non-null (checked each step).
-        unsafe {
-            let sys = s.syscalls;
-            if !sys.is_null() {
-                write_envelope(&*sys, s.result_out, MSG_TXN_SUBMIT_RESULT, 11, &mut s.env);
-            }
-        }
+/// The outcome a finished dynamic transaction's submitter hears.
+fn submit_outcome(s: &CoordState) -> u8 {
+    match s.machine.outcome() {
+        Some(TxnOutcome::Committed) => TXN_SUBMIT_COMMITTED,
+        Some(TxnOutcome::Aborted) => s.stopped_by.unwrap_or(TXN_SUBMIT_REFUSED),
+        _ => s.stopped_by.unwrap_or(TXN_SUBMIT_UNKNOWN),
     }
-    s.dyn_reported = true;
-    s.dyn_active = false;
-    s.dynamic = false;
-    s.state = S_IDLE;
+}
+
+/// The transaction will not commit, for `reason`. The first one stands: what
+/// follows it is the abort.
+fn stop_by(s: &mut CoordState, reason: u8) {
+    s.stopped_by.get_or_insert(reason);
+}
+
+/// Tell the submitter `outcome`, and go back to idle for the next one once
+/// the channel has taken it.
+fn report_dynamic(s: &mut CoordState, outcome: u8) {
+    let at = wire::ENVELOPE_HDR;
+    s.env[at..at + 8].copy_from_slice(&s.dyn_client_corr.to_le_bytes());
+    s.env[at + 8] = s.dyn_proto;
+    s.env[at + 9] = s.dyn_conn;
+    s.env[at + 10] = outcome;
+    // SAFETY: `syscalls` non-null (checked each step).
+    let sent = unsafe {
+        write_envelope(
+            &*s.syscalls,
+            s.result_out,
+            MSG_TXN_SUBMIT_RESULT,
+            11,
+            &mut s.env,
+        )
+    };
+    if sent {
+        s.dyn_outcome = None;
+        s.dyn_active = false;
+        s.dynamic = false;
+        s.state = S_IDLE;
+    }
+}
+
+/// Give up waiting for what will not come: an answer past its deadline, or
+/// a decision past the transaction's.
+fn check_deadlines(s: &mut CoordState, now: u64) {
+    if s.inflight != Step::Wait && now.saturating_sub(s.sent_ms) >= ATTEMPT_TIMEOUT_MS {
+        s.m_errors += 1;
+        on_unanswered(s);
+    }
+    if s.inflight == Step::Wait
+        && matches!(
+            s.machine.phase(),
+            Phase::OpeningRecord | Phase::Preparing | Phase::Staging
+        )
+        && now.saturating_sub(s.begun_ms) >= DECISION_TIMEOUT_MS
+    {
+        stop_by(s, TXN_SUBMIT_REFUSED);
+        s.machine.on_deadline();
+    }
+}
+
+/// The outstanding request may or may not have been applied. A record or a
+/// resolve goes again; a prepare's vote is unknown, so the transaction
+/// aborts. Sent again instead, the prepare could stage its writes after the
+/// abort that followed the first had cleared them.
+fn on_unanswered(s: &mut CoordState) {
+    match core::mem::replace(&mut s.inflight, Step::Wait) {
+        Step::Prepare(_) => {
+            stop_by(s, TXN_SUBMIT_REFUSED);
+            s.machine.on_prepare_lost();
+        }
+        Step::Resolve { index, .. } => s.machine.on_send_lost(index),
+        Step::WriteRecord(TxnStatus::Committed) => s.commit_lost = true,
+        _ => {}
+    }
+}
+
+/// Whether a refusal says the op was not applied and may be if sent again.
+fn may_retry(result: u8) -> bool {
+    matches!(
+        result,
+        types::KV_RESULT_NO_LEADER
+            | types::KV_RESULT_QUOTA
+            | types::KV_RESULT_DIRTY_EPOCH
+            | types::KV_RESULT_LIN_BOUND
+    )
 }
 
 /// Issue whatever the machine asks for next, one request at a time.
@@ -673,8 +954,8 @@ fn emit_dynamic_result(s: &mut CoordState, outcome: u8) {
 /// latency-critical, while a pipeline would need per-correlation
 /// demultiplexing that buys nothing here and is somewhere else to get
 /// the mapping from reply to participant wrong.
-fn pump(s: &mut CoordState) {
-    if s.inflight != Step::Wait {
+fn pump(s: &mut CoordState, now: u64) {
+    if s.inflight != Step::Wait || now < s.retry_at_ms {
         return;
     }
     let step = s.machine.step();
@@ -720,11 +1001,23 @@ fn pump(s: &mut CoordState) {
                 _ => s.m_errors += 1,
             }
             s.m_phase = 9;
+            // Its record goes once the outcome is told: `pump_upkeep` runs
+            // after that, and a full list leaves it to the sweep.
+            if let (Some(r), Some(slot)) = (s.machine.settled(), s.settle.get_mut(s.settle_n)) {
+                *slot = Finished {
+                    txn_id: r.transaction_id,
+                    home: r.home_range_id,
+                    epoch: r.epoch,
+                    opened_at: r.opened_at,
+                };
+                s.settle_n += 1;
+            }
             return;
         }
     };
     if sent {
         s.inflight = step;
+        s.sent_ms = now;
     } else {
         // Channel full, or the request would not fit. Release the
         // machine's claim so the same step is re-issued next tick
@@ -736,71 +1029,187 @@ fn pump(s: &mut CoordState) {
             _ => {}
         }
         s.m_errors += 1;
+        s.retry_at_ms = now + RETRY_PAUSE_MS;
     }
 }
 
-/// Interpret a reply to the outstanding request. `record_status` is the
-/// first response-body byte — meaningful only on a refused record write,
-/// where the store returns the EXISTING record's status.
-fn on_kv_response(s: &mut CoordState, result: u8, record_status: u8) {
-    let step = s.inflight;
-    s.inflight = Step::Wait;
+/// The oldest finished transaction's record has been asked to go: done, or
+/// refused and left to the sweep.
+fn settled_oldest(s: &mut CoordState) {
+    s.settle.copy_within(1.., 0);
+    s.settle_n = s.settle_n.saturating_sub(1);
+}
+
+/// Delete the records of finished transactions, this coordinator's first and
+/// then what the sweep finds: one request at a time, beside the transaction's
+/// own.
+fn pump_upkeep(s: &mut CoordState, now: u64) {
+    if s.upkeep_corr != 0 {
+        if now.saturating_sub(s.upkeep_sent_ms) < ATTEMPT_TIMEOUT_MS {
+            return;
+        }
+        s.upkeep_corr = 0;
+        if s.upkeep_settles {
+            settled_oldest(s);
+        } else {
+            s.sweeper.on_unanswered();
+            rest_after_pass(s, now);
+        }
+    }
+    let out = s.env.get_mut(INNER_AT..).unwrap_or(&mut []);
+    let request = match s.settle.first().filter(|_| s.settle_n > 0) {
+        Some(f) => TransactionRecord::settled(f.txn_id, f.home, f.epoch, f.opened_at)
+            .encode(out)
+            .map(|n| (KV_OP_TXN_RECORD, n)),
+        None => {
+            if s.sweeper.at_rest() {
+                if now < s.sweep_at_ms {
+                    return;
+                }
+                s.sweeper.begin();
+            }
+            s.sweeper.request(out)
+        }
+    };
+    let settles = s.settle_n > 0;
+    let Some((op, n)) = request else {
+        return;
+    };
+    let corr = next_corr(s);
+    // With no room on the channel it goes with a later step.
+    if kv_send_as(s, corr, op, n) {
+        s.upkeep_corr = corr;
+        s.upkeep_sent_ms = now;
+        s.upkeep_settles = settles;
+    }
+}
+
+/// The sweeper has heard about its last request: if that was the pass's last,
+/// the next begins after a pause.
+fn rest_after_pass(s: &mut CoordState, now: u64) {
+    if s.sweeper.at_rest() {
+        s.sweep_at_ms = now.saturating_add(if s.sweeper.deleted() {
+            SWEEP_AGAIN_MS
+        } else {
+            SWEEP_EVERY_MS
+        });
+    }
+}
+
+/// Interpret a reply to the outstanding request. Its body is a prepare's
+/// floor, or what the record is that refused a record write.
+fn on_kv_response(s: &mut CoordState, result: u8, body: &[u8], now: u64) {
+    let word = |at: usize| Some(u64::from_le_bytes(*body.get(at..)?.first_chunk()?));
+    if result == types::KV_RESULT_OUTCOME_UNKNOWN {
+        s.m_errors += 1;
+        s.retry_at_ms = now + RETRY_PAUSE_MS;
+        on_unanswered(s);
+        return;
+    }
+    let step = core::mem::replace(&mut s.inflight, Step::Wait);
     match step {
         Step::WriteRecord(status) => {
             if result == KV_RESULT_OK {
+                if let (TxnStatus::Pending, Some(at)) = (status, word(OPENED_AT)) {
+                    s.machine.on_opened(at);
+                }
                 s.machine.on_record_acked(status);
                 s.m_phase = match status {
                     TxnStatus::Pending => 1,
                     TxnStatus::Staging => 2,
                     TxnStatus::Committed => 3,
-                    TxnStatus::Aborted => 4,
+                    TxnStatus::Aborted | TxnStatus::Settled => 4,
                 };
             } else if result == KV_RESULT_CAS_FAILED {
-                // The lattice refused the status move: another authority
-                // already advanced this record. If THIS write was the
-                // reopening `Pending` (a restart) and the record is
-                // already DECIDED, the authority is a previous incarnation
-                // of THIS coordinator — resume resolution under the
-                // decision it durably made rather than concluding the
-                // outcome is unknown (the intents would otherwise wait for
-                // a router helper). Any other case is a genuine
-                // not-the-authority: stand down.
-                let resumed = if status == TxnStatus::Pending {
-                    match TxnStatus::from_u8(record_status) {
-                        Some(TxnStatus::Committed) => {
-                            s.machine.resume_decided(true);
-                            s.m_phase = 3;
-                            true
+                // The status move was refused: the record is decided. Found by
+                // the reopening `Pending` of a declared transaction, the
+                // decision is a previous incarnation's of THIS coordinator;
+                // by any later write, the abort of one taken for dead. Both
+                // are carried out. That one may have been finished too, its
+                // record deleted (`txn.rs`, "When a record goes"): no record,
+                // or one opened since, means aborted to a coordinator that
+                // never sent a `Committed`, and nothing to one that did and
+                // heard no answer. Anything else is another's record: stand
+                // down.
+                let status_now = body.first().copied().unwrap_or(0);
+                let decided = match TxnStatus::from_u8(status_now) {
+                    Some(TxnStatus::Committed) if word(COMMIT_TS_AT).is_some() => Some(true),
+                    Some(TxnStatus::Aborted) => Some(false),
+                    _ if status != TxnStatus::Pending && !s.commit_lost => Some(false),
+                    _ => None,
+                };
+                let resumed = match decided {
+                    Some(_) if status == TxnStatus::Pending && s.dynamic => false,
+                    Some(committed) => {
+                        let commit_ts = word(COMMIT_TS_AT).unwrap_or(0);
+                        s.machine.on_opened(word(OPENED_AT).unwrap_or(0));
+                        if status == TxnStatus::Pending {
+                            s.machine.resume_decided(committed, commit_ts);
+                        } else {
+                            s.machine.on_overruled(committed, commit_ts);
+                            stop_by(s, TXN_SUBMIT_REFUSED);
                         }
-                        Some(TxnStatus::Aborted) => {
-                            s.machine.resume_decided(false);
-                            s.m_phase = 4;
-                            true
-                        }
-                        _ => false,
+                        s.m_phase = if committed { 3 } else { 4 };
+                        true
                     }
-                } else {
-                    false
+                    None => false,
                 };
                 if !resumed {
+                    if status == TxnStatus::Pending {
+                        // Nothing is staged behind a record never opened.
+                        stop_by(s, TXN_SUBMIT_REFUSED);
+                    } else {
+                        s.stopped_by = None;
+                    }
                     s.machine.on_record_refused();
                     s.m_errors += 1;
                 }
             } else {
+                // Written again after a pause — except an opening record
+                // refused for good, behind which nothing is staged.
                 s.m_errors += 1;
+                s.retry_at_ms = now + RETRY_PAUSE_MS;
+                if status == TxnStatus::Pending
+                    && !may_retry(result)
+                    && result != types::KV_RESULT_INTERNAL
+                {
+                    stop_by(s, TXN_SUBMIT_REFUSED);
+                    s.machine.on_record_refused();
+                }
             }
         }
         Step::Prepare(i) => {
-            // OK = prepared. CAS_FAILED = a comparison failed or
-            // another transaction holds an intent: a vote to abort,
-            // not a transport error. Anything else is a fault, and a
-            // fault is not a yes.
+            // OK = prepared. CAS_FAILED = a comparison failed: a vote to
+            // abort, not a transport error. A refusal that applied nothing
+            // is asked again — but not TXN_PENDING, another transaction's
+            // intent: two that each wait for the other's would both wait
+            // out their deadlines. Anything else is a fault, and a fault is
+            // not a yes.
             match result {
-                KV_RESULT_OK => s.machine.on_prepare_reply(i, true),
-                KV_RESULT_CAS_FAILED => s.machine.on_prepare_reply(i, false),
+                KV_RESULT_OK if word(0).is_some() => {
+                    s.machine.commit_no_earlier_than(word(0).unwrap_or(0));
+                    s.machine.on_prepare_reply(i, true);
+                }
+                KV_RESULT_CAS_FAILED => {
+                    stop_by(s, TXN_SUBMIT_KEY_EXISTS);
+                    s.machine.on_prepare_reply(i, false);
+                }
+                _ if may_retry(result) => {
+                    s.m_errors += 1;
+                    s.retry_at_ms = now + RETRY_PAUSE_MS;
+                    s.machine.on_send_lost(i);
+                }
                 _ => {
                     s.m_errors += 1;
-                    s.machine.on_send_lost(i);
+                    let reason = match result {
+                        types::KV_RESULT_TXN_PENDING => TXN_SUBMIT_CONFLICT,
+                        types::KV_RESULT_UNSUPPORTED | types::KV_RESULT_TOO_LARGE => {
+                            TXN_SUBMIT_UNSUPPORTED
+                        }
+                        _ => TXN_SUBMIT_REFUSED,
+                    };
+                    stop_by(s, reason);
+                    s.machine.on_deadline();
                 }
             }
         }
@@ -812,6 +1221,7 @@ fn on_kv_response(s: &mut CoordState, result: u8, record_status: u8) {
                 // unresolved intent outlives its decision and blocks
                 // every reader of that key.
                 s.m_errors += 1;
+                s.retry_at_ms = now + RETRY_PAUSE_MS;
                 s.machine.on_send_lost(index);
             }
         }
@@ -851,14 +1261,25 @@ pub extern "C" fn module_new(
     }
     s.kv_in = in_chan;
     s.kv_out = out_chan;
-    // SAFETY: sys_ptr non-null, checked above.
-    unsafe {
-        s.metrics_out = dev_channel_port(&*sys_ptr, 1, 1);
+    // A restarted coordinator must not take an answer to its predecessor's
+    // request for its own. Without randomness only a declared transaction
+    // runs, once per boot.
+    if let Some(r) = random(s) {
+        s.last_corr = u64::from_le_bytes(r);
+        s.lease_corr = s.last_corr;
     }
 
     if s.mode == 0 {
         s.state = S_IDLE;
         return 0;
+    }
+    // SAFETY: sys_ptr non-null, checked above.
+    unsafe {
+        s.lease_in = dev_channel_port(&*sys_ptr, 0, 2);
+        s.lease_out = dev_channel_port(&*sys_ptr, 1, 1);
+    }
+    if s.lease_in < 0 || s.lease_out < 0 {
+        return -1;
     }
     if s.mode == 2 {
         // Dynamic cross-range transactions from relational_executor. No
@@ -878,11 +1299,8 @@ pub extern "C" fn module_new(
     if s.mode != 1 {
         return -1;
     }
-    // A zero id is not a transaction, and a zero read timestamp is an
-    // unleased one. Refuse at boot rather than stage intents for a
-    // transaction that `may_commit` will refuse at the last moment,
-    // when they are already in the store.
-    if s.txn_id_lo == 0 || s.read_timestamp == 0 {
+    // A zero id is not a transaction.
+    if s.txn_id_lo == 0 {
         return -1;
     }
     if s.partition[0] == s.partition[1] {
@@ -891,6 +1309,9 @@ pub extern "C" fn module_new(
         // atomic without any of this.
         return -1;
     }
+    // The high half is a fixed marker, so a declared transaction is
+    // recognisable in a record dump.
+    s.txn_id = (0x4C41_5454_4943_4500u128 << 64) | u128::from(s.txn_id_lo);
     for i in 0..PARTICIPANTS {
         let (khl, vhl) = (s.key_hex_len[i], s.val_hex_len[i]);
         if khl == 0 || vhl == 0 || khl == u16::MAX || vhl == u16::MAX {
@@ -915,27 +1336,6 @@ pub extern "C" fn module_new(
         s.val_len[i] = vn as u16;
     }
 
-    let Ok(record) =
-        TransactionRecord::begin(txn_id(s), home_range(s), s.read_timestamp, 0, 1, 0, 0)
-    else {
-        return -1;
-    };
-    let participants = [
-        Participant {
-            range_id: range_id(s.partition[0]),
-            generation: 1,
-            prepared: false,
-        },
-        Participant {
-            range_id: range_id(s.partition[1]),
-            generation: 1,
-            prepared: false,
-        },
-    ];
-    let Ok(machine) = Coordinator::begin(record, &participants) else {
-        return -1;
-    };
-    s.machine = machine;
     s.state = S_WAIT_DELAY;
     0
 }
@@ -956,16 +1356,15 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
     let now = unsafe { dev_millis(&*sys_ptr) };
     if s.boot_ms == 0 {
         s.boot_ms = now.max(1);
+        s.sweep_at_ms = now.saturating_add(SWEEP_EVERY_MS);
     }
 
     // Drain one KV response per step (single in-flight correlation).
     // SAFETY: sys_ptr non-null; `env` is module-owned storage.
     unsafe {
         let sys = &*sys_ptr;
-        let mut env = [0u8; ENVELOPE_HDR + ENV_BUF];
-        if let Some((msg, len)) = read_envelope(&mut s.kv_inbox, sys, s.kv_in, &mut env) {
-            let payload = &env[..len];
-            // MSG_KV_RESPONSE head: [corr:8][conn:1][result:1][rev:8][blen:2]
+        if let Some((msg, len)) = read_envelope(&mut s.kv_inbox, sys, s.kv_in, &mut s.rx) {
+            let payload = s.rx.get(..len).unwrap_or(&[]);
             // Log EVERY envelope, matched or not. "No reply arrived" and
             // "a reply arrived that we discarded" are different bugs and
             // look identical from the machine's side.
@@ -978,7 +1377,7 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
             m[23] = b'0' + ((pl / 100) % 10) as u8;
             m[24] = b'0' + ((pl / 10) % 10) as u8;
             m[25] = b'0' + (pl % 10) as u8;
-            if payload.len() >= 20 {
+            if payload.len() >= RESP_HEAD {
                 let r = payload[9];
                 m[31] = b'0' + (r / 100) % 10;
                 m[32] = b'0' + (r / 10) % 10;
@@ -987,17 +1386,35 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
                 m[40] = if corr == s.corr { b'1' } else { b'0' };
             }
             dev_log(sys, 2, m.as_ptr(), m.len());
-            if msg == MSG_KV_RESPONSE && payload.len() >= 20 {
+            if msg == MSG_KV_RESPONSE && payload.len() >= RESP_HEAD {
                 let corr = u64::from_le_bytes(payload[0..8].try_into().unwrap_or([0; 8]));
+                let result = payload[9];
+                let blen = usize::from(u16::from_le_bytes([payload[18], payload[19]]));
+                let body = payload.get(RESP_HEAD..RESP_HEAD + blen).unwrap_or(&[]);
                 if corr == s.corr {
-                    // First response-body byte, if any: on a refused
-                    // record write it carries the existing record's
-                    // status, which the RESUME path reads.
-                    let body_first = payload.get(20).copied().unwrap_or(0);
-                    on_kv_response(s, payload[9], body_first);
+                    let mut answer = [0u8; ANSWER_MAX];
+                    let n = body.len().min(ANSWER_MAX);
+                    answer[..n].copy_from_slice(&body[..n]);
+                    on_kv_response(s, result, &answer[..n], now);
+                } else if corr == s.upkeep_corr && s.upkeep_corr != 0 {
+                    s.upkeep_corr = 0;
+                    if s.upkeep_settles {
+                        settled_oldest(s);
+                    } else {
+                        if result == types::KV_RESULT_OUTCOME_UNKNOWN {
+                            s.sweeper.on_unanswered();
+                        } else {
+                            s.sweeper.on_answer(result, body);
+                        }
+                        rest_after_pass(s, now);
+                    }
                 }
             }
         }
+    }
+
+    if s.mode != 0 {
+        pump_lease(s, now);
     }
 
     // Dynamic mode: accept one submitted cross-range transaction when
@@ -1012,7 +1429,7 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
             {
                 let payload = &env[..len];
                 if msg == MSG_TXN_SUBMIT {
-                    start_dynamic_txn(s, payload);
+                    start_dynamic_txn(s, payload, now);
                 }
             }
         }
@@ -1021,21 +1438,40 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
     match s.state {
         S_WAIT_DELAY => {
             if now.wrapping_sub(s.boot_ms) >= s.start_delay_ms as u64 {
-                s.state = S_RUNNING;
+                s.state = S_WAIT_LEASE;
+            }
+        }
+        S_WAIT_LEASE => {
+            if let Some(ts) = take_timestamp(s) {
+                if begin_txn(s, ts).is_some() {
+                    s.begun_ms = now;
+                    s.state = S_RUNNING;
+                } else {
+                    s.m_errors += 1;
+                    s.state = S_DONE;
+                    s.dyn_outcome = s.dynamic.then_some(TXN_SUBMIT_REFUSED);
+                }
+            } else if s.dynamic && now.saturating_sub(s.begun_ms) >= LEASE_WAIT_MS {
+                s.m_errors += 1;
+                s.state = S_DONE;
+                s.dyn_outcome = Some(TXN_SUBMIT_REFUSED);
             }
         }
         S_RUNNING => {
-            pump(s);
-            if s.machine.phase() == Phase::Done {
-                pump(s);
-            }
-            // Dynamic transactions report their terminal outcome to the
-            // submitter once, then return to idle for the next one.
-            if s.dynamic && s.machine.phase() == Phase::Done && !s.dyn_reported {
-                report_dynamic_result(s);
+            check_deadlines(s, now);
+            pump(s, now);
+            if s.state == S_DONE && s.dynamic {
+                s.dyn_outcome = Some(submit_outcome(s));
             }
         }
         _ => {}
+    }
+
+    if let Some(outcome) = s.dyn_outcome {
+        report_dynamic(s, outcome);
+    }
+    if s.mode != 0 {
+        pump_upkeep(s, now);
     }
 
     s.step_ctr = s.step_ctr.wrapping_add(1);
@@ -1044,7 +1480,6 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
         unsafe {
             telemetry::emit_counters(
                 &*sys_ptr,
-                s.metrics_out,
                 &[s.m_phase, s.m_committed, s.m_aborted, s.m_errors],
             );
         }

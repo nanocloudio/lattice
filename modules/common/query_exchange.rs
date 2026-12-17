@@ -236,6 +236,11 @@ impl<const SLOTS: usize, const TARGET: usize, const BODY: usize, const QUEUE: us
     /// body. Reading stops otherwise, which is the backpressure the
     /// requester sees. While draining, reading goes on only to finish the
     /// bodies already arriving, so each of those requests is answered.
+    ///
+    /// An answer that has spent its credit is read for whatever the slots
+    /// hold: the CREDIT (or the ABORT) that lets it end is in the same
+    /// channel, and no slot frees before it ends. A new request met on the
+    /// way to it finds no slot and is answered `BUSY`.
     pub fn can_take(&self) -> bool {
         let room = self.len + self.requests.live() + OWED_PER_READ + LINK_RESERVE <= QUEUE;
         let slot = if self.draining {
@@ -243,7 +248,13 @@ impl<const SLOTS: usize, const TARGET: usize, const BODY: usize, const QUEUE: us
         } else {
             self.requests.live() < SLOTS || self.collecting()
         };
-        !self.discarding && room && slot
+        !self.discarding && room && (slot || self.starved())
+    }
+
+    /// An answer is part-way and can write nothing more until it is granted
+    /// credit.
+    fn starved(&self) -> bool {
+        self.answer.live && self.answer.head_sent && self.answer.credit == 0
     }
 
     /// Whether request records are being read and dropped: a `DOWN` is owed

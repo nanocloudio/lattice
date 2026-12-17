@@ -67,14 +67,17 @@ pub mod mongo;
 #[path = "../../common/telemetry.rs"]
 pub mod telemetry;
 
+#[path = "../../common/conn_close.rs"]
+pub mod conn_close;
+use conn_close::{peer_finished, send_close, OwedClose};
 #[path = "../../common/envelope.rs"]
 pub mod envelope;
 use envelope::{read_envelope, Inbox, ENVELOPE_HDR};
 
 use abi::contracts::net::net_proto::{
-    conn_id, CMD_BIND as NET_CMD_BIND, CMD_CLOSE as NET_CMD_CLOSE, CMD_SEND as NET_CMD_SEND,
-    CONN_ID_LEN, MSG_ACCEPTED as NET_MSG_ACCEPTED, MSG_BOUND as NET_MSG_BOUND,
-    MSG_CLOSED as NET_MSG_CLOSED, MSG_DATA as NET_MSG_DATA, MSG_ERROR as NET_MSG_ERROR,
+    conn_id, CMD_BIND as NET_CMD_BIND, CMD_SEND as NET_CMD_SEND, CONN_ID_LEN,
+    MSG_ACCEPTED as NET_MSG_ACCEPTED, MSG_BOUND as NET_MSG_BOUND, MSG_CLOSED as NET_MSG_CLOSED,
+    MSG_DATA as NET_MSG_DATA, MSG_ERROR as NET_MSG_ERROR,
 };
 use mongo::codec;
 use mongo::codec::mongo_core::{bson, bson_bool, bson_close, bson_i32, bson_open, bson_str};
@@ -140,6 +143,9 @@ const CMD_TIMEOUT_MS: u64 = 12_000;
 #[repr(C)]
 struct Slot {
     conn_id: u16,
+    /// The peer has finished sending. What it asked for is answered, then
+    /// the connection is closed.
+    peer_done: bool,
     state: u8,
     recv: [u8; RECV_BUF],
     recv_len: usize,
@@ -151,6 +157,7 @@ impl Slot {
     const fn free() -> Self {
         Slot {
             conn_id: SLOT_FREE,
+            peer_done: false,
             state: S_READY,
             recv: [0; RECV_BUF],
             recv_len: 0,
@@ -190,9 +197,11 @@ struct AnchorState {
     net_out: i32,
     exec_in: i32,
     exec_out: i32,
-    metrics_out: i32,
     /// Each input's envelope reading (`common/envelope.rs`).
     net_inbox: Inbox,
+    /// A connection's close the network channel had no room for; nothing
+    /// more is read from the network until it has gone.
+    owed: OwedClose,
     exec_inbox: Inbox,
 
     listen_port: u16,
@@ -403,9 +412,11 @@ fn req_begin(anchor: &mut AnchorState, op: u8, flags: u8) -> usize {
     r[0..8].copy_from_slice(&corr.to_le_bytes());
     r[8] = DIALECT_MONGO;
     r[9..13].copy_from_slice(&0u32.to_le_bytes());
-    r[13] = slot;
-    r[14] = op;
-    r[15] = flags;
+    // Answers are matched by `corr`, which no two requests share, so the
+    // connection is stated for the executor's sake alone.
+    r[REQUEST_CONN_AT..REQUEST_OP_AT].copy_from_slice(&u32::from(slot).to_le_bytes());
+    r[REQUEST_OP_AT] = op;
+    r[REQUEST_FLAGS_AT] = flags;
     DOC_REQUEST_HEAD
 }
 
@@ -569,6 +580,10 @@ fn begin_command(anchor: &mut AnchorState, idx: usize, request_id: i32, body: &[
         b"listindexes" => cmd_collection(anchor, body, OP_COLL_GET, D_LIST_INDEXES),
         b"dropindexes" => cmd_drop_indexes(anchor, body),
         b"listcollections" => {
+            let mut filter = [0u8; codec::MAX_BSON];
+            if let Err(r) = collection_filter(body, &mut filter) {
+                return reply_refusal(anchor, r);
+            }
             let at = req_begin(anchor, OP_COLL_LIST, 0);
             req_send(anchor, at, D_LIST_COLLECTIONS);
         }
@@ -1641,13 +1656,65 @@ fn next_drop_index(anchor: &mut AnchorState) {
     req_send(anchor, at, D_DROP_INDEX);
 }
 
+/// `listCollections`' `filter` as a canonical one: its length in `out`, 0
+/// without one.
+fn collection_filter(cmd: &[u8], out: &mut [u8]) -> Result<usize, Refusal> {
+    match mongo::find(cmd, b"filter")? {
+        Some((bson::DOC, f)) => mongo::translate_filter(f, out),
+        None => Ok(0),
+        Some(_) => Err(Refusal {
+            code: mongo::CODE_FAILED_TO_PARSE,
+            msg: mongo::msg_malformed(),
+        }),
+    }
+}
+
+/// Whether the filter `listCollections` gave takes the collection `name`.
+fn lists(filter: &[u8], name: &[u8]) -> bool {
+    if filter.is_empty() {
+        return true;
+    }
+    let mut tree = [0u8; NAME_MAX + 64];
+    let mut w = Writer::new(&mut tree);
+    let built = (|| {
+        w.begin_object()?;
+        w.key(b"name")?;
+        w.string(name)?;
+        w.key(b"type")?;
+        w.string(b"collection")?;
+        w.end()?;
+        w.finish()
+    })();
+    let (Ok(n), Some(f)) = (built, Filter::decode(filter)) else {
+        return false;
+    };
+    mongo::doc_exec::doc_ops::matches(f, Value::trusted(&tree[..n]))
+}
+
 fn answer_collections(anchor: &mut AnchorState, r: &DocResponse<'_>) {
     if r.outcome != OUT_OK {
         return reply_refusal(anchor, mongo::outcome_refusal(r.outcome));
     }
+    // The answer has one batch and no cursor: a catalog past it must not
+    // pass for a whole one.
+    if r.flags & RFLAG_MORE != 0 {
+        return reply_error(
+            anchor,
+            mongo::CODE_BSON_TOO_LARGE,
+            b"lattice: more collections than one listCollections answer holds",
+        );
+    }
+    let mut filter = [0u8; codec::MAX_BSON];
+    let fl = match collection_filter(&anchor.cmd[..anchor.cmd_len as usize], &mut filter) {
+        Ok(n) => n,
+        Err(r) => return reply_refusal(anchor, r),
+    };
     let built = (|| {
         let mut fr = codec::FindReply::new(&mut anchor.reply, false)?;
         for d in r.descriptors() {
+            if !lists(&filter[..fl], d.name()) {
+                continue;
+            }
             fr.push_with(|out, pos| {
                 let e = bson_open(out, pos)?;
                 bson_str(out, pos, b"name", d.name())?;
@@ -1705,6 +1772,13 @@ fn drain_slot(anchor: &mut AnchorState, idx: usize) {
     }
 }
 
+/// Give connection `id` back to the transport.
+unsafe fn release(anchor: &mut AnchorState, id: u16) {
+    if let Some(sys) = anchor.syscalls.as_ref() {
+        anchor.owed.close(sys, anchor.net_out, id);
+    }
+}
+
 unsafe fn dispatch_net(anchor: &mut AnchorState, msg_type: u8, payload: &[u8]) {
     match msg_type {
         NET_MSG_BOUND => {
@@ -1729,12 +1803,7 @@ unsafe fn dispatch_net(anchor: &mut AnchorState, msg_type: u8, payload: &[u8]) {
             if payload.len() >= CONN_ID_LEN {
                 let new_id = conn_id(payload);
                 if anchor.alloc_slot(new_id).is_none() {
-                    let _ = net_send(
-                        anchor,
-                        NET_CMD_CLOSE,
-                        new_id,
-                        &[abi::contracts::net::net_proto::CLOSE_ORDERLY],
-                    );
+                    release(anchor, new_id);
                 }
             }
         }
@@ -1757,10 +1826,17 @@ unsafe fn dispatch_net(anchor: &mut AnchorState, msg_type: u8, payload: &[u8]) {
             }
         }
         NET_MSG_CLOSED | NET_MSG_ERROR => {
+            // Both are broadcast, so they also name connections other
+            // modules own. React only to ours.
             if payload.len() >= CONN_ID_LEN {
                 let conn_id = conn_id(payload);
                 if let Some(idx) = anchor.find_slot(conn_id) {
+                    if msg_type == NET_MSG_CLOSED && peer_finished(payload) {
+                        anchor.slots[idx].peer_done = true;
+                        return;
+                    }
                     anchor.free_slot(idx);
+                    release(anchor, conn_id);
                 }
             }
         }
@@ -1795,6 +1871,7 @@ pub extern "C" fn module_new(
     // The state arrives zeroed; set what is not zero.
     anchor.syscalls = sys_ptr;
     anchor.net_inbox = Inbox::new();
+    anchor.owed = OwedClose::new();
     anchor.exec_inbox = Inbox::new();
     anchor.listen_port = DEFAULT_LISTEN_PORT;
     anchor.phase = PHASE_INIT;
@@ -1810,15 +1887,13 @@ pub extern "C" fn module_new(
     if !params.is_null() && params_len >= 4 {
         unsafe { parse_tlv(anchor, params, params_len) };
     }
-    // inputs: net_in[0], exec_in[1]; outputs: net_out[0], exec_out[1],
-    // metrics[2].
+    // inputs: net_in[0], exec_in[1]; outputs: net_out[0], exec_out[1].
     anchor.net_in = in_chan;
     anchor.net_out = out_chan;
     unsafe {
         let sys = &*sys_ptr;
         anchor.exec_in = dev_channel_port(sys, 0, 1);
         anchor.exec_out = dev_channel_port(sys, 1, 1);
-        anchor.metrics_out = dev_channel_port(sys, 1, 2);
         // ObjectIds carry five process-random bytes.
         let _ = dev_csprng_fill(sys, anchor.oid_random.as_mut_ptr(), 5);
         let mut c = [0u8; 4];
@@ -1848,6 +1923,9 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
     unsafe {
         let sys = &*sys_ptr;
         for _ in 0..8 {
+            if !anchor.owed.settled(sys, anchor.net_out) {
+                break;
+            }
             let mut env = [0u8; ENVELOPE_HDR + RECV_BUF + 16];
             let Some((msg, len)) =
                 read_envelope(&mut anchor.net_inbox, sys, anchor.net_in, &mut env)
@@ -1881,22 +1959,21 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
         if anchor.slots[idx].conn_id == SLOT_FREE {
             continue;
         }
-        if anchor.slots[idx].state == S_CLOSING {
-            let conn = anchor.slots[idx].conn_id;
-            let _ = unsafe {
-                net_send(
-                    anchor,
-                    NET_CMD_CLOSE,
-                    conn,
-                    &[abi::contracts::net::net_proto::CLOSE_ORDERLY],
-                )
-            };
-            anchor.free_slot(idx);
-            continue;
+        if anchor.slots[idx].state != S_CLOSING {
+            flush_slot(anchor, idx);
+            if anchor.slots[idx].state == S_READY && anchor.slots[idx].recv_len > 0 {
+                drain_slot(anchor, idx);
+            }
         }
-        flush_slot(anchor, idx);
-        if anchor.slots[idx].state == S_READY && anchor.slots[idx].recv_len > 0 {
-            drain_slot(anchor, idx);
+        // A peer that has finished sending is closed once it has its
+        // answers: whatever is still unparsed is not a whole message.
+        let s = &anchor.slots[idx];
+        let answered = s.peer_done && s.state == S_READY && s.send_len == 0;
+        if s.state == S_CLOSING || answered {
+            // The slot remembers the close until it is sent.
+            if unsafe { send_close(&*sys_ptr, anchor.net_out, s.conn_id) } {
+                anchor.free_slot(idx);
+            }
         }
     }
     anchor.step_ctr = anchor.step_ctr.wrapping_add(1);
@@ -1904,7 +1981,6 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
         unsafe {
             telemetry::emit_counters(
                 &*sys_ptr,
-                anchor.metrics_out,
                 &[
                     anchor.m_sessions,
                     anchor.m_commands,

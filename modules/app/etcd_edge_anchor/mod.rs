@@ -75,23 +75,29 @@ pub mod telemetry;
 #[path = "../../common/session_anchor.rs"]
 pub mod session_anchor;
 
+#[path = "../../common/conn_close.rs"]
+pub mod conn_close;
+#[path = "../../common/h2_flow.rs"]
+pub mod h2_flow;
+
 #[path = "../../common/envelope.rs"]
 pub mod envelope;
 use envelope::{read_envelope, Inbox, ENVELOPE_HDR};
 
 use etcd_codec::{
     build_grpc_trailers_block, build_lease_grant_response, build_lease_keepalive_response,
-    build_lease_revoke_response, build_range_response, build_response_headers_block,
-    build_watch_response_header_full, preface_matches, DeleteRangeRequest, FrameHeader, FrameType,
-    GrpcMessageHeader, HpackDecoder, LeaseGrantRequest, LeaseKeepAliveRequest, LeaseRevokeRequest,
-    LeaseTimeToLiveRequest, PutRequest, RangeRequest, SettingsIter, WatchEventKind, WatchOp,
-    WatchRequest, ERROR_PROTOCOL_ERROR, FLAG_ACK, FLAG_END_HEADERS, FLAG_END_STREAM,
+    build_range_response, build_response_headers_block, build_watch_response_header_full,
+    preface_matches, DeleteRangeRequest, FrameHeader, FrameType, GrpcMessageHeader, HpackDecoder,
+    LeaseGrantRequest, LeaseKeepAliveRequest, LeaseRevokeRequest, LeaseTimeToLiveRequest,
+    PutRequest, RangeRequest, SettingsIter, WatchEventKind, WatchOp, WatchRequest,
+    ERROR_PROTOCOL_ERROR, ERROR_REFUSED_STREAM, FLAG_ACK, FLAG_END_HEADERS, FLAG_END_STREAM,
     FRAME_HEADER_LEN, GRPC_FRAME_HEADER_LEN, GRPC_STATUS_COMPACTED, GRPC_STATUS_UNIMPLEMENTED,
     HTTP2_PREFACE_LEN,
 };
+use h2_flow::SendFlow;
 use session_anchor::session_core::session_ctrl as sc;
 use session_anchor::session_core::{anchor_id as make_anchor_id, CLASS_LEASE, CLASS_WATCH};
-use session_anchor::{SessionAnchor, Target};
+use session_anchor::{AnchorAction, AttachError, SessionAnchor, Target};
 use types::{KV_OP_COMPACT, KV_OP_HASH_KV, KV_OP_LEASE_KEYS, KV_OP_LEASE_REVOKE};
 use types::{
     KV_OP_DELETE, KV_OP_DELETE_META, KV_OP_GET, KV_OP_GET_AT, KV_OP_PUT, KV_OP_RANGE_META,
@@ -205,15 +211,25 @@ const AUTH_PROBE_MS: u64 = 1000;
 /// long before the fence is asked for again.
 const FENCE_RETRY_MS: u64 = 10_000;
 
+/// A stream whose answer comes later. Slots and stream ids are used again,
+/// so the connection is named too: an answer late for one client never
+/// reaches the next.
+#[derive(Clone, Copy)]
+#[repr(C)]
+struct StreamRef {
+    slot: usize,
+    strm: usize,
+    stream_id: u32,
+    conn: u32,
+}
+
 /// The one auth change in flight: its stream, and the records its Txn
 /// writes, applied to the cache once it commits
 /// (`[kind:u8 1 put / 0 delete][klen:u8][key][vlen:u16][value]` each).
 #[repr(C)]
 struct AuthJob {
     active: bool,
-    slot: usize,
-    strm: usize,
-    stream_id: u32,
+    at: StreamRef,
     corr: u64,
     len: usize,
     changes: [u8; AUTH_CHANGES_MAX],
@@ -235,9 +251,7 @@ struct SnapState {
     waiting: bool,
     /// The store holds keys past the page in hand.
     more: bool,
-    slot: usize,
-    strm: usize,
-    stream_id: u32,
+    at: StreamRef,
     /// The revision every page is read at (0 until the first answers).
     rev: u64,
     /// Where the next page starts: the last key sent, then a 0 byte.
@@ -265,18 +279,45 @@ const LOAD_LEASES: u8 = 1;
 
 /// A grant's record is being written (`body_buf[8]`).
 const GRANT_PERSISTING: u8 = 3;
-/// A revoke's record is being deleted, its keys gone (`body_buf[8]`).
-const REVOKE_RECORD: u8 = 4;
 
-/// Ended leases whose keys wait to be deleted.
+/// Ended leases whose keys and record the store has yet to delete.
 const LEASE_END_QUEUE: usize = 32;
+/// A deletion the store refused is asked for again after this long.
+const LEASE_END_RETRY_MS: u64 = 200;
+/// A lease op its manager has not answered in this long will not be: the
+/// answer was lost, or the op was with the session that carried it.
+const LEASE_ANSWER_MS: u64 = 10_000;
+
+/// A lease that ended (revoked or expired), on its way out of the store.
+/// Both deletions are repeated until the store says they are done: a
+/// key left attached to a lease that no longer exists would never go.
+#[derive(Clone, Copy)]
+struct LeaseEnd {
+    /// 0: free.
+    id: u64,
+    /// Its keys are gone; its record is next.
+    keys_gone: bool,
+    /// The deletion in flight (0: none).
+    corr: u64,
+    /// When it is sent, or — its answer lost — sent again.
+    at_ms: u64,
+}
+
+impl LeaseEnd {
+    const FREE: LeaseEnd = LeaseEnd {
+        id: 0,
+        keys_gone: false,
+        corr: 0,
+        at_ms: 0,
+    };
+}
 
 // ── NET protocol constants (foundation/ip Stream Surface v1) ──────────
 
 use abi::contracts::net::net_proto::{
-    conn_id, CMD_BIND as NET_CMD_BIND, CMD_CLOSE as NET_CMD_CLOSE, CMD_SEND as NET_CMD_SEND,
-    CONN_ID_LEN, MSG_ACCEPTED as NET_MSG_ACCEPTED, MSG_BOUND as NET_MSG_BOUND,
-    MSG_CLOSED as NET_MSG_CLOSED, MSG_DATA as NET_MSG_DATA, MSG_ERROR as NET_MSG_ERROR,
+    conn_id, CMD_BIND as NET_CMD_BIND, CMD_SEND as NET_CMD_SEND, CONN_ID_LEN,
+    MSG_ACCEPTED as NET_MSG_ACCEPTED, MSG_BOUND as NET_MSG_BOUND, MSG_CLOSED as NET_MSG_CLOSED,
+    MSG_DATA as NET_MSG_DATA, MSG_ERROR as NET_MSG_ERROR,
 };
 
 // ── Capacities ────────────────────────────────────────────────────────
@@ -304,6 +345,10 @@ const RECV_BUF_SIZE: usize = 20489;
 /// largest response (`RESP_OUT_MAX`) with room for the watch events and
 /// acks queued beside it. Flushed to the network in NET-frame chunks.
 const SEND_BUF_SIZE: usize = 32768;
+/// What responses leave free of the send buffer, for the frames that are
+/// never refused: settings and ping acks, window updates, and the error that
+/// answers a response with no room.
+const SEND_RESERVE: usize = 1024;
 
 /// Per-stream request body buffer: an etcd request as large as the point
 /// edges take (a Put of a `kv_large::VALUE_MAX` value under a 256-byte
@@ -469,20 +514,21 @@ struct StreamSlot {
     headers_done: bool,
     /// corr_id of the inflight KV envelope. 0 = none.
     pending_corr: u64,
-    /// lease_id of the inflight Lease envelope (LeaseGrant/LeaseRevoke).
-    /// 0 = no lease op outstanding. Disjoint from `pending_corr` —
-    /// at most one of the two is non-zero per stream.
+    /// The lease whose manager's answer the stream waits for; for a
+    /// LeaseRevoke, the ended lease whose keys are being deleted. 0 = none.
+    /// At most one of this and `pending_corr` is non-zero.
     pending_lease_id: u64,
+    /// Since when it waits.
+    lease_since_ms: u64,
     /// For the bidirectional Watch stream: its watches. A client
     /// multiplexes several on one stream (etcd's clients do), each
     /// known to the registry by the anchor's session id (`app`, which
     /// `MSG_WATCH_FRAME` routes by) and to the client by its own id.
     watches: [WatchEnt; WATCHES_PER_STREAM],
-    /// Whether the initial response HEADERS frame has been sent. Set
-    /// on the first WatchResponse so subsequent events skip HEADERS.
-    /// Unary RPCs leave this false (write_response_frames sends
-    /// HEADERS itself per request).
+    /// Whether the response HEADERS frame has been sent: once a stream.
     response_headers_sent: bool,
+    /// DATA taken since the peer was last given window for the stream.
+    recv_credit: u32,
     /// The request's `token` metadata (0 = none, `TOKEN_BAD` = one that
     /// cannot be ours).
     token: [u8; TOKEN_MAX],
@@ -507,8 +553,10 @@ impl StreamSlot {
             headers_done: false,
             pending_corr: 0,
             pending_lease_id: 0,
+            lease_since_ms: 0,
             watches: [WatchEnt::FREE; WATCHES_PER_STREAM],
             response_headers_sent: false,
+            recv_credit: 0,
             token: [0; TOKEN_MAX],
             token_len: 0,
             body_buf: [0; STREAM_BODY_MAX],
@@ -528,11 +576,30 @@ impl StreamSlot {
         self.pending_lease_id = 0;
         self.watches = [WatchEnt::FREE; WATCHES_PER_STREAM];
         self.response_headers_sent = false;
+        self.recv_credit = 0;
         self.token_len = 0;
         self.body_len = 0;
         self.kept_len = 0;
         self.lg_retry = false;
         self.deferred = false;
+    }
+
+    /// A streaming call: its messages are served as they come, not once
+    /// the client has finished sending.
+    fn streams(&self) -> bool {
+        matches!(self.method, GrpcMethod::Watch | GrpcMethod::LeaseKeepAlive)
+    }
+
+    /// A client that has finished sending still waits for this stream. A
+    /// watch is answered only by what has yet to happen: it waits for no
+    /// more once its connection is half closed.
+    fn awaits_answer(&self) -> bool {
+        self.stream_id != STREAM_FREE
+            && match self.method {
+                GrpcMethod::Watch => false,
+                GrpcMethod::LeaseKeepAlive => self.pending_lease_id != 0,
+                _ => self.end_stream_seen,
+            }
     }
 }
 
@@ -541,7 +608,11 @@ struct Slot {
     conn_id: u16,
     phase: SlotPhase,
     preface_seen: bool,
-    settings_sent: bool,
+    /// The peer has finished sending: what it waits for is answered, then
+    /// the connection closes.
+    peer_done: bool,
+    /// Counts the connections served: which one holds the slot.
+    conn: u32,
 
     /// Highest stream id we've seen (per RFC 7540, ids on a
     /// connection must monotonically increase). Used for GOAWAY's
@@ -551,8 +622,14 @@ struct Slot {
     recv_buf: [u8; RECV_BUF_SIZE],
     recv_len: usize,
 
+    /// Frames on their way out: `send_ready` bytes the peer's windows have
+    /// let go, then those still held (`h2_flow`).
     send_buf: [u8; SEND_BUF_SIZE],
+    send_ready: usize,
     send_len: usize,
+    flow: SendFlow<MAX_STREAMS_PER_CONN>,
+    /// DATA taken since the peer was last given window for the connection.
+    recv_credit: u32,
 
     streams: [StreamSlot; MAX_STREAMS_PER_CONN],
 }
@@ -563,22 +640,29 @@ impl Slot {
             conn_id: SLOT_FREE,
             phase: SlotPhase::Open,
             preface_seen: false,
-            settings_sent: false,
+            peer_done: false,
+            conn: 0,
             last_stream_id: 0,
             recv_buf: [0; RECV_BUF_SIZE],
             recv_len: 0,
             send_buf: [0; SEND_BUF_SIZE],
+            send_ready: 0,
             send_len: 0,
+            flow: SendFlow::new(),
+            recv_credit: 0,
             streams: [const { StreamSlot::free() }; MAX_STREAMS_PER_CONN],
         }
     }
 
     fn reset_session(&mut self) {
         self.preface_seen = false;
-        self.settings_sent = false;
+        self.peer_done = false;
         self.last_stream_id = 0;
         self.recv_len = 0;
+        self.send_ready = 0;
         self.send_len = 0;
+        self.flow = SendFlow::new();
+        self.recv_credit = 0;
         let mut i = 0;
         while i < MAX_STREAMS_PER_CONN {
             self.streams[i].reset();
@@ -586,26 +670,24 @@ impl Slot {
         }
     }
 
+    /// A stream slot for the new stream `stream_id`, its send window open.
     fn alloc_stream(&mut self, stream_id: u32) -> Option<usize> {
-        // Reuse if already allocated (HEADERS sometimes precedes DATA
-        // with the same stream id across multiple frames).
-        for (i, s) in self.streams.iter().enumerate() {
-            if s.stream_id == stream_id {
-                return Some(i);
-            }
+        let i = self
+            .streams
+            .iter()
+            .position(|s| s.stream_id == STREAM_FREE)?;
+        if !self.flow.open(stream_id) {
+            return None;
         }
-        for (i, s) in self.streams.iter_mut().enumerate() {
-            if s.stream_id == STREAM_FREE {
-                s.reset();
-                s.stream_id = stream_id;
-                return Some(i);
-            }
-        }
-        None
+        self.streams[i].reset();
+        self.streams[i].stream_id = stream_id;
+        Some(i)
     }
 
     fn find_stream(&self, stream_id: u32) -> Option<usize> {
-        self.streams.iter().position(|s| s.stream_id == stream_id)
+        self.streams
+            .iter()
+            .position(|s| stream_id != STREAM_FREE && s.stream_id == stream_id)
     }
 
     fn find_stream_by_corr(&self, corr_id: u64) -> Option<usize> {
@@ -615,9 +697,11 @@ impl Slot {
     }
 
     fn find_stream_by_lease(&self, lease_id: u64) -> Option<usize> {
-        self.streams
-            .iter()
-            .position(|s| s.stream_id != STREAM_FREE && s.pending_lease_id == lease_id)
+        self.streams.iter().position(|s| {
+            s.stream_id != STREAM_FREE
+                && s.pending_lease_id == lease_id
+                && s.method != GrpcMethod::LeaseRevoke
+        })
     }
 
     /// The stream holding the watch with session id `app`, and the id
@@ -854,9 +938,7 @@ struct LgSlot {
     session: kv_large::Session,
     /// The exchange in flight; 0 = the slot is free.
     corr: u64,
-    slot_idx: usize,
-    strm: usize,
-    stream_id: u32,
+    at: StreamRef,
     consistency: u8,
     /// The answer's revision: the request's own reply's.
     revision: i64,
@@ -942,6 +1024,9 @@ struct AnchorState {
 
     net_in: i32,
     net_out: i32,
+    /// The close the network channel has not taken.
+    owed_close: conn_close::OwedClose,
+    conn_seq: u32,
     routed_in: i32,
     watch_in: i32,
     lease_in: i32,
@@ -950,7 +1035,6 @@ struct AnchorState {
     watch_ctrl2_out: i32,
     lease_ctrl_out: i32,
     lease_ctrl2_out: i32,
-    metrics_out: i32,
 
     listen_port: u16,
     phase: AnchorPhase,
@@ -994,15 +1078,10 @@ struct AnchorState {
     lease_relocations_seen: u32,
     watch_relocations_seen: u32,
     lease_revoke_inbox: Inbox,
-    /// Leases that ended (expired or revoked) whose keys the store has
-    /// yet to delete, a ring served one `KV_OP_LEASE_REVOKE` at a time;
-    /// `lease_end_corr` is the one in flight (0 = none).
-    lease_end: [u64; LEASE_END_QUEUE],
-    lease_end_head: usize,
-    lease_end_len: usize,
-    lease_end_corr: u64,
-    /// The head ended lease's step: 0 its keys, 1 its record.
-    lease_end_phase: u8,
+    lease_end: [LeaseEnd; LEASE_END_QUEUE],
+    /// A session ended, or a lease did: what waits on one is looked over
+    /// ([`sweep_sessions`]).
+    sweep_due: bool,
     /// The session layer for watch sessions.
     wsa: SessionAnchor<WATCH_SESSIONS>,
     /// The session layer for lease sessions: identity, worker binding,
@@ -1052,7 +1131,7 @@ struct AnchorState {
     tokens: [Token; TOKENS_MAX],
     token_seq: u32,
 
-    // Monotonic counters emitted on `metrics_out` at
+    // Monotonic counters emitted on the telemetry ring at
     // a coarse step cadence; ids follow the manifest `[observability]
     // metrics` order (0=requests, 1=forwarded, 2=net_errors).
     m_requests: u64,
@@ -1101,7 +1180,6 @@ impl AnchorState {
         self.watch_ctrl2_out = -1;
         self.lease_ctrl_out = -1;
         self.lease_ctrl2_out = -1;
-        self.metrics_out = -1;
 
         self.listen_port = DEFAULT_LISTEN_PORT;
         self.phase = AnchorPhase::Init;
@@ -1129,10 +1207,10 @@ impl AnchorState {
         self.lease_relocations_seen = 0;
         self.watch_relocations_seen = 0;
         self.lease_revoke_inbox = Inbox::new();
-        self.lease_end = [0; LEASE_END_QUEUE];
-        self.lease_end_head = 0;
-        self.lease_end_len = 0;
-        self.lease_end_corr = 0;
+        self.lease_end = [LeaseEnd::FREE; LEASE_END_QUEUE];
+        self.sweep_due = false;
+        self.owed_close = conn_close::OwedClose::new();
+        self.conn_seq = 0;
         self.server_conn_id = 0;
         self._pad1 = [0; 3];
         self.corr_seq = 0;
@@ -1164,7 +1242,6 @@ impl AnchorState {
         self.auth_probe_ms = 0;
         self.auth_gen = 0;
         self.fence_retry_ms = 0;
-        self.lease_end_phase = 0;
         self.auth_job.active = false;
         self.auth_job.corr = 0;
         for t in self.tokens.iter_mut() {
@@ -1190,9 +1267,11 @@ impl AnchorState {
     }
 
     fn alloc_slot(&mut self, conn_id: u16) -> Option<usize> {
+        self.conn_seq = self.conn_seq.wrapping_add(1);
         for (i, slot) in self.slots.iter_mut().enumerate() {
             if slot.conn_id == SLOT_FREE {
                 slot.conn_id = conn_id;
+                slot.conn = self.conn_seq;
                 slot.phase = SlotPhase::Open;
                 slot.reset_session();
                 return Some(i);
@@ -1202,7 +1281,37 @@ impl AnchorState {
     }
 
     fn find_slot(&self, conn_id: u16) -> Option<usize> {
-        self.slots.iter().position(|s| s.conn_id == conn_id)
+        self.slots
+            .iter()
+            .position(|s| conn_id != SLOT_FREE && s.conn_id == conn_id)
+    }
+
+    fn stream_ref(&self, slot: usize, strm: usize) -> StreamRef {
+        StreamRef {
+            slot,
+            strm,
+            stream_id: self.slots[slot].streams[strm].stream_id,
+            conn: self.slots[slot].conn,
+        }
+    }
+
+    /// Whether the stream `at` named is still there to answer.
+    fn alive(&self, at: &StreamRef) -> bool {
+        self.slots.get(at.slot).is_some_and(|s| {
+            s.conn_id != SLOT_FREE
+                && s.conn == at.conn
+                && s.streams
+                    .get(at.strm)
+                    .is_some_and(|t| t.stream_id == at.stream_id)
+        })
+    }
+
+    fn now_ms(&self) -> u64 {
+        if self.syscalls.is_null() {
+            0
+        } else {
+            unsafe { dev_millis(&*self.syscalls) }
+        }
     }
 
     fn free_slot(&mut self, idx: usize) {
@@ -1265,8 +1374,8 @@ impl AnchorState {
     }
 
     /// Lease counterpart to `find_inflight`. `MSG_LEASE_STATE` carries
-    /// `lease_id` (not `corr_id`); the stream that issued the grant /
-    /// revoke stashed it in `pending_lease_id` so we can rendezvous.
+    /// `lease_id` (not `corr_id`); the stream that asked stashed it in
+    /// `pending_lease_id`. A revoke waits for the store, not the manager.
     fn find_lease_inflight(&self, lease_id: u64) -> Option<(usize, usize)> {
         for (si, slot) in self.slots.iter().enumerate() {
             if slot.conn_id == SLOT_FREE {
@@ -1323,15 +1432,27 @@ impl AnchorState {
         (self.lsa.sessions[i].phase != session_anchor::APHASE_DETACH_WAIT).then_some(i)
     }
 
-    /// Queue lease `id`'s keys for deletion, once.
-    fn queue_lease_end(&mut self, id: u64) {
-        let queued = (0..self.lease_end_len)
-            .any(|i| self.lease_end[(self.lease_end_head + i) % LEASE_END_QUEUE] == id);
-        if queued || self.lease_end_len == LEASE_END_QUEUE {
-            return;
+    /// Whether `id` names a lease still here: live, or on its way out.
+    fn lease_known(&self, id: u64) -> bool {
+        self.lsa.find_app(CLASS_LEASE, id).is_some() || self.lease_end.iter().any(|e| e.id == id)
+    }
+
+    /// Queue lease `id`'s keys and record for deletion, once. `false`: no
+    /// room.
+    fn queue_lease_end(&mut self, id: u64) -> bool {
+        if self.lease_end.iter().any(|e| e.id == id) {
+            return true;
         }
-        self.lease_end[(self.lease_end_head + self.lease_end_len) % LEASE_END_QUEUE] = id;
-        self.lease_end_len += 1;
+        match self.lease_end.iter_mut().find(|e| e.id == 0) {
+            Some(e) => {
+                *e = LeaseEnd {
+                    id,
+                    ..LeaseEnd::FREE
+                };
+                true
+            }
+            None => false,
+        }
     }
 }
 
@@ -1365,7 +1486,8 @@ fluxor_rt::define_params! {
 // ── Frame send helpers (into slot.send_buf, flushed in batch) ─────────
 
 /// Append a full HTTP/2 frame (header + payload) to `slot.send_buf`.
-/// Returns false if the buffer is full.
+/// Returns false if the buffer is full: all but the one header a split DATA
+/// frame adds (`SendFlow::release`).
 fn append_frame(
     slot: &mut Slot,
     frame_type: u8,
@@ -1374,7 +1496,7 @@ fn append_frame(
     payload: &[u8],
 ) -> bool {
     let need = FRAME_HEADER_LEN + payload.len();
-    if slot.send_len + need > SEND_BUF_SIZE {
+    if slot.send_len + need + FRAME_HEADER_LEN > SEND_BUF_SIZE {
         return false;
     }
     let hdr = FrameHeader {
@@ -1451,6 +1573,91 @@ fn send_window_update(slot: &mut Slot, stream_id: u32, increment: u32) -> bool {
     body[2] = ((inc >> 8) & 0xFF) as u8;
     body[3] = (inc & 0xFF) as u8;
     append_frame(slot, FrameType::WindowUpdate as u8, 0, stream_id, &body)
+}
+
+fn send_rst_stream(slot: &mut Slot, stream_id: u32, error_code: u32) -> bool {
+    append_frame(
+        slot,
+        FrameType::RstStream as u8,
+        0,
+        stream_id,
+        &error_code.to_be_bytes(),
+    )
+}
+
+/// Give the peer back the window its DATA took, on the connection and on
+/// each stream still open; what finds no room is given later.
+fn send_credit(slot: &mut Slot) {
+    if slot.recv_credit > 0 && send_window_update(slot, 0, slot.recv_credit) {
+        slot.recv_credit = 0;
+    }
+    for i in 0..MAX_STREAMS_PER_CONN {
+        let (id, credit) = (slot.streams[i].stream_id, slot.streams[i].recv_credit);
+        if credit > 0 && send_window_update(slot, id, credit) {
+            slot.streams[i].recv_credit = 0;
+        }
+    }
+}
+
+/// The trailers block ending a stream with `status` and, when there is
+/// one, etcd's `message`: its length in `out` (0: it does not encode).
+fn trailers(out: &mut [u8; 160], status: u8, message: &[u8]) -> usize {
+    let mut n = 0;
+    if build_grpc_trailers_block(out, &mut n, status).is_none() {
+        return 0;
+    }
+    if !message.is_empty()
+        && etcd_codec::hpack_encode_literal(out, &mut n, b"grpc-message", message).is_none()
+    {
+        return 0;
+    }
+    n
+}
+
+/// Queue what answers a stream: the response HEADERS the first time, the
+/// message in `resp_out[..len]` (none when 0) and, to end the stream, its
+/// `trailers` block. All of it or, `false`, none.
+fn send_message(
+    anchor: &mut AnchorState,
+    slot_idx: usize,
+    strm: usize,
+    len: usize,
+    trailers: &[u8],
+) -> bool {
+    let AnchorState {
+        slots, resp_out, ..
+    } = anchor;
+    let slot = &mut slots[slot_idx];
+    let stream_id = slot.streams[strm].stream_id;
+    let first = !slot.streams[strm].response_headers_sent;
+    let mut hdr = [0u8; 64];
+    let mut hoff = 0;
+    if first && build_response_headers_block(&mut hdr, &mut hoff).is_none() {
+        return false;
+    }
+    let need = 3 * FRAME_HEADER_LEN + hoff + len + trailers.len();
+    if slot.send_len + need + SEND_RESERVE > SEND_BUF_SIZE {
+        return false;
+    }
+    if first {
+        let flags = FLAG_END_HEADERS;
+        let _ = append_frame(
+            slot,
+            FrameType::Headers as u8,
+            flags,
+            stream_id,
+            &hdr[..hoff],
+        );
+        slot.streams[strm].response_headers_sent = true;
+    }
+    if len > 0 {
+        let _ = append_frame(slot, FrameType::Data as u8, 0, stream_id, &resp_out[..len]);
+    }
+    if !trailers.is_empty() {
+        let flags = FLAG_END_HEADERS | FLAG_END_STREAM;
+        let _ = append_frame(slot, FrameType::Headers as u8, flags, stream_id, trailers);
+    }
+    true
 }
 
 // ── HEADERS path resolution ───────────────────────────────────────────
@@ -1942,50 +2149,35 @@ enum FrameAction {
     Fatal,
 }
 
-/// Attempt to consume one frame from `slot.recv_buf`. On success
-/// updates `slot.recv_buf` (drains the frame) and returns Done.
+/// Consume the frame at `at` in the slot's receive buffer: what came of it,
+/// and its length (0 unless it was whole).
 ///
-/// To stay within a tiny stack budget, the frame payload is parked
-/// in `anchor.frame_payload` (a state-arena buffer) rather than a
-/// stack array. dispatch_frame borrows `&self.frame_payload[..len]`
-/// with a re-borrow trick (slot table and frame_payload are
-/// independent fields so the borrow checker accepts a split mut +
-/// shared borrow at call sites that need both).
-fn process_one_frame(anchor: &mut AnchorState, slot_idx: usize) -> FrameAction {
-    let recv_len = anchor.slots[slot_idx].recv_len;
-    if recv_len < FRAME_HEADER_LEN {
-        return FrameAction::Wait;
+/// The payload is parked in `anchor.frame_payload` (a state-arena buffer,
+/// not the stack), so handlers borrow it and the slot independently.
+fn process_one_frame(anchor: &mut AnchorState, slot_idx: usize, at: usize) -> (FrameAction, usize) {
+    let AnchorState {
+        slots,
+        frame_payload,
+        ..
+    } = &mut *anchor;
+    let slot = &slots[slot_idx];
+    let got = &slot.recv_buf[at..slot.recv_len];
+    if got.len() < FRAME_HEADER_LEN {
+        return (FrameAction::Wait, 0);
     }
-    let hdr = {
-        let slot = &anchor.slots[slot_idx];
-        let Some(h) = FrameHeader::parse(&slot.recv_buf[..FRAME_HEADER_LEN]) else {
-            return FrameAction::Fatal;
-        };
-        h
+    let Some(hdr) = FrameHeader::parse(&got[..FRAME_HEADER_LEN]) else {
+        return (FrameAction::Fatal, 0);
     };
     let total = hdr.total_len();
     if total > RECV_BUF_SIZE {
-        return FrameAction::Fatal;
+        return (FrameAction::Fatal, 0);
     }
-    if recv_len < total {
-        return FrameAction::Wait;
+    if got.len() < total {
+        return (FrameAction::Wait, 0);
     }
-
-    let payload_len = hdr.length as usize;
-    if payload_len > anchor.frame_payload.len() {
-        return FrameAction::Fatal;
-    }
-    anchor.frame_payload[..payload_len].copy_from_slice(
-        &anchor.slots[slot_idx].recv_buf[FRAME_HEADER_LEN..FRAME_HEADER_LEN + payload_len],
-    );
-
-    {
-        let slot = &mut anchor.slots[slot_idx];
-        slot.recv_buf.copy_within(total..slot.recv_len, 0);
-        slot.recv_len -= total;
-    }
-
-    dispatch_frame(anchor, slot_idx, hdr, payload_len)
+    let payload_len = total - FRAME_HEADER_LEN;
+    frame_payload[..payload_len].copy_from_slice(&got[FRAME_HEADER_LEN..total]);
+    (dispatch_frame(anchor, slot_idx, hdr, payload_len), total)
 }
 
 fn dispatch_frame(
@@ -2002,10 +2194,18 @@ fn dispatch_frame(
             if hdr.has_flag(FLAG_ACK) {
                 FrameAction::Done
             } else {
-                // Walk the iterator for side effects (today: none).
-                let payload = &anchor.frame_payload[..payload_len];
-                for _ in SettingsIter::new(payload) {}
-                let slot = &mut anchor.slots[slot_idx];
+                let AnchorState {
+                    slots,
+                    frame_payload,
+                    ..
+                } = &mut *anchor;
+                let slot = &mut slots[slot_idx];
+                const INITIAL_WINDOW_SIZE: u16 = 0x4;
+                for (id, value) in SettingsIter::new(&frame_payload[..payload_len]) {
+                    if id == INITIAL_WINDOW_SIZE && !slot.flow.set_initial(value) {
+                        return FrameAction::Fatal;
+                    }
+                }
                 if !send_settings_ack(slot) {
                     return FrameAction::Fatal;
                 }
@@ -2029,15 +2229,25 @@ fn dispatch_frame(
                 FrameAction::Done
             }
         }
-        FrameType::WindowUpdate => FrameAction::Done,
+        FrameType::WindowUpdate => {
+            let by = match anchor.frame_payload[..payload_len] {
+                [a, b, c, d] => u32::from_be_bytes([a & 0x7F, b, c, d]),
+                _ => return FrameAction::Fatal,
+            };
+            if anchor.slots[slot_idx].flow.grant(hdr.stream_id, by) {
+                FrameAction::Done
+            } else {
+                FrameAction::Fatal
+            }
+        }
         FrameType::Headers => handle_headers(anchor, slot_idx, hdr, payload_len),
         FrameType::Data => handle_data(anchor, slot_idx, hdr, payload_len),
-        FrameType::Goaway => {
-            anchor.slots[slot_idx].phase = SlotPhase::Closing;
-            FrameAction::Done
-        }
+        // The client opens no more streams; those it has are answered, and
+        // it closes the connection once they are.
+        FrameType::Goaway => FrameAction::Done,
         FrameType::RstStream => {
             let stream_id = hdr.stream_id;
+            anchor.slots[slot_idx].flow.close(stream_id);
             if let Some(strm) = anchor.slots[slot_idx].find_stream(stream_id) {
                 drop_stream_watches(anchor, slot_idx, strm);
                 anchor.slots[slot_idx].free_stream(strm);
@@ -2084,20 +2294,27 @@ fn handle_headers(
         start += 5;
     }
 
-    let strm = {
-        let slot = &mut anchor.slots[slot_idx];
-        match slot.alloc_stream(stream_id) {
-            Some(s) => s,
-            None => {
-                let _ = send_goaway(slot, slot.last_stream_id, ERROR_PROTOCOL_ERROR);
-                return FrameAction::Fatal;
+    let slot = &mut anchor.slots[slot_idx];
+    if stream_id <= slot.last_stream_id {
+        // Trailers: they end the request, and name nothing it needs.
+        if let Some(strm) = slot.find_stream(stream_id) {
+            if flags & FLAG_END_STREAM != 0 && !slot.streams[strm].end_stream_seen {
+                slot.streams[strm].end_stream_seen = true;
+                run_request(anchor, slot_idx, strm);
             }
         }
-    };
-
-    if stream_id > anchor.slots[slot_idx].last_stream_id {
-        anchor.slots[slot_idx].last_stream_id = stream_id;
+        return FrameAction::Done;
     }
+    slot.last_stream_id = stream_id;
+    let Some(strm) = slot.alloc_stream(stream_id) else {
+        // More streams than the connection was offered: this one is
+        // refused, safe to retry, and the others go on.
+        return if send_rst_stream(slot, stream_id, ERROR_REFUSED_STREAM) {
+            FrameAction::Done
+        } else {
+            FrameAction::Fatal
+        };
+    };
 
     // Decode HPACK using a split-borrow: hpack_scratch and
     // frame_payload are distinct fields of AnchorState.
@@ -2117,10 +2334,19 @@ fn handle_headers(
         stream.end_stream_seen = (flags & FLAG_END_STREAM) != 0;
     }
 
-    if anchor.slots[slot_idx].streams[strm].end_stream_seen {
+    run_request(anchor, slot_idx, strm);
+    FrameAction::Done
+}
+
+/// Run what a stream's request holds: a streaming call's whole messages, any
+/// other call once the client has finished it.
+fn run_request(anchor: &mut AnchorState, slot_idx: usize, strm: usize) {
+    let s = &anchor.slots[slot_idx].streams[strm];
+    if s.streams() {
+        dispatch_streaming(anchor, slot_idx, strm);
+    } else if s.end_stream_seen {
         dispatch_request(anchor, slot_idx, strm);
     }
-    FrameAction::Done
 }
 
 fn handle_data(
@@ -2147,47 +2373,40 @@ fn handle_data(
     }
     let body_len_now = end - start;
 
+    // Every byte of the payload counts against the windows, padding and
+    // DATA for a stream already answered included.
+    anchor.slots[slot_idx].recv_credit += payload_len as u32;
     let Some(strm) = anchor.slots[slot_idx].find_stream(stream_id) else {
         return FrameAction::Done;
     };
-
-    {
-        let stream = &mut anchor.slots[slot_idx].streams[strm];
-        if stream.body_len + body_len_now > STREAM_BODY_MAX {
-            // etcd's ErrRequestTooLarge; the stream's further DATA finds
-            // no stream and is dropped.
-            let mut m = [0u8; 96];
-            let n = msg_request_too_large(&mut m);
-            send_grpc_error_msg(anchor, slot_idx, stream_id, 3, &m[..n]);
-            anchor.slots[slot_idx].free_stream(strm);
-            let slot = &mut anchor.slots[slot_idx];
-            let _ = send_window_update(slot, 0, body_len_now as u32);
-            return FrameAction::Done;
-        }
-        stream.body_buf[stream.body_len..stream.body_len + body_len_now]
-            .copy_from_slice(&anchor.frame_payload[start..end]);
-        stream.body_len += body_len_now;
-        if (flags & FLAG_END_STREAM) != 0 {
-            stream.end_stream_seen = true;
-        }
+    let AnchorState {
+        slots,
+        frame_payload,
+        ..
+    } = &mut *anchor;
+    let stream = &mut slots[slot_idx].streams[strm];
+    if stream.end_stream_seen {
+        return FrameAction::Done;
     }
-
-    let inc = body_len_now as u32;
-    if inc > 0 {
-        let slot = &mut anchor.slots[slot_idx];
-        let _ = send_window_update(slot, 0, inc);
-        let _ = send_window_update(slot, stream_id, inc);
+    if stream.body_len + body_len_now > STREAM_BODY_MAX {
+        // etcd's ErrRequestTooLarge; the stream's further DATA finds no
+        // stream and is dropped.
+        let mut m = [0u8; 96];
+        let n = msg_request_too_large(&mut m);
+        drop_stream_watches(anchor, slot_idx, strm);
+        send_grpc_error_msg(anchor, slot_idx, stream_id, 3, &m[..n]);
+        anchor.slots[slot_idx].free_stream(strm);
+        return FrameAction::Done;
     }
-
-    // Watch + LeaseKeepAlive are bidi-streaming: client DATA frames
-    // don't carry END_STREAM. Dispatch each complete request as it lands.
-    let method = anchor.slots[slot_idx].streams[strm].method;
-    let streaming = matches!(method, GrpcMethod::Watch | GrpcMethod::LeaseKeepAlive);
-    if streaming && anchor.slots[slot_idx].streams[strm].body_len >= GRPC_FRAME_HEADER_LEN {
-        dispatch_streaming(anchor, slot_idx, strm, method);
-    } else if anchor.slots[slot_idx].streams[strm].end_stream_seen {
-        dispatch_request(anchor, slot_idx, strm);
+    stream.body_buf[stream.body_len..stream.body_len + body_len_now]
+        .copy_from_slice(&frame_payload[start..end]);
+    stream.body_len += body_len_now;
+    if (flags & FLAG_END_STREAM) != 0 {
+        stream.end_stream_seen = true;
+    } else {
+        stream.recv_credit += payload_len as u32;
     }
+    run_request(anchor, slot_idx, strm);
     FrameAction::Done
 }
 
@@ -2213,6 +2432,20 @@ fn dispatch_request(anchor: &mut AnchorState, slot_idx: usize, strm: usize) {
     }
     if method.is_auth() {
         answer_auth(anchor, slot_idx, strm);
+        return;
+    }
+
+    // A raised NOSPACE alarm refuses writes, as etcd's quota does.
+    if anchor.nospace()
+        && matches!(
+            method,
+            GrpcMethod::Put | GrpcMethod::Txn | GrpcMethod::LeaseGrant
+        )
+    {
+        let mut m = [0u8; 96];
+        let n = msg_no_space(&mut m);
+        send_grpc_error_msg(anchor, slot_idx, stream_id, 8, &m[..n]);
+        anchor.slots[slot_idx].free_stream(strm);
         return;
     }
 
@@ -2248,19 +2481,6 @@ fn dispatch_request(anchor: &mut AnchorState, slot_idx: usize, strm: usize) {
         answer_member(anchor, slot_idx, strm);
         return;
     }
-    // A raised NOSPACE alarm refuses writes, as etcd's quota does.
-    if anchor.nospace()
-        && matches!(
-            method,
-            GrpcMethod::Put | GrpcMethod::Txn | GrpcMethod::LeaseGrant
-        )
-    {
-        let mut m = [0u8; 96];
-        let n = msg_no_space(&mut m);
-        send_grpc_error_msg(anchor, slot_idx, stream_id, 8, &m[..n]);
-        anchor.slots[slot_idx].free_stream(strm);
-        return;
-    }
     // A Put naming a lease needs the lease to exist: etcd's
     // ErrLeaseNotFound.
     if method == GrpcMethod::Put {
@@ -2281,15 +2501,6 @@ fn dispatch_request(anchor: &mut AnchorState, slot_idx: usize, strm: usize) {
             return;
         }
     }
-    // Watch / LeaseKeepAlive are bidi-streaming; handled out of band by
-    // dispatch_watch_message / dispatch_lease_keepalive_message
-    // (called per inbound DATA frame, no END_STREAM gate). If we somehow
-    // reach here with a body, drain it.
-    if matches!(method, GrpcMethod::Watch | GrpcMethod::LeaseKeepAlive) {
-        dispatch_streaming(anchor, slot_idx, strm, method);
-        return;
-    }
-
     dispatch_kv(anchor, slot_idx, strm);
 }
 
@@ -2329,7 +2540,7 @@ fn dispatch_kv(anchor: &mut AnchorState, slot_idx: usize, strm: usize) {
         return;
     };
     // A value past the point protocols' bound: refused before any chunk
-    // is sent, as every point edge refuses it (etcd's ErrRequestTooLarge).
+    // is sent (etcd's ErrRequestTooLarge).
     if !kv_large::values_within(
         op,
         &anchor.scratch[op_body_start..op_body_start + op_body_len],
@@ -2475,7 +2686,7 @@ fn lg_begin(
     };
     const OP_BODY_AT: usize = 3 + 18;
     let now = unsafe { dev_millis(&*anchor.syscalls) };
-    let stream_id = anchor.slots[slot_idx].streams[strm].stream_id;
+    let at = anchor.stream_ref(slot_idx, strm);
     let act = {
         let AnchorState { lg, scratch, .. } = &mut *anchor;
         let Some(l) = lg.get_mut(i) else {
@@ -2489,9 +2700,7 @@ fn lg_begin(
         } else {
             l.req[..len].copy_from_slice(body);
             l.req_len = len;
-            l.slot_idx = slot_idx;
-            l.strm = strm;
-            l.stream_id = stream_id;
+            l.at = at;
             l.consistency = consistency;
             l.revision = 0;
             l.since_ms = now;
@@ -2564,7 +2773,11 @@ fn lg_act(
 /// ([`lg_step`] sends it again).
 fn lg_send(anchor: &mut AnchorState, i: usize, op: u8, n: usize) {
     let corr = anchor.next_corr();
-    let (slot_idx, strm) = (anchor.lg[i].slot_idx, anchor.lg[i].strm);
+    let StreamRef {
+        slot: slot_idx,
+        strm,
+        ..
+    } = anchor.lg[i].at;
     if lg_emit(anchor, i, corr, op, n) {
         anchor.lg[i].corr = corr;
         anchor.slots[slot_idx].streams[strm].pending_corr = corr;
@@ -2587,7 +2800,7 @@ fn lg_emit(anchor: &mut AnchorState, i: usize, corr: u64, op: u8, n: usize) -> b
     let (slot_byte, consistency) = if chunk {
         (LG_CHUNK_CONN, types::REQ_SERIALIZABLE)
     } else {
-        (anchor.lg[i].slot_idx as u8, anchor.lg[i].consistency)
+        (anchor.lg[i].at.slot as u8, anchor.lg[i].consistency)
     };
     let AnchorState { lg, lg_env, .. } = &mut *anchor;
     let Some(body) = lg[i].send.get(..n) else {
@@ -2614,16 +2827,13 @@ fn lg_emit(anchor: &mut AnchorState, i: usize, corr: u64, op: u8, n: usize) -> b
 /// Answer session `i`'s stream (its answer in `response_data[..n]`) and
 /// free the session. A stream gone meanwhile is answered by no one.
 fn lg_finish(anchor: &mut AnchorState, i: usize, result: u8, revision: i64, n: usize) {
-    let (slot_idx, strm, stream_id) = (
-        anchor.lg[i].slot_idx,
-        anchor.lg[i].strm,
-        anchor.lg[i].stream_id,
-    );
+    let at = anchor.lg[i].at;
     anchor.lg[i].corr = 0;
     anchor.lg[i].session.reset();
-    if !lg_stream_alive(anchor, slot_idx, strm, stream_id) {
+    if !anchor.alive(&at) {
         return;
     }
+    let (slot_idx, strm, stream_id) = (at.slot, at.strm, at.stream_id);
     let method = anchor.slots[slot_idx].streams[strm].method;
     write_response_frames(
         anchor, slot_idx, strm, stream_id, method, result, revision, 0, n,
@@ -2631,23 +2841,9 @@ fn lg_finish(anchor: &mut AnchorState, i: usize, result: u8, revision: i64, n: u
     anchor.slots[slot_idx].free_stream(strm);
 }
 
-fn lg_stream_alive(anchor: &AnchorState, slot_idx: usize, strm: usize, stream_id: u32) -> bool {
-    anchor
-        .slots
-        .get(slot_idx)
-        .filter(|s| s.conn_id != SLOT_FREE)
-        .and_then(|s| s.streams.get(strm))
-        .is_some_and(|s| s.stream_id == stream_id)
-}
-
 /// A reply to session `i`'s exchange, at `reply[off..off + len]`.
 fn lg_reply(anchor: &mut AnchorState, i: usize, result: u8, revision: i64, off: usize, len: usize) {
-    let (slot_idx, strm, stream_id) = (
-        anchor.lg[i].slot_idx,
-        anchor.lg[i].strm,
-        anchor.lg[i].stream_id,
-    );
-    if !lg_stream_alive(anchor, slot_idx, strm, stream_id) {
+    if !anchor.alive(&anchor.lg[i].at) {
         anchor.lg[i].corr = 0;
         anchor.lg[i].session.reset();
         return;
@@ -2844,7 +3040,6 @@ fn wlg_deliver(anchor: &mut AnchorState) {
     let Some((slot_idx, strm, client)) = anchor.find_watch_stream(f.watch_id) else {
         return;
     };
-    let stream_id = anchor.slots[slot_idx].streams[strm].stream_id;
     let wants_prev = anchor.slots[slot_idx].streams[strm]
         .watches
         .iter()
@@ -2889,7 +3084,7 @@ fn wlg_deliver(anchor: &mut AnchorState) {
             b"",
         )
     };
-    send_encoded_watch(anchor, slot_idx, strm, stream_id, data_len);
+    send_encoded_watch(anchor, slot_idx, strm, data_len);
 }
 
 /// End the held event's watch, canceled with `reason`.
@@ -2898,7 +3093,6 @@ fn wlg_cancel(anchor: &mut AnchorState, watch_id: i64, revision: i64, reason: &[
     let Some((slot_idx, strm, client)) = anchor.find_watch_stream(watch_id) else {
         return;
     };
-    let stream_id = anchor.slots[slot_idx].streams[strm].stream_id;
     if let Some(i) = anchor.slots[slot_idx].streams[strm]
         .watches
         .iter()
@@ -2907,7 +3101,7 @@ fn wlg_cancel(anchor: &mut AnchorState, watch_id: i64, revision: i64, reason: &[
         drop_watch(anchor, slot_idx, strm, i);
     }
     send_watch_response_full(
-        anchor, slot_idx, strm, stream_id, client, false, true, None, revision, reason,
+        anchor, slot_idx, strm, client, false, true, None, revision, reason,
     );
 }
 
@@ -2960,14 +3154,14 @@ fn lg_step(anchor: &mut AnchorState) {
             if l.corr == 0 {
                 continue;
             }
-            if !lg_stream_alive(anchor, l.slot_idx, l.strm, l.stream_id) {
+            if !anchor.alive(&l.at) {
                 anchor.lg[i].corr = 0;
                 anchor.lg[i].session.reset();
             } else if l.corr == LG_UNSENT {
                 let (op, n) = (l.unsent_op, l.unsent_len);
                 lg_send(anchor, i, op, n);
             } else if now.saturating_sub(l.since_ms) > LG_STALL_MS {
-                let (si, st, id) = (l.slot_idx, l.strm, l.stream_id);
+                let (si, st, id) = (l.at.slot, l.at.strm, l.at.stream_id);
                 anchor.lg[i].corr = 0;
                 anchor.lg[i].session.reset();
                 send_grpc_error(anchor, si, id, 14);
@@ -3076,6 +3270,15 @@ fn dispatch_lease(anchor: &mut AnchorState, slot_idx: usize, strm: usize) {
         }
         _ => return,
     };
+    // An id still on its way out is refused too: its keys' deletion would
+    // take the new lease's.
+    if ctrl == LEASE_CTRL_GRANT && anchor.lease_known(lease_id) {
+        let mut m = [0u8; 96];
+        let n = msg_lease_exists(&mut m);
+        send_grpc_error_msg(anchor, slot_idx, stream_id, 9, &m[..n]);
+        anchor.slots[slot_idx].free_stream(strm);
+        return;
+    }
     if ctrl != LEASE_CTRL_GRANT && anchor.live_lease(lease_id).is_none() {
         // No such lease: a revoke is etcd's ErrLeaseNotFound; a
         // TimeToLive answers TTL -1.
@@ -3095,7 +3298,11 @@ fn dispatch_lease(anchor: &mut AnchorState, slot_idx: usize, strm: usize) {
     }
     // Under auth, a revoke deletes keys: a non-root user must be allowed
     // to write every one. They are checked page by page first.
-    if ctrl == LEASE_CTRL_REVOKE && anchor.auth.enabled {
+    if ctrl == LEASE_CTRL_REVOKE {
+        if !anchor.auth.enabled {
+            revoke_lease(anchor, slot_idx, strm, lease_id);
+            return;
+        }
         let root = matches!(
             stream_user(anchor, slot_idx, strm),
             Ok(Some(u)) if anchor.auth.is_root(u)
@@ -3107,8 +3314,45 @@ fn dispatch_lease(anchor: &mut AnchorState, slot_idx: usize, strm: usize) {
             request_lease_keys(anchor, slot_idx, strm, lease_id, &[]);
             return;
         }
+        revoke_lease(anchor, slot_idx, strm, lease_id);
+        return;
     }
     send_lease_ctrl(anchor, slot_idx, strm, ctrl, lease_id, ttl_ms);
+}
+
+/// End the lease a LeaseRevoke names. The stream is answered once the store
+/// has deleted the lease's keys and its record ([`answer_revokes`]).
+fn revoke_lease(anchor: &mut AnchorState, slot_idx: usize, strm: usize, lease_id: u64) {
+    if end_lease(anchor, lease_id) {
+        wait_for_lease(anchor, slot_idx, strm, lease_id);
+    } else {
+        let stream_id = anchor.slots[slot_idx].streams[strm].stream_id;
+        send_grpc_error_msg_with(anchor, slot_idx, stream_id, 8, msg_too_many_requests);
+        anchor.slots[slot_idx].free_stream(strm);
+    }
+}
+
+/// The stream waits on lease `id` from now.
+fn wait_for_lease(anchor: &mut AnchorState, slot_idx: usize, strm: usize, id: u64) {
+    let now = anchor.now_ms();
+    let s = &mut anchor.slots[slot_idx].streams[strm];
+    s.pending_lease_id = id;
+    s.lease_since_ms = now;
+}
+
+/// End live lease `id`: its manager forgets it, and its keys and record
+/// join the deletion queue. `false`, and nothing done: the queue is full.
+fn end_lease(anchor: &mut AnchorState, id: u64) -> bool {
+    if !anchor.queue_lease_end(id) {
+        return false;
+    }
+    if let Some(sess) = anchor.live_lease(id) {
+        let _ = send_lease_op(anchor, sess, LEASE_CTRL_REVOKE, id, 0);
+        let mut sink = lease_sink!(anchor);
+        anchor.lsa.detach(sess, sc::DETACH_NORMAL, &mut sink);
+    }
+    anchor.sweep_due = true;
+    true
 }
 
 /// A page of a lease's keys a TimeToLive lists: each gathered onto the
@@ -3235,18 +3479,10 @@ fn grant_recorded(anchor: &mut AnchorState, slot_idx: usize, strm: usize, result
         )
     };
     if result == KV_RESULT_OK {
-        write_lease_response_frames(
-            anchor,
-            slot_idx,
-            strm,
-            stream_id,
-            GrpcMethod::LeaseGrant,
-            0,
-            id,
-            ttl_ms,
-        );
+        send_lease_response(anchor, slot_idx, strm, id, ttl_ms);
     } else {
-        lease_session_ctrl(anchor, LEASE_CTRL_REVOKE, id, 0);
+        // With no room to end it, it ends when its TTL passes.
+        let _ = end_lease(anchor, id);
         send_grpc_error(anchor, slot_idx, stream_id, 14);
     }
     anchor.slots[slot_idx].free_stream(strm);
@@ -3359,10 +3595,11 @@ fn revoke_check_page(
         anchor.slots[slot_idx].free_stream(strm);
         return;
     }
-    send_lease_ctrl(anchor, slot_idx, strm, LEASE_CTRL_REVOKE, lease_id, 0);
+    revoke_lease(anchor, slot_idx, strm, lease_id);
 }
 
-/// Send a lease control op for a stream, and stash what its answer needs.
+/// Send a stream's grant or TimeToLive to the lease's manager, and stash
+/// what its answer needs.
 fn send_lease_ctrl(
     anchor: &mut AnchorState,
     slot_idx: usize,
@@ -3371,31 +3608,37 @@ fn send_lease_ctrl(
     lease_id: u64,
     ttl_ms: u32,
 ) {
-    lease_session_ctrl(
-        anchor,
-        ctrl,
-        lease_id,
-        if ctrl == LEASE_CTRL_GRANT { ttl_ms } else { 0 },
-    );
-
-    // Stash lease_id for rendezvous when MSG_LEASE_STATE returns.
-    // ttl_ms is also stashed in body_buf[0..4] for the response builder
-    // (lease_manager's MSG_LEASE_STATE echoes ttl_ms, but for revoke
-    // it returns 0; the response encoder uses what's on the stream).
-    anchor.slots[slot_idx].streams[strm].pending_lease_id = lease_id;
-    let bb = &mut anchor.slots[slot_idx].streams[strm].body_buf;
-    bb[0..4].copy_from_slice(&ttl_ms.to_le_bytes());
-    bb[8] = 0;
-    anchor.slots[slot_idx].streams[strm].body_len = 4;
+    let sent = if ctrl == LEASE_CTRL_GRANT {
+        grant_lease(anchor, lease_id, ttl_ms)
+    } else {
+        anchor
+            .live_lease(lease_id)
+            .filter(|&sess| send_lease_op(anchor, sess, ctrl, lease_id, 0))
+            .map(|_| ())
+            .ok_or(AttachError::Unsent)
+    };
+    if let Err(e) = sent {
+        let stream_id = anchor.slots[slot_idx].streams[strm].stream_id;
+        if e == AttachError::Full {
+            send_grpc_error_msg_with(anchor, slot_idx, stream_id, 8, msg_too_many_requests);
+        } else {
+            send_grpc_error(anchor, slot_idx, stream_id, 14);
+        }
+        anchor.slots[slot_idx].free_stream(strm);
+        return;
+    }
+    wait_for_lease(anchor, slot_idx, strm, lease_id);
+    let s = &mut anchor.slots[slot_idx].streams[strm];
+    s.body_buf[0..4].copy_from_slice(&ttl_ms.to_le_bytes());
+    s.body_buf[8] = 0;
+    s.body_len = 4;
 }
 
 /// Pull one complete `LeaseKeepAliveRequest{ID}` off the stream's
 /// `body_buf` and emit `MSG_LEASE_CTRL ctrl=keepalive` for it. The
 /// stream stays open; the response (`MSG_LEASE_STATE`) is rendezvoused
-/// by `pending_lease_id` in `poll_lease_in`. Unlike grant/revoke,
-/// pending_lease_id is cleared (not the whole stream) once the ack
-/// lands, so the next inbound keepalive on the same stream can stash
-/// its own lease_id.
+/// by `pending_lease_id` in `poll_lease_in`, and the next message is taken
+/// once it has landed.
 fn dispatch_lease_keepalive_message(anchor: &mut AnchorState, slot_idx: usize, strm: usize) {
     let stream_id = anchor.slots[slot_idx].streams[strm].stream_id;
     let body_len = anchor.slots[slot_idx].streams[strm].body_len;
@@ -3439,35 +3682,18 @@ fn dispatch_lease_keepalive_message(anchor: &mut AnchorState, slot_idx: usize, s
         anchor.slots[slot_idx].streams[strm].body_len = tail_len;
     }
 
-    // Session-framed keepalive routed to the lease's current manager.
-    // ATTACH is idempotent, so a keepalive on a fresh stream (or after a
-    // manager move) re-establishes the session; the manager fences it by
-    // the session epoch.
-    if anchor.lease_ctrl_out < 0 {
-        return;
-    }
-    if anchor.live_lease(lease_id).is_none() {
+    let Some(sess) = anchor.live_lease(lease_id) else {
         // A lease that is gone answers TTL 0, which etcd's clients read
         // as expiry.
-        write_lease_response_frames(
-            anchor,
-            slot_idx,
-            strm,
-            stream_id,
-            GrpcMethod::LeaseKeepAlive,
-            0,
-            lease_id,
-            0,
-        );
+        send_lease_response(anchor, slot_idx, strm, lease_id, 0);
         return;
+    };
+    if send_lease_op(anchor, sess, LEASE_CTRL_KEEPALIVE, lease_id, 0) {
+        wait_for_lease(anchor, slot_idx, strm, lease_id);
+    } else {
+        send_grpc_error(anchor, slot_idx, stream_id, 14);
+        anchor.slots[slot_idx].free_stream(strm);
     }
-    lease_session_ctrl(anchor, LEASE_CTRL_KEEPALIVE, lease_id, 0);
-
-    // Stash for rendezvous. Unlike grant/revoke, the stream stays open
-    // across multiple keepalives; pending_lease_id is cleared in
-    // poll_lease_in once the ack lands.
-    anchor.slots[slot_idx].streams[strm].pending_lease_id = lease_id;
-    let _ = stream_id;
 }
 
 /// The protobuf message inside one uncompressed gRPC frame.
@@ -3580,19 +3806,6 @@ fn send_kv_op_with(
     unsafe { write_env(anchor.syscalls, anchor.kv_out, MSG_KV_REQUEST, &req[..len]) }
 }
 
-/// Ask the store for lease `id`'s keys (or to delete them) on behalf of
-/// a stream; the reply finds the stream by its `pending_corr`.
-fn stream_lease_op(anchor: &mut AnchorState, slot_idx: usize, strm: usize, op: u8, id: u64) {
-    let corr = anchor.next_corr();
-    if send_kv_op(anchor, corr, slot_idx as u8, op, &id.to_le_bytes()) {
-        anchor.slots[slot_idx].streams[strm].pending_corr = corr;
-    } else {
-        let stream_id = anchor.slots[slot_idx].streams[strm].stream_id;
-        send_grpc_error(anchor, slot_idx, stream_id, 14);
-        anchor.slots[slot_idx].free_stream(strm);
-    }
-}
-
 /// Answer a LeaseTimeToLive with no keys to list.
 fn answer_lease_ttl(
     anchor: &mut AnchorState,
@@ -3671,27 +3884,80 @@ fn answer_lease_leases(anchor: &mut AnchorState, slot_idx: usize, strm: usize) {
     anchor.slots[slot_idx].free_stream(strm);
 }
 
-/// Send the next ended lease's key deletion, when none is in flight.
+/// Send the deletions due: each ended lease's keys, then its record.
 fn serve_lease_end(anchor: &mut AnchorState) {
-    if anchor.lease_end_corr != 0 || anchor.lease_end_len == 0 || anchor.kv_out < 0 {
+    if anchor.kv_out < 0 || anchor.lease_end.iter().all(|e| e.id == 0) {
         return;
     }
-    let id = anchor.lease_end[anchor.lease_end_head];
-    let corr = anchor.next_corr();
-    let sent = if anchor.lease_end_phase == 0 {
-        send_kv_op(anchor, corr, 0xFF, KV_OP_LEASE_REVOKE, &id.to_le_bytes())
-    } else {
-        send_lease_record(anchor, corr, 0xFF, id, None)
-    };
-    if sent {
-        anchor.lease_end_corr = corr;
+    let now = anchor.now_ms();
+    for i in 0..LEASE_END_QUEUE {
+        let e = anchor.lease_end[i];
+        if e.id == 0 || now < e.at_ms {
+            continue;
+        }
+        let corr = anchor.next_corr();
+        let sent = if e.keys_gone {
+            send_lease_record(anchor, corr, 0xFF, e.id, None)
+        } else {
+            send_kv_op(anchor, corr, 0xFF, KV_OP_LEASE_REVOKE, &e.id.to_le_bytes())
+        };
+        if !sent {
+            return;
+        }
+        anchor.lease_end[i].corr = corr;
+        anchor.lease_end[i].at_ms = now + LG_STALL_MS;
     }
 }
 
-/// Drain one `MSG_LEASE_REVOKE`: the lease ended (a revoke, or its TTL
-/// passed). Its session goes, and its keys join the deletion queue.
+/// The store's answer to ended lease `i`'s deletion: the next step, or the
+/// same one again. Keys are deleted a page at a time (`more` remain).
+fn lease_end_reply(anchor: &mut AnchorState, i: usize, result: u8, more: bool) {
+    let now = anchor.now_ms();
+    let e = &mut anchor.lease_end[i];
+    let id = e.id;
+    e.corr = 0;
+    e.at_ms = 0;
+    let done = if e.keys_gone {
+        matches!(
+            result,
+            KV_RESULT_INTEGER | KV_RESULT_OK | KV_RESULT_NOT_FOUND
+        )
+    } else {
+        result == KV_RESULT_KVS
+    };
+    if !done {
+        e.at_ms = now + LEASE_END_RETRY_MS;
+        // The deletion goes on; who asked for it hears why it has not
+        // been done.
+        answer_revokes(anchor, id, result);
+    } else if e.keys_gone {
+        *e = LeaseEnd::FREE;
+        answer_revokes(anchor, id, KV_RESULT_OK);
+    } else {
+        e.keys_gone = !more;
+    }
+}
+
+/// Answer every LeaseRevoke waiting on lease `id`.
+fn answer_revokes(anchor: &mut AnchorState, id: u64, result: u8) {
+    let rev = anchor.last_rev.max(1);
+    for si in 0..MAX_CONNS {
+        for st in 0..MAX_STREAMS_PER_CONN {
+            let s = &anchor.slots[si].streams[st];
+            if s.method == GrpcMethod::LeaseRevoke && s.pending_lease_id == id {
+                let stream_id = s.stream_id;
+                let method = GrpcMethod::LeaseRevoke;
+                write_response_frames(anchor, si, st, stream_id, method, result, rev, 0, 0);
+                anchor.slots[si].free_stream(st);
+            }
+        }
+    }
+}
+
+/// Drain one `MSG_LEASE_REVOKE`: a lease's TTL passed. Its session goes,
+/// and its keys join the deletion queue (read only while that has room).
 unsafe fn poll_lease_revoke(anchor: &mut AnchorState) -> bool {
-    if anchor.lease_revoke_in < 0 || anchor.lease_end_len == LEASE_END_QUEUE {
+    if anchor.lease_revoke_in < 0 || anchor.lease_end.iter().all(|e| e.id != 0) {
         return false;
     }
     let sys = anchor.syscalls;
@@ -3720,19 +3986,33 @@ unsafe fn poll_lease_revoke(anchor: &mut AnchorState) -> bool {
         let mut sink = lease_sink!(anchor);
         anchor.lsa.detach(sess, sc::DETACH_NORMAL, &mut sink);
     }
-    anchor.queue_lease_end(id);
+    let _ = anchor.queue_lease_end(id);
+    anchor.sweep_due = true;
     true
 }
 
-/// Send a 3-frame response (response HEADERS + DATA + trailing
-/// HEADERS) carrying just a grpc-status (no payload). Used when we
-/// can't / won't honour a request.
+/// End a stream with just a grpc-status: a request we can't / won't
+/// honour, or (status 0) a streaming call that is over.
 fn send_grpc_error(anchor: &mut AnchorState, slot_idx: usize, stream_id: u32, grpc_status: u8) {
     send_grpc_error_msg(anchor, slot_idx, stream_id, grpc_status, &[]);
 }
 
+/// [`send_grpc_error`] with one of etcd's messages.
+fn send_grpc_error_msg_with(
+    anchor: &mut AnchorState,
+    slot_idx: usize,
+    stream_id: u32,
+    grpc_status: u8,
+    msg: fn(&mut [u8]) -> usize,
+) {
+    let mut m = [0u8; 96];
+    let n = msg(&mut m);
+    send_grpc_error_msg(anchor, slot_idx, stream_id, grpc_status, &m[..n]);
+}
+
 /// [`send_grpc_error`] with a `grpc-message`: the text etcd's clients
-/// print, and match on, for its named errors.
+/// print, and match on, for its named errors. A connection with no room
+/// even for this closes: its client would wait for an answer for ever.
 fn send_grpc_error_msg(
     anchor: &mut AnchorState,
     slot_idx: usize,
@@ -3740,39 +4020,25 @@ fn send_grpc_error_msg(
     grpc_status: u8,
     message: &[u8],
 ) {
-    let mut hdr_block = [0u8; 64];
+    let mut hdr = [0u8; 64];
     let mut hoff = 0;
-    if build_response_headers_block(&mut hdr_block, &mut hoff).is_none() {
-        return;
-    }
-    let mut trail_block = [0u8; 160];
-    let mut toff = 0;
-    if build_grpc_trailers_block(&mut trail_block, &mut toff, grpc_status).is_none() {
-        return;
-    }
-    if !message.is_empty()
-        && etcd_codec::hpack_encode_literal(&mut trail_block, &mut toff, b"grpc-message", message)
-            .is_none()
-    {
-        return;
-    }
+    let mut trail = [0u8; 160];
+    let toff = trailers(&mut trail, grpc_status, message);
     let slot = &mut anchor.slots[slot_idx];
-    let _ = append_frame(
-        slot,
-        FrameType::Headers as u8,
-        FLAG_END_HEADERS,
-        stream_id,
-        &hdr_block[..hoff],
-    );
-    // Empty DATA with END_STREAM? We use the trailing HEADERS for
-    // END_STREAM instead per gRPC.
-    let _ = append_frame(
-        slot,
-        FrameType::Headers as u8,
-        FLAG_END_HEADERS | FLAG_END_STREAM,
-        stream_id,
-        &trail_block[..toff],
-    );
+    let first = match slot.find_stream(stream_id) {
+        Some(i) => !slot.streams[i].response_headers_sent,
+        None => true,
+    };
+    let (headers, end) = (FLAG_END_HEADERS, FLAG_END_HEADERS | FLAG_END_STREAM);
+    let kind = FrameType::Headers as u8;
+    let sent = toff > 0
+        && (!first
+            || (build_response_headers_block(&mut hdr, &mut hoff).is_some()
+                && append_frame(slot, kind, headers, stream_id, &hdr[..hoff])))
+        && append_frame(slot, kind, end, stream_id, &trail[..toff]);
+    if !sent {
+        slot.phase = SlotPhase::Closing;
+    }
 }
 
 // ── KV reply path ─────────────────────────────────────────────────────
@@ -3837,22 +4103,12 @@ unsafe fn poll_routed_in(anchor: &mut AnchorState) -> bool {
     }
 
     let more = body_len > 8 && result == KV_RESULT_KVS && anchor.reply[body_off + 8] != 0;
-    if corr != 0 && corr == anchor.lease_end_corr {
-        // An ended lease: its keys (repeated while some remain), then its
-        // record.
-        anchor.lease_end_corr = 0;
-        if anchor.lease_end_phase == 0 {
-            if !more {
-                anchor.lease_end_phase = 1;
-            }
-        } else {
-            anchor.lease_end_phase = 0;
-            anchor.lease_end_head = (anchor.lease_end_head + 1) % LEASE_END_QUEUE;
-            anchor.lease_end_len -= 1;
+    if corr != 0 {
+        if let Some(i) = anchor.lease_end.iter().position(|e| e.corr == corr) {
+            lease_end_reply(anchor, i, result, more);
+            return true;
         }
-        return true;
     }
-
     if corr != 0 && corr == anchor.auth_load.corr {
         anchor.auth_load.corr = 0;
         record_load_page(anchor, LOAD_AUTH, result, body_off, body_len);
@@ -3900,25 +4156,6 @@ unsafe fn poll_routed_in(anchor: &mut AnchorState) -> bool {
         grant_recorded(anchor, slot_idx, strm, result);
         return true;
     }
-    // A revoke whose keys are all gone deletes its record, then answers.
-    if !more
-        && result == KV_RESULT_KVS
-        && anchor.slots[slot_idx].streams[strm].method == GrpcMethod::LeaseRevoke
-        && anchor.slots[slot_idx].streams[strm].body_buf[8] != REVOKE_RECORD
-    {
-        let s = &mut anchor.slots[slot_idx].streams[strm];
-        s.body_buf[8] = REVOKE_RECORD;
-        let id = rd_le64(&s.body_buf, 0);
-        let corr = anchor.next_corr();
-        if send_lease_record(anchor, corr, slot_idx as u8, id, None) {
-            anchor.slots[slot_idx].streams[strm].pending_corr = corr;
-        } else {
-            let stream_id = anchor.slots[slot_idx].streams[strm].stream_id;
-            send_grpc_error(anchor, slot_idx, stream_id, 14);
-            anchor.slots[slot_idx].free_stream(strm);
-        }
-        return true;
-    }
     if anchor.slots[slot_idx].streams[strm].method == GrpcMethod::LeaseTimeToLive {
         ttl_keys_page(anchor, slot_idx, strm, result, body_off, body_len);
         return true;
@@ -3927,14 +4164,6 @@ unsafe fn poll_routed_in(anchor: &mut AnchorState) -> bool {
         snapshot_page(anchor, slot_idx, strm, result, revision, body_off, body_len);
         return true;
     }
-    if more && anchor.slots[slot_idx].streams[strm].method == GrpcMethod::LeaseRevoke {
-        // A revoke answers once all its keys are gone.
-        let s = &anchor.slots[slot_idx].streams[strm];
-        let id = u64::from_le_bytes(s.body_buf[0..8].try_into().unwrap_or([0; 8]));
-        stream_lease_op(anchor, slot_idx, strm, KV_OP_LEASE_REVOKE, id);
-        return true;
-    }
-
     // A direct request that met a large value (refused, nothing applied)
     // goes again, through the large-value layer.
     if result == types::KV_RESULT_MANIFEST {
@@ -4068,16 +4297,6 @@ fn write_response_frames(
         build_grpc_response_with_key(method, result, revision, key, kv_body, &ctx, out).unwrap_or(0)
     };
 
-    let mut hdr_block = [0u8; 64];
-    let mut hoff = 0;
-    if build_response_headers_block(&mut hdr_block, &mut hoff).is_none() {
-        return;
-    }
-    let mut trail_block = [0u8; 160];
-    let mut toff = 0;
-    if build_grpc_trailers_block(&mut trail_block, &mut toff, grpc_status).is_none() {
-        return;
-    }
     // etcd's error text, which its clients print and match on.
     let mut msg = [0u8; 96];
     let mlen = if grpc_status == 0 {
@@ -4109,50 +4328,14 @@ fn write_response_frames(
     } else {
         0
     };
-    if mlen > 0
-        && etcd_codec::hpack_encode_literal(
-            &mut trail_block,
-            &mut toff,
-            b"grpc-message",
-            &msg[..mlen],
-        )
-        .is_none()
-    {
-        return;
-    }
-
-    // The whole response goes out, or none of it: a response that does
-    // not fit the send buffer now is answered as the overload it is.
-    let need = 3 * FRAME_HEADER_LEN + hoff + data_len + toff;
-    if anchor.slots[slot_idx].send_len + need > SEND_BUF_SIZE {
+    // The whole response goes out, or none of it: one that does not fit
+    // the send buffer now is answered as the overload it is.
+    let mut trail = [0u8; 160];
+    let toff = trailers(&mut trail, grpc_status, &msg[..mlen]);
+    if toff == 0 || !send_message(anchor, slot_idx, strm, data_len, &trail[..toff]) {
         anchor.m_net_errors += 1;
         send_grpc_error(anchor, slot_idx, stream_id, 8);
-        return;
     }
-    let slot = &mut anchor.slots[slot_idx];
-    let _ = append_frame(
-        slot,
-        FrameType::Headers as u8,
-        FLAG_END_HEADERS,
-        stream_id,
-        &hdr_block[..hoff],
-    );
-    if data_len > 0 {
-        let _ = append_frame(
-            slot,
-            FrameType::Data as u8,
-            0,
-            stream_id,
-            &anchor.resp_out[..data_len],
-        );
-    }
-    let _ = append_frame(
-        slot,
-        FrameType::Headers as u8,
-        FLAG_END_HEADERS | FLAG_END_STREAM,
-        stream_id,
-        &trail_block[..toff],
-    );
 }
 
 // etcd's error messages. One function per message, never inlined: a
@@ -4260,13 +4443,12 @@ fn start_snapshot(anchor: &mut AnchorState, slot_idx: usize, strm: usize) {
         anchor.slots[slot_idx].free_stream(strm);
         return;
     }
+    let at = anchor.stream_ref(slot_idx, strm);
     let sn = &mut anchor.snap;
     sn.active = true;
     sn.waiting = false;
     sn.more = true;
-    sn.slot = slot_idx;
-    sn.strm = strm;
-    sn.stream_id = anchor.slots[slot_idx].streams[strm].stream_id;
+    sn.at = at;
     sn.rev = 0;
     sn.next[0] = 0;
     sn.next_len = 1;
@@ -4281,7 +4463,7 @@ fn start_snapshot(anchor: &mut AnchorState, slot_idx: usize, strm: usize) {
 /// Ask the store for the next page: keys from `snap.next` on, in key
 /// order, at the pinned revision.
 fn request_snapshot_page(anchor: &mut AnchorState) {
-    let (slot_idx, strm) = (anchor.snap.slot, anchor.snap.strm);
+    let (slot_idx, strm) = (anchor.snap.at.slot, anchor.snap.at.strm);
     let mut body = [0u8; 600];
     let n = {
         let sn = &anchor.snap;
@@ -4381,11 +4563,8 @@ fn serve_snapshot(anchor: &mut AnchorState) {
     if !anchor.snap.active {
         return;
     }
-    let (slot_idx, strm, stream_id) = (anchor.snap.slot, anchor.snap.strm, anchor.snap.stream_id);
     // The client went away: the stream is gone.
-    if anchor.slots[slot_idx].conn_id == SLOT_FREE
-        || anchor.slots[slot_idx].streams[strm].stream_id != stream_id
-    {
+    if !anchor.alive(&anchor.snap.at) {
         anchor.snap.active = false;
         return;
     }
@@ -4426,83 +4605,31 @@ fn serve_snapshot(anchor: &mut AnchorState) {
     }
 }
 
-/// One SnapshotResponse on the stream, when the send buffer holds it.
+/// One SnapshotResponse on the stream, while the send buffer is under half
+/// full: a client slower than the store leaves room for its other calls.
 fn send_snapshot_message(anchor: &mut AnchorState, blob: &[u8], remaining: u64) -> bool {
-    let (slot_idx, strm, stream_id) = (anchor.snap.slot, anchor.snap.strm, anchor.snap.stream_id);
-    let ids = anchor.header_ids();
-    let rev = anchor.snap.rev as i64;
-    let len = {
-        let scratch = &mut anchor.scratch[..SCRATCH_BUF_SIZE];
-        let mut off = 0usize;
-        let proto = &mut scratch[GRPC_FRAME_HEADER_LEN..];
-        let built =
-            etcd_codec::build_snapshot_response(proto, &mut off, rev, remaining, blob).is_some();
-        match built
-            .then(|| etcd_codec::stamp_header(proto, off, &ids))
-            .flatten()
-        {
-            Some(n) => {
-                scratch[0] = 0;
-                scratch[1..5].copy_from_slice(&(n as u32).to_be_bytes());
-                GRPC_FRAME_HEADER_LEN + n
-            }
-            None => return false,
-        }
-    };
-    let need_headers = !anchor.slots[slot_idx].streams[strm].response_headers_sent;
-    let room = SEND_BUF_SIZE - anchor.slots[slot_idx].send_len;
-    if room < len + FRAME_HEADER_LEN * 2 + 64 {
+    let (slot_idx, strm) = (anchor.snap.at.slot, anchor.snap.at.strm);
+    if anchor.slots[slot_idx].send_len + blob.len() > SEND_BUF_SIZE / 2 {
         return false;
     }
-    let mut data = [0u8; SNAP_CHUNK + 128];
-    data[..len].copy_from_slice(&anchor.scratch[..len]);
-    if need_headers {
-        let mut hdr_block = [0u8; 64];
-        let mut hoff = 0;
-        if build_response_headers_block(&mut hdr_block, &mut hoff).is_none() {
-            return false;
-        }
-        let _ = append_frame(
-            &mut anchor.slots[slot_idx],
-            FrameType::Headers as u8,
-            FLAG_END_HEADERS,
-            stream_id,
-            &hdr_block[..hoff],
-        );
-        anchor.slots[slot_idx].streams[strm].response_headers_sent = true;
-    }
-    append_frame(
-        &mut anchor.slots[slot_idx],
-        FrameType::Data as u8,
-        0,
-        stream_id,
-        &data[..len],
-    )
+    let ids = anchor.header_ids();
+    let rev = anchor.snap.rev as i64;
+    let mut off = 0usize;
+    let proto = &mut anchor.resp_out[GRPC_FRAME_HEADER_LEN..];
+    let built =
+        etcd_codec::build_snapshot_response(proto, &mut off, rev, remaining, blob).is_some();
+    let len = grpc_message(&mut anchor.resp_out, &ids, if built { off } else { 0 });
+    len > 0 && send_message(anchor, slot_idx, strm, len, &[])
 }
 
 /// Close the Snapshot stream with `grpc_status`.
 fn end_snapshot(anchor: &mut AnchorState, grpc_status: u8) {
-    let (slot_idx, strm, stream_id) = (anchor.snap.slot, anchor.snap.strm, anchor.snap.stream_id);
+    let at = anchor.snap.at;
     anchor.snap.active = false;
-    if anchor.slots[slot_idx].streams[strm].stream_id != stream_id {
-        return;
+    if anchor.alive(&at) {
+        send_grpc_error(anchor, at.slot, at.stream_id, grpc_status);
+        anchor.slots[at.slot].free_stream(at.strm);
     }
-    if grpc_status != 0 || !anchor.slots[slot_idx].streams[strm].response_headers_sent {
-        send_grpc_error(anchor, slot_idx, stream_id, grpc_status);
-    } else {
-        let mut trail_block = [0u8; 64];
-        let mut toff = 0;
-        if build_grpc_trailers_block(&mut trail_block, &mut toff, 0).is_some() {
-            let _ = append_frame(
-                &mut anchor.slots[slot_idx],
-                FrameType::Headers as u8,
-                FLAG_END_HEADERS | FLAG_END_STREAM,
-                stream_id,
-                &trail_block[..toff],
-            );
-        }
-    }
-    anchor.slots[slot_idx].free_stream(strm);
 }
 
 // ── Auth ──────────────────────────────────────────────────────────────
@@ -4555,6 +4682,7 @@ etcd_msg!(
     msg_invalid_auth_mgmt,
     b"etcdserver: invalid auth management"
 );
+etcd_msg!(msg_lease_exists, b"etcdserver: lease already exists");
 etcd_msg!(msg_password_empty, b"etcdserver: password is empty");
 etcd_msg!(msg_auth_busy, b"etcdserver: too many requests");
 etcd_msg!(msg_timed_out, b"etcdserver: request timed out");
@@ -4621,13 +4749,13 @@ fn stream_user(
 }
 
 /// Whether the request may run, auth considered: `None` to go on, or
-/// the refusal. Before the auth records have loaded nothing runs; with
+/// the refusal. Before the anchor's records have loaded nothing runs; with
 /// auth off everything does; with it on, a request needs a valid token,
 /// admin requests the root role, and KV requests their keys' permission.
 fn authorize(anchor: &mut AnchorState, slot_idx: usize, strm: usize) -> Option<Refusal> {
     let method = anchor.slots[slot_idx].streams[strm].method;
-    if !anchor.auth.loaded || anchor.lease_load.state != 2 {
-        return if anchor.auth_load.failed || anchor.lease_load.failed {
+    if !records_loaded(anchor) {
+        return if records_failing(anchor) {
             refuse(14, msg_auth_store_unavailable)
         } else {
             refuse(14, msg_auth_not_ready)
@@ -4695,6 +4823,53 @@ fn authorize(anchor: &mut AnchorState, slot_idx: usize, strm: usize) -> Option<R
         None
     } else {
         refuse(7, msg_permission_denied)
+    }
+}
+
+/// Whether the anchor knows its users and its leases: no request can be
+/// judged before.
+fn records_loaded(anchor: &AnchorState) -> bool {
+    anchor.auth.loaded && anchor.lease_load.state == 2
+}
+
+/// The store has refused a read of them, and none has succeeded since.
+fn records_failing(anchor: &AnchorState) -> bool {
+    anchor.auth_load.failed || anchor.lease_load.failed
+}
+
+/// The records have loaded, or failed to: the streaming calls that came
+/// first go on, or end.
+fn resume_streaming(anchor: &mut AnchorState) {
+    for si in 0..MAX_CONNS {
+        for st in 0..MAX_STREAMS_PER_CONN {
+            let s = &anchor.slots[si].streams[st];
+            if s.stream_id != STREAM_FREE && s.streams() {
+                dispatch_streaming(anchor, si, st);
+            }
+        }
+    }
+}
+
+/// Apply one auth record, as read or as committed. A user whose password
+/// changed, or who is gone, is signed out: the tokens issued before then no
+/// longer say who asks.
+fn apply_auth(anchor: &mut AnchorState, key: &[u8], value: Option<&[u8]>) {
+    let secret = |auth: &AuthCache, name: &[u8]| {
+        auth.user(name)
+            .map(|i| (auth.users[i].salt, auth.users[i].hash))
+    };
+    let name = key.strip_prefix(b"u/");
+    let before = name.and_then(|n| secret(&anchor.auth, n));
+    anchor.auth.apply(key, value);
+    let Some(name) = name else {
+        return;
+    };
+    if before != secret(&anchor.auth, name) {
+        for t in anchor.tokens.iter_mut() {
+            if t.len != 0 && t.user.as_bytes() == name {
+                *t = Token::FREE;
+            }
+        }
     }
 }
 
@@ -4780,6 +4955,7 @@ fn record_load_failed(anchor: &mut AnchorState, sel: u8) {
     rl.state = 0;
     rl.failed = true;
     rl.retry_ms = retry;
+    resume_streaming(anchor);
 }
 
 /// A page of records: each applied, then the next page or done.
@@ -4841,9 +5017,12 @@ fn record_load_page(
         key[..kl].copy_from_slice(&anchor.reply[k0..k0 + kl]);
         val[..vl].copy_from_slice(&anchor.reply[v0..v0 + vl]);
         if sel == LOAD_AUTH {
-            anchor.auth.apply(&key[..kl], Some(&val[..vl]));
-        } else {
-            restore_lease(anchor, &key[..kl], &val[..vl]);
+            apply_auth(anchor, &key[..kl], Some(&val[..vl]));
+        } else if !restore_lease(anchor, &key[..kl], &val[..vl]) {
+            // The manager's channel is full: this pass ends here, and the
+            // next skips what it restored.
+            record_load_failed(anchor, sel);
+            return;
         }
         let mod_rev = rd_le64(&anchor.reply[..end], v0 + vl + 8);
         let rl = record_load(anchor, sel);
@@ -4876,6 +5055,7 @@ fn record_load_page(
             anchor.auth_print = print;
             drop_orphan_tokens(anchor);
         }
+        resume_streaming(anchor);
     }
 }
 
@@ -4968,16 +5148,30 @@ fn auth_probe_reply(anchor: &mut AnchorState, result: u8, body_off: usize, body_
 
 /// A lease that was live when the graph stopped: granted again, with its
 /// full TTL (etcd extends every lease by its TTL when it restarts).
-fn restore_lease(anchor: &mut AnchorState, key: &[u8], value: &[u8]) {
+/// `false`: its manager could not be told now.
+fn restore_lease(anchor: &mut AnchorState, key: &[u8], value: &[u8]) -> bool {
     let (Some(k), Some(v)) = (key.get(..8), value.get(..4)) else {
-        return;
+        return true;
     };
     let id = u64::from_be_bytes([k[0], k[1], k[2], k[3], k[4], k[5], k[6], k[7]]);
     let ttl_ms = u32::from_le_bytes([v[0], v[1], v[2], v[3]]);
-    lease_session_ctrl(anchor, LEASE_CTRL_GRANT, id, ttl_ms);
     // IDs the anchor mints never repeat one it minted before.
     if id >> 56 == 0x7A {
         anchor.lease_seq = anchor.lease_seq.max(id & 0x00FF_FFFF_FFFF_FFFF);
+    }
+    if anchor.lease_known(id) {
+        return true;
+    }
+    match grant_lease(anchor, id, ttl_ms) {
+        Ok(()) => true,
+        Err(AttachError::Full) => {
+            if !anchor.syscalls.is_null() {
+                let m = b"[etcd_anc] too many leases to restore: one left out";
+                unsafe { dev_log(&*anchor.syscalls, 2, m.as_ptr(), m.len()) };
+            }
+            true
+        }
+        Err(_) => false,
     }
 }
 
@@ -5482,25 +5676,20 @@ fn commit_auth(anchor: &mut AnchorState, slot_idx: usize, strm: usize) -> bool {
     ) {
         return false;
     }
+    let at = anchor.stream_ref(slot_idx, strm);
     let job = &mut anchor.auth_job;
     job.active = true;
     job.corr = corr;
-    job.slot = slot_idx;
-    job.strm = strm;
-    job.stream_id = anchor.slots[slot_idx].streams[strm].stream_id;
+    job.at = at;
     true
 }
 
 /// The auth change's Txn landed: into the cache, and answered.
 fn auth_job_done(anchor: &mut AnchorState, result: u8, revision: i64) {
     anchor.auth_job.active = false;
-    let (slot_idx, strm, stream_id) = (
-        anchor.auth_job.slot,
-        anchor.auth_job.strm,
-        anchor.auth_job.stream_id,
-    );
-    let live = anchor.slots[slot_idx].conn_id != SLOT_FREE
-        && anchor.slots[slot_idx].streams[strm].stream_id == stream_id;
+    let at = anchor.auth_job.at;
+    let (slot_idx, strm, stream_id) = (at.slot, at.strm, at.stream_id);
+    let live = anchor.alive(&at);
     if result != KV_RESULT_ETCD_TXN {
         if live {
             // Not committed: a replica that cannot (a follower, a group
@@ -5542,17 +5731,7 @@ fn auth_job_done(anchor: &mut AnchorState, result: u8, revision: i64) {
             val[..vl].copy_from_slice(&c[4 + kl..4 + kl + vl]);
             (c[0] == 1, kl, vl)
         };
-        anchor.auth.apply(&key[..kl], put.then_some(&val[..vl]));
-        // A deleted user's tokens go with them.
-        if !put {
-            if let Some(name) = key[..kl].strip_prefix(b"u/") {
-                for t in anchor.tokens.iter_mut() {
-                    if t.len != 0 && t.user.as_bytes() == name {
-                        *t = Token::FREE;
-                    }
-                }
-            }
-        }
+        apply_auth(anchor, &key[..kl], put.then_some(&val[..vl]));
         p += 4 + kl + vl;
     }
     if live {
@@ -5672,39 +5851,96 @@ fn answer_member(anchor: &mut AnchorState, slot_idx: usize, strm: usize) {
     anchor.slots[slot_idx].free_stream(strm);
 }
 
-/// Route a lease control op (grant/keepalive/revoke) to the lease's
-/// current manager through the session layer, so the lease — and its
-/// live keepalive stream — can be handed off between managers without
-/// expiring.
-fn lease_session_ctrl(anchor: &mut AnchorState, ctrl: u8, lease_id: u64, ttl_ms: u32) {
-    if ctrl == LEASE_CTRL_GRANT {
-        let mut sink = lease_sink!(anchor);
-        let _ = anchor.lsa.attach(CLASS_LEASE, lease_id, 0, 0, &mut sink);
-    }
-    let Some(sess) = anchor.lsa.find_app(CLASS_LEASE, lease_id) else {
-        return;
-    };
+/// Send a lease control op to the manager serving session `sess`, through
+/// the session layer, so the lease — and its live keepalive stream — can be
+/// handed off between managers without expiring. `false`: neither the
+/// channel nor the session's hold has room for it.
+fn send_lease_op(
+    anchor: &mut AnchorState,
+    sess: usize,
+    ctrl: u8,
+    lease_id: u64,
+    ttl_ms: u32,
+) -> bool {
     // Body after the 20-byte session header (stamped by forward):
     //   [ctrl:1][lease_id:8][ttl_ms:4][tenant:4]
     let mut body = [0u8; sc::SESSION_HEADER + 1 + 8 + 4 + 4];
-    let mut end = sc::SESSION_HEADER;
-    body[end] = ctrl;
-    end += 1;
-    body[end..end + 8].copy_from_slice(&lease_id.to_le_bytes());
-    end += 8;
-    body[end..end + 4].copy_from_slice(&ttl_ms.to_le_bytes());
-    end += 4;
-    body[end..end + 4].copy_from_slice(&DEFAULT_TENANT.to_le_bytes());
-    end += 4;
-    {
+    let at = sc::SESSION_HEADER;
+    body[at] = ctrl;
+    body[at + 1..at + 9].copy_from_slice(&lease_id.to_le_bytes());
+    body[at + 9..at + 13].copy_from_slice(&ttl_ms.to_le_bytes());
+    body[at + 13..at + 17].copy_from_slice(&DEFAULT_TENANT.to_le_bytes());
+    let mut sink = lease_sink!(anchor);
+    anchor.lsa.forward(sess, MSG_LEASE_CTRL, &body, &mut sink)
+}
+
+/// Open a session for lease `id` and grant it there: both, or neither.
+fn grant_lease(anchor: &mut AnchorState, id: u64, ttl_ms: u32) -> Result<(), AttachError> {
+    let sess = {
         let mut sink = lease_sink!(anchor);
-        let _ = anchor
-            .lsa
-            .forward(sess, MSG_LEASE_CTRL, &body[..end], &mut sink);
+        anchor.lsa.attach(CLASS_LEASE, id, 0, 0, &mut sink)?
+    };
+    if send_lease_op(anchor, sess, LEASE_CTRL_GRANT, id, ttl_ms) {
+        return Ok(());
     }
-    if ctrl == LEASE_CTRL_REVOKE {
-        let mut sink = lease_sink!(anchor);
-        anchor.lsa.detach(sess, sc::DETACH_NORMAL, &mut sink);
+    let mut sink = lease_sink!(anchor);
+    anchor.lsa.detach(sess, sc::DETACH_NORMAL, &mut sink);
+    Err(AttachError::Unsent)
+}
+
+/// Answer what waits on a session that is no more, or on an answer that was
+/// lost: no one else will.
+fn sweep_sessions(anchor: &mut AnchorState) {
+    anchor.sweep_due = false;
+    let now = anchor.now_ms();
+    for si in 0..MAX_CONNS {
+        if anchor.slots[si].conn_id == SLOT_FREE {
+            continue;
+        }
+        for st in 0..MAX_STREAMS_PER_CONN {
+            let s = &anchor.slots[si].streams[st];
+            let (id, since) = (s.pending_lease_id, s.lease_since_ms);
+            if id != 0 && s.method != GrpcMethod::LeaseRevoke {
+                let live = anchor.live_lease(id).is_some();
+                if !live || now.saturating_sub(since) > LEASE_ANSWER_MS {
+                    lease_unanswered(anchor, si, st, id, live);
+                }
+            }
+            for i in 0..WATCHES_PER_STREAM {
+                let w = anchor.slots[si].streams[st].watches[i];
+                if w.app == 0 || anchor.wsa.find_app(CLASS_WATCH, w.app as u64).is_some() {
+                    continue;
+                }
+                anchor.slots[si].streams[st].watches[i] = WatchEnt::FREE;
+                let reason = b"lattice: the watch's registry is gone";
+                send_watch_response_full(anchor, si, st, w.client, false, true, None, 0, reason);
+            }
+        }
+    }
+}
+
+/// Lease `id`'s manager will not answer this stream: a lease that ended
+/// answers as ended, anything else as unavailable.
+fn lease_unanswered(anchor: &mut AnchorState, slot_idx: usize, strm: usize, id: u64, live: bool) {
+    let s = &mut anchor.slots[slot_idx].streams[strm];
+    let (stream_id, method) = (s.stream_id, s.method);
+    s.pending_lease_id = 0;
+    match method {
+        GrpcMethod::LeaseTimeToLive if !live => {
+            answer_lease_ttl(anchor, slot_idx, strm, id, -1, 0);
+        }
+        GrpcMethod::LeaseKeepAlive if !live => {
+            send_lease_response(anchor, slot_idx, strm, id, 0);
+            dispatch_streaming(anchor, slot_idx, strm);
+        }
+        _ => {
+            if method == GrpcMethod::LeaseGrant {
+                // Granted or not, the client is not told it holds it.
+                let _ = end_lease(anchor, id);
+            }
+            send_grpc_error(anchor, slot_idx, stream_id, 14);
+            anchor.slots[slot_idx].free_stream(strm);
+        }
     }
 }
 
@@ -5742,7 +5978,8 @@ unsafe fn poll_lease_session(anchor: &mut AnchorState, worker_idx: u8) -> bool {
         let mut tmp = [0u8; SCRATCH_BUF_SIZE];
         tmp[..len].copy_from_slice(&anchor.scratch[..len]);
         let mut sink = lease_sink!(anchor);
-        let _ = anchor.lsa.on_frame(worker_idx, mt, &tmp[..len], &mut sink);
+        let act = anchor.lsa.on_frame(worker_idx, mt, &tmp[..len], &mut sink);
+        anchor.sweep_due |= act != AnchorAction::None;
     }
     true
 }
@@ -5779,7 +6016,8 @@ unsafe fn poll_watch_session(anchor: &mut AnchorState, worker_idx: u8) -> bool {
         }
         anchor.watch_parked_len[w] = 0;
         let mut sink = watch_sink!(anchor);
-        let _ = anchor.wsa.on_frame(worker_idx, mt, &tmp[..len], &mut sink);
+        let act = anchor.wsa.on_frame(worker_idx, mt, &tmp[..len], &mut sink);
+        anchor.sweep_due |= act != AnchorAction::None;
         return true;
     }
     let chan = if worker_idx == 0 {
@@ -5823,7 +6061,8 @@ unsafe fn poll_watch_session(anchor: &mut AnchorState, worker_idx: u8) -> bool {
             return true;
         }
         let mut sink = watch_sink!(anchor);
-        let _ = anchor.wsa.on_frame(worker_idx, mt, &tmp[..len], &mut sink);
+        let act = anchor.wsa.on_frame(worker_idx, mt, &tmp[..len], &mut sink);
+        anchor.sweep_due |= act != AnchorAction::None;
     }
     true
 }
@@ -5871,11 +6110,17 @@ fn lease_step(anchor: &mut AnchorState) {
     }
     if anchor.lease_ctrl_out >= 0 {
         let mut sink = lease_sink!(anchor);
-        let _ = anchor.lsa.step(&mut sink);
+        let act = anchor.lsa.step(&mut sink);
+        anchor.sweep_due |= act != AnchorAction::None;
     }
     if anchor.watch_ctrl_out >= 0 {
         let mut sink = watch_sink!(anchor);
-        let _ = anchor.wsa.step(&mut sink);
+        let act = anchor.wsa.step(&mut sink);
+        anchor.sweep_due |= act != AnchorAction::None;
+    }
+    // Now and then, too, for an answer lost with no session ending.
+    if anchor.sweep_due || anchor.step_ctr.is_multiple_of(256) {
+        sweep_sessions(anchor);
     }
     if anchor.lsa.relocations != anchor.lease_relocations_seen {
         anchor.lease_relocations_seen = anchor.lsa.relocations;
@@ -5938,7 +6183,7 @@ fn itoa_u16(mut v: u16, out: &mut [u8; 5]) -> &[u8] {
 // ── Lease reply path ──────────────────────────────────────────────────
 
 /// Drain one `MSG_LEASE_STATE` envelope from `lease_in`, rendezvous
-/// with the stream that issued the grant / revoke (via `lease_id`),
+/// with the stream that asked (via `lease_id`),
 /// and emit the gRPC response frames. Returns `true` if an envelope
 /// was consumed so the per-tick loop in `module_step` can keep
 /// draining until the channel is empty.
@@ -5947,9 +6192,8 @@ fn itoa_u16(mut v: u16, out: &mut [u8; 5]) -> &[u8] {
 ///   `[session_id:16][epoch:4][lease_id:8][status:1][ttl_ms:4]
 ///    [granted_at:8][keepalive_deadline:8]` = 49 bytes
 ///
-/// `status = LEASE_STATE_GONE` is the manager's "lease no longer
-/// exists" reply. For a grant that's an allocation failure → gRPC
-/// INTERNAL (13); for a revoke it is the expected success path.
+/// `status = LEASE_STATE_GONE` is the manager's "no such lease" reply:
+/// for a grant, that it has no room for one.
 unsafe fn poll_lease_in(anchor: &mut AnchorState) -> bool {
     if anchor.lease_in < 0 {
         return false;
@@ -6012,244 +6256,179 @@ unsafe fn poll_lease_in(anchor: &mut AnchorState) -> bool {
     let method = anchor.slots[slot_idx].streams[strm].method;
     let stream_id = anchor.slots[slot_idx].streams[strm].stream_id;
 
-    match method {
-        GrpcMethod::LeaseRevoke => {
-            // The lease is gone; its keys go before the answer.
-            anchor.slots[slot_idx].streams[strm].pending_lease_id = 0;
-            anchor.slots[slot_idx].streams[strm].body_buf[0..8]
-                .copy_from_slice(&lease_id.to_le_bytes());
-            stream_lease_op(anchor, slot_idx, strm, KV_OP_LEASE_REVOKE, lease_id);
-            return true;
-        }
-        GrpcMethod::LeaseTimeToLive => {
-            anchor.slots[slot_idx].streams[strm].pending_lease_id = 0;
-            let keys = anchor.slots[slot_idx].streams[strm].body_buf[0] != 0;
-            if lease_status == wire::LEASE_STATE_GONE {
-                answer_lease_ttl(anchor, slot_idx, strm, lease_id, -1, 0);
-            } else {
-                let ttl_s = (deadline.saturating_sub(now) / 1000) as i64;
-                let granted_s = i64::from(ttl_from_mgr / 1000);
-                if keys {
-                    stash_lease_ttl(anchor, slot_idx, strm, lease_id, ttl_s, granted_s);
-                    let s = &mut anchor.slots[slot_idx].streams[strm];
-                    s.body_buf[24..26].copy_from_slice(&0u16.to_le_bytes());
-                    s.body_len = 26;
-                    request_lease_keys(anchor, slot_idx, strm, lease_id, &[]);
-                } else {
-                    answer_lease_ttl(anchor, slot_idx, strm, lease_id, ttl_s, granted_s);
-                }
-            }
-            return true;
-        }
-        _ => {}
-    }
+    anchor.slots[slot_idx].streams[strm].pending_lease_id = 0;
+    let gone = lease_status == wire::LEASE_STATE_GONE;
 
-    // status GONE means the manager has no such lease: for grant that's
-    // an allocation failure (gRPC INTERNAL); for revoke / keepalive the
-    // lease is simply gone, which the encoder maps to ttl 0.
-    let grpc_status: u8 = match (method, lease_status) {
-        (GrpcMethod::LeaseGrant, wire::LEASE_STATE_GONE) => 13,
-        _ => 0,
-    };
-    // A granted lease is written to its record before it is answered, so
-    // a restart re-grants every lease a client was told it holds.
-    if method == GrpcMethod::LeaseGrant && grpc_status == 0 {
-        anchor.slots[slot_idx].streams[strm].pending_lease_id = 0;
-        let ttl_ms = if ttl_from_mgr != 0 {
-            ttl_from_mgr
-        } else {
-            let bb = &anchor.slots[slot_idx].streams[strm].body_buf;
-            u32::from_le_bytes([bb[0], bb[1], bb[2], bb[3]])
-        };
-        let bb = &mut anchor.slots[slot_idx].streams[strm].body_buf;
-        bb[8] = GRANT_PERSISTING;
-        bb[16..24].copy_from_slice(&lease_id.to_le_bytes());
-        bb[24..28].copy_from_slice(&ttl_ms.to_le_bytes());
-        let corr = anchor.next_corr();
-        if send_lease_record(anchor, corr, slot_idx as u8, lease_id, Some(ttl_ms)) {
-            anchor.slots[slot_idx].streams[strm].pending_corr = corr;
-        } else {
-            lease_session_ctrl(anchor, LEASE_CTRL_REVOKE, lease_id, 0);
-            send_grpc_error(anchor, slot_idx, stream_id, 14);
+    match method {
+        GrpcMethod::LeaseTimeToLive => {
+            let keys = anchor.slots[slot_idx].streams[strm].body_buf[0] != 0;
+            if gone {
+                answer_lease_ttl(anchor, slot_idx, strm, lease_id, -1, 0);
+                return true;
+            }
+            let ttl_s = (deadline.saturating_sub(now) / 1000) as i64;
+            let granted_s = i64::from(ttl_from_mgr / 1000);
+            if keys {
+                stash_lease_ttl(anchor, slot_idx, strm, lease_id, ttl_s, granted_s);
+                let s = &mut anchor.slots[slot_idx].streams[strm];
+                s.body_buf[24..26].copy_from_slice(&0u16.to_le_bytes());
+                s.body_len = 26;
+                request_lease_keys(anchor, slot_idx, strm, lease_id, &[]);
+            } else {
+                answer_lease_ttl(anchor, slot_idx, strm, lease_id, ttl_s, granted_s);
+            }
+        }
+        GrpcMethod::LeaseKeepAlive => {
+            let ttl_ms = if gone { 0 } else { ttl_from_mgr };
+            send_lease_response(anchor, slot_idx, strm, lease_id, ttl_ms);
+            // The messages that came behind it, or the stream's end.
+            dispatch_streaming(anchor, slot_idx, strm);
+        }
+        _ if gone => {
+            // The manager granted nothing: there is nothing to delete.
+            if let Some(sess) = anchor.live_lease(lease_id) {
+                let mut sink = lease_sink!(anchor);
+                anchor.lsa.detach(sess, sc::DETACH_NORMAL, &mut sink);
+            }
+            send_grpc_error_msg_with(anchor, slot_idx, stream_id, 8, msg_too_many_requests);
             anchor.slots[slot_idx].free_stream(strm);
         }
-        return true;
-    }
-
-    write_lease_response_frames(
-        anchor,
-        slot_idx,
-        strm,
-        stream_id,
-        method,
-        grpc_status,
-        lease_id,
-        ttl_from_mgr,
-    );
-    anchor.slots[slot_idx].streams[strm].pending_lease_id = 0;
-    // LeaseKeepAlive is bidi-streaming: the stream stays open for
-    // further keepalives until the client closes its half. Unary lease
-    // ops (Grant / Revoke) close after their single response.
-    if !matches!(method, GrpcMethod::LeaseKeepAlive) {
-        anchor.slots[slot_idx].free_stream(strm);
+        // A granted lease is written to its record before it is answered,
+        // so a restart re-grants every lease a client was told it holds.
+        _ => {
+            let bb = &mut anchor.slots[slot_idx].streams[strm].body_buf;
+            let ttl_ms = if ttl_from_mgr != 0 {
+                ttl_from_mgr
+            } else {
+                u32::from_le_bytes([bb[0], bb[1], bb[2], bb[3]])
+            };
+            bb[8] = GRANT_PERSISTING;
+            bb[16..24].copy_from_slice(&lease_id.to_le_bytes());
+            bb[24..28].copy_from_slice(&ttl_ms.to_le_bytes());
+            let corr = anchor.next_corr();
+            if send_lease_record(anchor, corr, slot_idx as u8, lease_id, Some(ttl_ms)) {
+                anchor.slots[slot_idx].streams[strm].pending_corr = corr;
+            } else {
+                let _ = end_lease(anchor, lease_id);
+                send_grpc_error(anchor, slot_idx, stream_id, 14);
+                anchor.slots[slot_idx].free_stream(strm);
+            }
+        }
     }
     true
 }
 
-#[allow(
-    clippy::too_many_arguments,
-    reason = "a lease answer's frames name the stream's slot, stream and id, and the lease \
-              answer's method, status, id and TTL"
-)]
-fn write_lease_response_frames(
+/// Answer a stream's LeaseGrant, or one message of its LeaseKeepAlive
+/// (which stays open; TTL 0 reads as a lease that is gone). One that does
+/// not fit ends the stream as the overload it is.
+fn send_lease_response(
     anchor: &mut AnchorState,
     slot_idx: usize,
     strm: usize,
-    stream_id: u32,
-    method: GrpcMethod,
-    grpc_status: u8,
     lease_id: u64,
-    ttl_from_mgr: u32,
+    ttl_ms: u32,
 ) {
-    // Build the protobuf payload into scratch. A lease op's header names
-    // the store's current revision, as etcd's does.
-    let ids = anchor.header_ids();
-    let rev = anchor.last_rev.max(1);
-    let data_len = {
-        let scratch = &mut anchor.scratch[..SCRATCH_BUF_SIZE];
-        // Reserve the 5-byte gRPC message header; encode the protobuf
-        // body, then back-patch the length prefix.
-        if scratch.len() < GRPC_FRAME_HEADER_LEN {
-            0
-        } else {
-            let mut proto_off: usize = 0;
-            let proto_buf = &mut scratch[GRPC_FRAME_HEADER_LEN..];
-            let ok = match method {
-                GrpcMethod::LeaseGrant => {
-                    // For grant, prefer the ttl the manager returned (which
-                    // round-tripped through it); fall back to what we
-                    // stashed when the manager echoes 0.
-                    let stashed_ttl_ms = {
-                        let bb = &anchor.slots[slot_idx].streams[strm].body_buf[..4];
-                        u32::from_le_bytes([bb[0], bb[1], bb[2], bb[3]])
-                    };
-                    let ttl_ms = if ttl_from_mgr != 0 {
-                        ttl_from_mgr
-                    } else {
-                        stashed_ttl_ms
-                    };
-                    let ttl_sec = (ttl_ms / 1000) as i64;
-                    build_lease_grant_response(
-                        proto_buf,
-                        &mut proto_off,
-                        rev,
-                        lease_id as i64,
-                        ttl_sec,
-                    )
-                    .is_some()
-                }
-                GrpcMethod::LeaseRevoke => {
-                    build_lease_revoke_response(proto_buf, &mut proto_off, rev).is_some()
-                }
-                GrpcMethod::LeaseKeepAlive => {
-                    // Manager echoes ttl_ms; convert to seconds.
-                    // ttl=0 from manager means "no such lease" — propagate
-                    // (etcd clients treat ttl=0 as a revoke signal).
-                    let ttl_sec = (ttl_from_mgr / 1000) as i64;
-                    build_lease_keepalive_response(
-                        proto_buf,
-                        &mut proto_off,
-                        rev,
-                        lease_id as i64,
-                        ttl_sec,
-                    )
-                    .is_some()
-                }
-                _ => false,
-            };
-            // Who answers: the builders wrote a placeholder identity.
-            let stamped = if ok {
-                etcd_codec::stamp_header(&mut scratch[GRPC_FRAME_HEADER_LEN..], proto_off, &ids)
-            } else {
-                None
-            };
-            if let Some(proto_off) = stamped {
-                // Back-patch the gRPC message header
-                // [compressed:1][length:4 BE] over the reserved bytes.
-                scratch[0] = 0;
-                scratch[1] = ((proto_off >> 24) & 0xFF) as u8;
-                scratch[2] = ((proto_off >> 16) & 0xFF) as u8;
-                scratch[3] = ((proto_off >> 8) & 0xFF) as u8;
-                scratch[4] = (proto_off & 0xFF) as u8;
-                GRPC_FRAME_HEADER_LEN + proto_off
-            } else {
-                0
-            }
-        }
-    };
-
-    let streaming = matches!(method, GrpcMethod::LeaseKeepAlive);
-
-    let mut data_holder = [0u8; STREAM_BODY_MAX];
-    let copy_len = data_len.min(STREAM_BODY_MAX);
-    data_holder[..copy_len].copy_from_slice(&anchor.scratch[..copy_len]);
-
-    // First response on a streaming RPC sends the response HEADERS;
-    // subsequent responses skip them. Unary RPCs always send HEADERS.
-    let need_headers = if streaming {
-        !anchor.slots[slot_idx].streams[strm].response_headers_sent
+    let grant = anchor.slots[slot_idx].streams[strm].method == GrpcMethod::LeaseGrant;
+    let stream_id = anchor.slots[slot_idx].streams[strm].stream_id;
+    // A lease op's header names the store's current revision, as etcd's
+    // does.
+    let (ids, rev) = (anchor.header_ids(), anchor.last_rev.max(1));
+    let (id, ttl_s) = (lease_id as i64, i64::from(ttl_ms / 1000));
+    let mut off = 0usize;
+    let out = &mut anchor.resp_out[GRPC_FRAME_HEADER_LEN..];
+    let built = if grant {
+        build_lease_grant_response(out, &mut off, rev, id, ttl_s)
     } else {
-        true
+        build_lease_keepalive_response(out, &mut off, rev, id, ttl_s)
     };
-
-    if need_headers {
-        let mut hdr_block = [0u8; 64];
-        let mut hoff = 0;
-        if build_response_headers_block(&mut hdr_block, &mut hoff).is_none() {
-            return;
-        }
-        let slot = &mut anchor.slots[slot_idx];
-        let _ = append_frame(
-            slot,
-            FrameType::Headers as u8,
-            FLAG_END_HEADERS,
-            stream_id,
-            &hdr_block[..hoff],
-        );
-        if streaming {
-            anchor.slots[slot_idx].streams[strm].response_headers_sent = true;
-        }
-    }
-
-    if grpc_status == 0 && copy_len > 0 {
-        let slot = &mut anchor.slots[slot_idx];
-        let _ = append_frame(
-            slot,
-            FrameType::Data as u8,
-            0,
-            stream_id,
-            &data_holder[..copy_len],
-        );
-    }
-
-    if !streaming {
-        let mut trail_block = [0u8; 64];
-        let mut toff = 0;
-        if build_grpc_trailers_block(&mut trail_block, &mut toff, grpc_status).is_none() {
-            return;
-        }
-        let slot = &mut anchor.slots[slot_idx];
-        let _ = append_frame(
-            slot,
-            FrameType::Headers as u8,
-            FLAG_END_HEADERS | FLAG_END_STREAM,
-            stream_id,
-            &trail_block[..toff],
-        );
+    let off = if built.is_some() { off } else { 0 };
+    let len = grpc_message(&mut anchor.resp_out, &ids, off);
+    let mut trail = [0u8; 160];
+    let toff = if grant {
+        trailers(&mut trail, 0, &[])
+    } else {
+        0
+    };
+    if len == 0 || !send_message(anchor, slot_idx, strm, len, &trail[..toff]) {
+        send_grpc_error(anchor, slot_idx, stream_id, 8);
+        anchor.slots[slot_idx].free_stream(strm);
     }
 }
 
+/// Finish the gRPC message whose protobuf is `out[5..5 + len]`: its header's
+/// identity stamped and its frame header written. The whole length (0 when
+/// there is none).
+fn grpc_message(out: &mut [u8], ids: &etcd_codec::HeaderIds, len: usize) -> usize {
+    if len == 0 {
+        return 0;
+    }
+    let Some(n) = etcd_codec::stamp_header(&mut out[GRPC_FRAME_HEADER_LEN..], len, ids) else {
+        return 0;
+    };
+    out[0] = 0;
+    out[1..GRPC_FRAME_HEADER_LEN].copy_from_slice(&(n as u32).to_be_bytes());
+    GRPC_FRAME_HEADER_LEN + n
+}
+
 // ── Watch reply path ──────────────────────────────────────────────────
+
+/// Dispatch every complete request a bidi-streaming call's body holds.
+/// One DATA frame can carry several gRPC messages, or the end of one and
+/// the whole of the next; each dispatch consumes one, so a message left
+/// behind would wait for a DATA frame that may never come (a client
+/// creating several watches at once and then only listening).
+///
+/// None is taken before the anchor's records have loaded (no user, and no
+/// lease, is known yet), and no keepalive while the one before it waits for
+/// its answer; what resumes calls this again.
+fn dispatch_streaming(anchor: &mut AnchorState, slot_idx: usize, strm: usize) {
+    let at = anchor.stream_ref(slot_idx, strm);
+    if at.stream_id == STREAM_FREE {
+        return;
+    }
+    if !records_loaded(anchor) {
+        if records_failing(anchor) {
+            send_grpc_error_msg_with(
+                anchor,
+                slot_idx,
+                at.stream_id,
+                14,
+                msg_auth_store_unavailable,
+            );
+            anchor.slots[slot_idx].free_stream(strm);
+        }
+        return;
+    }
+    let keepalive = anchor.slots[slot_idx].streams[strm].method == GrpcMethod::LeaseKeepAlive;
+    loop {
+        let s = &anchor.slots[slot_idx].streams[strm];
+        let before = s.body_len;
+        if s.pending_lease_id != 0 {
+            return;
+        }
+        if before < GRPC_FRAME_HEADER_LEN {
+            break;
+        }
+        if keepalive {
+            dispatch_lease_keepalive_message(anchor, slot_idx, strm);
+        } else {
+            dispatch_watch_message(anchor, slot_idx, strm);
+        }
+        if !anchor.alive(&at) {
+            return;
+        }
+        // An incomplete message is left whole: nothing consumed.
+        if anchor.slots[slot_idx].streams[strm].body_len >= before {
+            break;
+        }
+    }
+    // A client that has sent its last keepalive, all of them answered, waits
+    // for the end. Watches outlive their client's half of the stream.
+    if keepalive && anchor.slots[slot_idx].streams[strm].end_stream_seen {
+        send_grpc_error(anchor, slot_idx, at.stream_id, 0);
+        anchor.slots[slot_idx].free_stream(strm);
+    }
+}
 
 /// Process one bidi-streaming `WatchRequest` sitting in the stream's
 /// body_buf. Strips the 5-byte gRPC framing, parses the protobuf,
@@ -6265,31 +6444,6 @@ fn write_lease_response_frames(
 ///
 /// After dispatch the request body is consumed so subsequent
 /// WatchRequests on the same stream don't see stale bytes.
-/// Dispatch every complete request a bidi-streaming call's body holds.
-/// One DATA frame can carry several gRPC messages, or the end of one and
-/// the whole of the next; each dispatch consumes one, so a message left
-/// behind would wait for a DATA frame that may never come (a client
-/// creating several watches at once and then only listening).
-fn dispatch_streaming(anchor: &mut AnchorState, slot_idx: usize, strm: usize, method: GrpcMethod) {
-    loop {
-        let before = anchor.slots[slot_idx].streams[strm].body_len;
-        if before < GRPC_FRAME_HEADER_LEN {
-            return;
-        }
-        match method {
-            GrpcMethod::Watch => dispatch_watch_message(anchor, slot_idx, strm),
-            GrpcMethod::LeaseKeepAlive => dispatch_lease_keepalive_message(anchor, slot_idx, strm),
-            _ => return,
-        }
-        // An incomplete message is left whole (nothing consumed); a freed
-        // stream's method is no longer this one.
-        let st = &anchor.slots[slot_idx].streams[strm];
-        if st.body_len >= before || st.method != method {
-            return;
-        }
-    }
-}
-
 fn dispatch_watch_message(anchor: &mut AnchorState, slot_idx: usize, strm: usize) {
     let stream_id = anchor.slots[slot_idx].streams[strm].stream_id;
     let body_len = anchor.slots[slot_idx].streams[strm].body_len;
@@ -6393,7 +6547,6 @@ fn dispatch_watch_message(anchor: &mut AnchorState, slot_idx: usize, strm: usize
                         anchor,
                         slot_idx,
                         strm,
-                        stream_id,
                         -1,
                         true,
                         true,
@@ -6419,7 +6572,7 @@ fn dispatch_watch_message(anchor: &mut AnchorState, slot_idx: usize, strm: usize
             let Some(free) = free.filter(|_| !taken && key_len != usize::MAX) else {
                 // A duplicate id, or the stream's watches are all in use:
                 // refused as upstream refuses — created and canceled at once.
-                send_watch_response(anchor, slot_idx, strm, stream_id, client, true, true, None);
+                send_watch_response(anchor, slot_idx, strm, client, true, true, None);
                 return;
             };
             anchor.slots[slot_idx].streams[strm].watches[free] = WatchEnt {
@@ -6428,18 +6581,36 @@ fn dispatch_watch_message(anchor: &mut AnchorState, slot_idx: usize, strm: usize
                 prev_kv,
             };
             let app = wid as u64;
+            let busy = |anchor: &mut AnchorState| {
+                anchor.slots[slot_idx].streams[strm].watches[free] = WatchEnt::FREE;
+                let mut m = [0u8; 96];
+                let n = msg_too_many_requests(&mut m);
+                send_watch_response_full(
+                    anchor,
+                    slot_idx,
+                    strm,
+                    client,
+                    true,
+                    true,
+                    None,
+                    0,
+                    &m[..n],
+                );
+            };
             // The watch is a session. ATTACH it on the active registry;
             // forward holds the DEFINE until ATTACHED lands, then the
             // registry admits it. A handoff can later move the watch to
             // the standby registry without breaking the stream.
-            {
+            let attached = {
                 let mut sink = watch_sink!(anchor);
-                let _ = anchor
+                anchor
                     .wsa
-                    .attach(CLASS_WATCH, app, slot_idx as u16, stream_id, &mut sink);
-            }
-            let Some(sess) = anchor.wsa.find_app(CLASS_WATCH, app) else {
-                send_watch_response(anchor, slot_idx, strm, stream_id, client, true, false, None);
+                    .attach(CLASS_WATCH, app, slot_idx as u16, stream_id, &mut sink)
+            };
+            let Ok(sess) = attached else {
+                // Every session is taken, or the registry's channel is
+                // full: no watch, and the client is told so.
+                busy(anchor);
                 return;
             };
             // MSG_WATCH_CTRL define body, after the 20-byte session header
@@ -6483,10 +6654,10 @@ fn dispatch_watch_message(anchor: &mut AnchorState, slot_idx: usize, strm: usize
                 // watch answered `created` would never see an event.
                 // Refused as upstream refuses — created and canceled.
                 drop_watch(anchor, slot_idx, strm, free);
-                send_watch_response(anchor, slot_idx, strm, stream_id, client, true, true, None);
+                busy(anchor);
                 return;
             }
-            send_watch_response(anchor, slot_idx, strm, stream_id, client, true, false, None);
+            send_watch_response(anchor, slot_idx, strm, client, true, false, None);
         }
         Some(WatchOp::Cancel) => {
             // One watch ends; the stream — and its other watches — stay.
@@ -6497,15 +6668,13 @@ fn dispatch_watch_message(anchor: &mut AnchorState, slot_idx: usize, strm: usize
             if let Some(i) = at {
                 drop_watch(anchor, slot_idx, strm, i);
             }
-            send_watch_response(
-                anchor, slot_idx, strm, stream_id, cancel_id, false, true, None,
-            );
+            send_watch_response(anchor, slot_idx, strm, cancel_id, false, true, None);
         }
         // A progress request: the revision every watch on the stream has
         // reached — a response with no events, not created nor canceled
         // (etcd's WatchResponse.IsProgressNotify), watch id -1.
         Some(WatchOp::Progress) => {
-            send_watch_response(anchor, slot_idx, strm, stream_id, -1, false, false, None);
+            send_watch_response(anchor, slot_idx, strm, -1, false, false, None);
         }
         None => {}
     }
@@ -6523,14 +6692,13 @@ fn send_watch_response(
     anchor: &mut AnchorState,
     slot_idx: usize,
     strm: usize,
-    stream_id: u32,
     watch_id: i64,
     created: bool,
     canceled: bool,
     event: Option<WatchEv<'_>>,
 ) {
     send_watch_response_full(
-        anchor, slot_idx, strm, stream_id, watch_id, created, canceled, event, 0, b"",
+        anchor, slot_idx, strm, watch_id, created, canceled, event, 0, b"",
     );
 }
 
@@ -6544,7 +6712,6 @@ fn send_watch_response_full(
     anchor: &mut AnchorState,
     slot_idx: usize,
     strm: usize,
-    stream_id: u32,
     watch_id: i64,
     created: bool,
     canceled: bool,
@@ -6570,7 +6737,7 @@ fn send_watch_response_full(
         compact_revision,
         cancel_reason,
     );
-    send_encoded_watch(anchor, slot_idx, strm, stream_id, data_len);
+    send_encoded_watch(anchor, slot_idx, strm, data_len);
 }
 
 /// A `WatchResponse` encoded into `resp_out` as one gRPC message: its
@@ -6590,71 +6757,31 @@ fn encode_watch_response(
     compact_revision: i64,
     cancel_reason: &[u8],
 ) -> usize {
-    // Encode protobuf into scratch (after 5-byte gRPC frame header).
-    {
-        let scratch = resp_out;
-        if scratch.len() < GRPC_FRAME_HEADER_LEN {
-            0
-        } else {
-            let mut proto_off: usize = 0;
-            let proto_buf = &mut scratch[GRPC_FRAME_HEADER_LEN..];
-            let ok = build_watch_response_header_full(
-                proto_buf,
-                &mut proto_off,
-                header_rev,
-                watch_id,
-                created,
-                canceled,
-                compact_revision,
-                cancel_reason,
+    let mut off = 0usize;
+    let proto = &mut resp_out[GRPC_FRAME_HEADER_LEN..];
+    let built = build_watch_response_header_full(
+        proto,
+        &mut off,
+        header_rev,
+        watch_id,
+        created,
+        canceled,
+        compact_revision,
+        cancel_reason,
+    )
+    .is_some()
+        && event.is_none_or(|ev| {
+            etcd_codec::write_watch_event_full(
+                proto, &mut off, ev.kind, ev.key, ev.value, ev.meta, ev.prev,
             )
-            .is_some();
-            let ok = if ok {
-                if let Some(ev) = event {
-                    etcd_codec::write_watch_event_full(
-                        proto_buf,
-                        &mut proto_off,
-                        ev.kind,
-                        ev.key,
-                        ev.value,
-                        ev.meta,
-                        ev.prev,
-                    )
-                    .is_some()
-                } else {
-                    true
-                }
-            } else {
-                false
-            };
-            let stamped = if ok {
-                etcd_codec::stamp_header(&mut scratch[GRPC_FRAME_HEADER_LEN..], proto_off, ids)
-            } else {
-                None
-            };
-            if let Some(proto_off) = stamped {
-                scratch[0] = 0;
-                scratch[1] = ((proto_off >> 24) & 0xFF) as u8;
-                scratch[2] = ((proto_off >> 16) & 0xFF) as u8;
-                scratch[3] = ((proto_off >> 8) & 0xFF) as u8;
-                scratch[4] = (proto_off & 0xFF) as u8;
-                GRPC_FRAME_HEADER_LEN + proto_off
-            } else {
-                0
-            }
-        }
-    }
+            .is_some()
+        });
+    grpc_message(resp_out, ids, if built { off } else { 0 })
 }
 
 /// Write the `WatchResponse` encoded in `resp_out[..data_len]` as HTTP/2
 /// frames on the open stream (HEADERS first, once).
-fn send_encoded_watch(
-    anchor: &mut AnchorState,
-    slot_idx: usize,
-    strm: usize,
-    stream_id: u32,
-    data_len: usize,
-) {
+fn send_encoded_watch(anchor: &mut AnchorState, slot_idx: usize, strm: usize, data_len: usize) {
     if data_len == 0 {
         // A response that could not be encoded is a fault, counted —
         // never a silent gap in the stream.
@@ -6662,49 +6789,17 @@ fn send_encoded_watch(
         return;
     }
 
-    let copy_len = data_len;
-    let need = 2 * FRAME_HEADER_LEN + 64 + copy_len;
-    if anchor.slots[slot_idx].send_len + need > SEND_BUF_SIZE {
+    if !send_message(anchor, slot_idx, strm, data_len, &[]) {
         // The client is not draining its stream: the event cannot be
-        // queued, and a watch that silently skips one would lie.
+        // queued, and a watch that silently skips one would lie. Its
+        // connection closes; etcd's clients reconnect and resume each watch
+        // from the last revision they saw.
         anchor.m_net_errors += 1;
-        // Its connection closes; etcd's clients reconnect and resume each
-        // watch from the last revision they saw.
-        let last = anchor.slots[slot_idx].last_stream_id;
-        let _ = send_goaway(
-            &mut anchor.slots[slot_idx],
-            last,
-            etcd_codec::ERROR_ENHANCE_YOUR_CALM,
-        );
-        anchor.slots[slot_idx].phase = SlotPhase::Closing;
-        return;
+        let slot = &mut anchor.slots[slot_idx];
+        let last = slot.last_stream_id;
+        let _ = send_goaway(slot, last, etcd_codec::ERROR_ENHANCE_YOUR_CALM);
+        slot.phase = SlotPhase::Closing;
     }
-
-    let need_headers = !anchor.slots[slot_idx].streams[strm].response_headers_sent;
-    if need_headers {
-        let mut hdr_block = [0u8; 64];
-        let mut hoff = 0;
-        if build_response_headers_block(&mut hdr_block, &mut hoff).is_some() {
-            let slot = &mut anchor.slots[slot_idx];
-            let _ = append_frame(
-                slot,
-                FrameType::Headers as u8,
-                FLAG_END_HEADERS,
-                stream_id,
-                &hdr_block[..hoff],
-            );
-            anchor.slots[slot_idx].streams[strm].response_headers_sent = true;
-        }
-    }
-
-    let slot = &mut anchor.slots[slot_idx];
-    let _ = append_frame(
-        slot,
-        FrameType::Data as u8,
-        0,
-        stream_id,
-        &anchor.resp_out[..copy_len],
-    );
 }
 
 /// End watch `i` of a stream: its registry session detached (no more
@@ -6817,7 +6912,6 @@ unsafe fn poll_watch_in(anchor: &mut AnchorState) -> bool {
     if op_byte == WATCH_FRAME_OP_COMPACTED {
         // That watch ends canceled; the stream carries on for the others.
         if let Some((slot_idx, strm, client)) = anchor.find_watch_stream(watch_id) {
-            let stream_id = anchor.slots[slot_idx].streams[strm].stream_id;
             if let Some(i) = anchor.slots[slot_idx].streams[strm]
                 .watches
                 .iter()
@@ -6831,7 +6925,6 @@ unsafe fn poll_watch_in(anchor: &mut AnchorState) -> bool {
                 anchor,
                 slot_idx,
                 strm,
-                stream_id,
                 client,
                 false,
                 true,
@@ -6923,7 +7016,6 @@ unsafe fn poll_watch_in(anchor: &mut AnchorState) -> bool {
     let Some((slot_idx, strm, client)) = anchor.find_watch_stream(watch_id) else {
         return true;
     };
-    let stream_id = anchor.slots[slot_idx].streams[strm].stream_id;
     let wants_prev = anchor.slots[slot_idx].streams[strm]
         .watches
         .iter()
@@ -6935,7 +7027,6 @@ unsafe fn poll_watch_in(anchor: &mut AnchorState) -> bool {
         anchor,
         slot_idx,
         strm,
-        stream_id,
         client,
         false,
         false,
@@ -6957,7 +7048,9 @@ unsafe fn poll_net_in(anchor: &mut AnchorState) -> bool {
         return false;
     }
     let sys = anchor.syscalls;
-    if sys.is_null() {
+    // Nothing more is read while a close is owed: the channel with no room
+    // for it would have none for the next.
+    if sys.is_null() || !anchor.owed_close.settled(&*sys, anchor.net_out) {
         return false;
     }
     let poll = ((*sys).channel_poll)(anchor.net_in, POLL_IN);
@@ -7015,7 +7108,7 @@ unsafe fn poll_net_in(anchor: &mut AnchorState) -> bool {
                 if anchor.alloc_slot(new_id).is_some() {
                     dev_log(&*sys, 3, b"[etcd_anc] accepted".as_ptr(), 19);
                 } else {
-                    let _ = net_send_close_pic(anchor, new_id);
+                    anchor.owed_close.close(&*sys, anchor.net_out, new_id);
                     dev_log(
                         &*sys,
                         2,
@@ -7032,7 +7125,10 @@ unsafe fn poll_net_in(anchor: &mut AnchorState) -> bool {
                 };
                 let data_start = CONN_ID_LEN;
                 let data_end = payload_len;
-                if let Some(idx) = anchor.find_slot(conn_id) {
+                let open = anchor
+                    .find_slot(conn_id)
+                    .filter(|&i| anchor.slots[i].phase == SlotPhase::Open);
+                if let Some(idx) = open {
                     // Move data from scratch into the slot's recv_buf
                     // before doing anything else (scratch is needed
                     // by downstream send paths). Then run the frame
@@ -7058,8 +7154,13 @@ unsafe fn poll_net_in(anchor: &mut AnchorState) -> bool {
         NET_MSG_CLOSED => {
             if let Some(conn_id) = frame_conn {
                 if let Some(idx) = anchor.find_slot(conn_id) {
+                    if conn_close::peer_finished(&anchor.scratch[..payload_len]) {
+                        anchor.slots[idx].peer_done = true;
+                        return true;
+                    }
                     drop_slot_watches(anchor, idx);
                     anchor.free_slot(idx);
+                    anchor.owed_close.close(&*sys, anchor.net_out, conn_id);
                     dev_log(&*sys, 3, b"[etcd_anc] client closed".as_ptr(), 24);
                 }
             }
@@ -7076,6 +7177,7 @@ unsafe fn poll_net_in(anchor: &mut AnchorState) -> bool {
                 if let Some(idx) = anchor.find_slot(conn_id) {
                     drop_slot_watches(anchor, idx);
                     anchor.free_slot(idx);
+                    anchor.owed_close.close(&*sys, anchor.net_out, conn_id);
                     anchor.m_net_errors += 1;
                 }
             }
@@ -7120,26 +7222,6 @@ unsafe fn net_send_bind_pic(anchor: &mut AnchorState) -> bool {
     wrote > 0
 }
 
-unsafe fn net_send_close_pic(anchor: &mut AnchorState, conn_id: u16) -> bool {
-    let sys = anchor.syscalls;
-    let out_chan = anchor.net_out;
-    if sys.is_null() || out_chan < 0 {
-        return false;
-    }
-    let payload = abi::contracts::net::net_proto::close(conn_id, false);
-    let scratch = anchor.scratch.as_mut_ptr();
-    let wrote = net_write_frame(
-        &*sys,
-        out_chan,
-        NET_CMD_CLOSE,
-        payload.as_ptr(),
-        payload.len(),
-        scratch,
-        SCRATCH_BUF_SIZE,
-    );
-    wrote > 0
-}
-
 /// Process whatever's in `slot.recv_buf`: validate the HTTP/2
 /// preface on first call, then loop consuming frames until nothing
 /// more fits or a fatal error fires.
@@ -7163,11 +7245,13 @@ fn process_slot_recv(anchor: &mut AnchorState, slot_idx: usize) {
             slot.phase = SlotPhase::Closing;
             return;
         }
-        slot.settings_sent = true;
     }
 
-    loop {
-        match process_one_frame(anchor, slot_idx) {
+    let mut at = 0usize;
+    while anchor.slots[slot_idx].phase == SlotPhase::Open {
+        let (action, len) = process_one_frame(anchor, slot_idx, at);
+        at += len;
+        match action {
             FrameAction::Done => continue,
             FrameAction::Wait => break,
             FrameAction::Fatal => {
@@ -7175,31 +7259,47 @@ fn process_slot_recv(anchor: &mut AnchorState, slot_idx: usize) {
                 let last = slot.last_stream_id;
                 let _ = send_goaway(slot, last, ERROR_PROTOCOL_ERROR);
                 slot.phase = SlotPhase::Closing;
-                break;
             }
         }
     }
+    let slot = &mut anchor.slots[slot_idx];
+    slot.recv_buf.copy_within(at..slot.recv_len, 0);
+    slot.recv_len -= at;
 }
 
+/// Send what each connection's peer has window for, and close the
+/// connections that are done: one given up, or one whose client finished
+/// sending and has had every answer it waits for.
 unsafe fn flush_slots(anchor: &mut AnchorState) {
-    let mut i = 0;
-    while i < MAX_CONNS {
-        let (conn_id, send_len, phase) = {
-            let s = &anchor.slots[i];
-            (s.conn_id, s.send_len, s.phase)
+    let sys = anchor.syscalls;
+    if sys.is_null() || !anchor.owed_close.settled(&*sys, anchor.net_out) {
+        return;
+    }
+    for i in 0..MAX_CONNS {
+        let (conn_id, ready, over) = {
+            let s = &mut anchor.slots[i];
+            if s.conn_id == SLOT_FREE {
+                continue;
+            }
+            send_credit(s);
+            if s.send_len > s.send_ready {
+                s.flow
+                    .release(&mut s.send_buf, &mut s.send_ready, &mut s.send_len);
+            }
+            // What the windows still hold back then never goes: a peer that
+            // has finished sending opens none.
+            let over = s.phase == SlotPhase::Closing
+                || (s.peer_done && !s.streams.iter().any(StreamSlot::awaits_answer));
+            (s.conn_id, s.send_ready, over)
         };
-        if conn_id == SLOT_FREE {
-            i += 1;
-            continue;
-        }
         // Out in NET-frame-sized chunks, as far as the channel takes
         // them; what it refuses waits for the next step.
         // net_send_data_pic_from_frame stages through anchor.scratch, so
         // each chunk is copied to frame_payload first (idle between
         // poll_net_in and the next process_one_frame).
         let mut sent = 0usize;
-        while sent < send_len {
-            let n = (send_len - sent).min(NET_CHUNK);
+        while sent < ready {
+            let n = (ready - sent).min(NET_CHUNK);
             {
                 let (src, dst) = split_send_borrow(anchor, i);
                 dst[..n].copy_from_slice(&src[sent..sent + n]);
@@ -7209,24 +7309,21 @@ unsafe fn flush_slots(anchor: &mut AnchorState) {
             }
             sent += n;
         }
+        let slot = &mut anchor.slots[i];
         if sent > 0 {
             // What was not sent moves to the front.
-            let buf = &mut anchor.slots[i].send_buf;
-            #[allow(
-                clippy::needless_range_loop,
-                reason = "a shift within one buffer; copy_within is not in the PIC link"
-            )]
-            for k in 0..send_len - sent {
-                buf[k] = buf[k + sent];
-            }
-            anchor.slots[i].send_len = send_len - sent;
+            slot.send_buf.copy_within(sent..slot.send_len, 0);
+            slot.send_len -= sent;
+            slot.send_ready -= sent;
         }
-        if phase == SlotPhase::Closing && anchor.slots[i].send_len == 0 {
-            let _ = net_send_close_pic(anchor, conn_id);
+        if over && slot.send_ready == 0 {
             drop_slot_watches(anchor, i);
             anchor.free_slot(i);
+            anchor.owed_close.close(&*sys, anchor.net_out, conn_id);
+            if !anchor.owed_close.settled(&*sys, anchor.net_out) {
+                return;
+            }
         }
-        i += 1;
     }
 }
 
@@ -7327,7 +7424,6 @@ pub extern "C" fn module_new(
         anchor.watch_ctrl_out = dev_channel_port(sys, 1, 2);
         anchor.lease_ctrl_out = dev_channel_port(sys, 1, 3);
         anchor.lease_ctrl2_out = dev_channel_port(sys, 1, 4);
-        anchor.metrics_out = dev_channel_port(sys, 1, 5);
         anchor.watch_ctrl2_out = dev_channel_port(sys, 1, 6);
     }
     // Lease + watch session layers: worker 0 is the active target,
@@ -7398,14 +7494,13 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
         serve_auth_probe(anchor);
         flush_slots(anchor);
 
-        // Emit module-scope counters on `metrics_out` at a
+        // Emit module-scope counters on the telemetry ring at a
         // coarse cadence (no-op until the port is wired). ids follow the
         // manifest `[observability] metrics` order.
         anchor.step_ctr = anchor.step_ctr.wrapping_add(1);
         if anchor.step_ctr.is_multiple_of(5000) && !anchor.syscalls.is_null() {
             telemetry::emit_counters(
                 &*anchor.syscalls,
-                anchor.metrics_out,
                 &[anchor.m_requests, anchor.m_forwarded, anchor.m_net_errors],
             );
         }

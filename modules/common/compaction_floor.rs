@@ -1,146 +1,156 @@
-//! Pure-logic per-kpg compaction-floor aggregator, and the MVCC GC
-//! floor decision machine.
+//! Per-kpg retention floors: the ones told to the substrate, and the MVCC
+//! GC floor decision machine.
 //!
 //! Dual-target: PIC `compaction_coordinator` mounts this; host tests
-//! run the aggregator under `cargo test`.
+//! run it under `cargo test`.
 //!
-//! # Two floors, one file, deliberately different rules
+//! # Two floors, one file, different rules
 //!
-//! The first half ([`CompactionTable`]) is the pre-existing advisory
-//! aggregator: sources declare numbers, the coordinator takes a min and
-//! forwards it. It is a hint. Nothing irreversible hangs off it.
+//! The first half ([`FloorTable`]) is what `durability` is told: for each
+//! kpg the lowest of the floors its sources declared and of its committed
+//! GC floor, sent when it moves and again within every republish period,
+//! and released when the last of them is gone.
 //!
 //! The second half ([`ClaimTable`]) is the MVCC GC floor, and it is a
 //! different kind of object because reclaiming history cannot be
-//! undone. The compaction coordinator collects signed, source-fenced
-//! claims, calculates a candidate floor, **proposes the durable floor
-//! transition, and only then schedules physical reclamation. Missing
+//! undone. The compaction coordinator collects source-fenced claims,
+//! calculates a candidate floor, **proposes the durable floor
+//! transition, and only then is physical reclamation scheduled. Missing
 //! or stale claim sources block unsafe advancement.**
 //!
 //! Three rules follow, and this file makes all three executable:
 //!
 //! 1. **The floor is never advanced locally.** [`ClaimTable::
-//!    plan_propose`] produces a record to propose and moves to
-//!    `AwaitingCommit`; only [`ClaimTable::observe_committed_floor`]
-//!    moves `committed_floor`. A caller that reclaims on the strength
-//!    of a proposal has broken the floor contract, and no method here
-//!    returns
-//!    anything that would let it.
+//!    plan_propose`] produces a record to propose; only [`ClaimTable::
+//!    observe_committed_floor`] moves `committed_floor`. A caller that
+//!    reclaims on the strength of a proposal has broken the floor
+//!    contract, and no method here returns anything that would let it.
 //! 2. **Fail closed on a missing or stale claim.** A required source
 //!    that has never spoken, or whose claim is past its expiry, yields
-//!    [`FloorBlocked`] — NOT "claims nothing, advance freely". Silence
+//!    [`FloorBlocked`], not "claims nothing, advance freely". Silence
 //!    is the dangerous case: a crashed watch worker looks exactly like
 //!    a watch worker with no cursors to protect, and only one of those
 //!    is safe.
-//! 3. **The candidate is clamped to the allocator's COMMITTED high
-//!    water** and never derived from a leader-local issued watermark.
-//!    `modules/common/mvcc.rs` keeps `committed_high_water` (advanced
-//!    only by committed records) separate from `issued_high_water`
-//!    (how far the current leader has handed out) precisely so this
-//!    clamp has something safe to read. Using the issued watermark
-//!    would let a leader that had issued past its committed reserve
-//!    authorize the destruction of versions a surviving reader was
-//!    promised — the reserve can be lost by a leadership change, the
-//!    reclamation cannot.
+//! 3. **Every number is a revision of the kpg's store.** The candidate
+//!    never passes the active-read claim, the revision the state worker
+//!    says it needs no history below, and the operator's window is counted
+//!    back from that claim. The timestamp allocator's position is another
+//!    clock and has no part in it.
 
 pub const MAX_SOURCES: usize = 4;
 pub const MAX_KPG: usize = 32;
 
+/// The floor that asks for nothing. Told to `durability`, it frees the
+/// kpg's slot there.
+pub const FLOOR_RELEASE: u64 = u64::MAX;
+
+/// How often a floor is told again, moved or not. `durability` allows
+/// 5,000 ms between two; a late step or a refused write must not pass it.
+pub const REPUBLISH_MS: u64 = 4_000;
+
 #[repr(C)]
 #[derive(Clone, Copy)]
-pub struct KpgFloor {
-    pub kpg_id: u16,
-    pub sources: [u64; MAX_SOURCES],
-    pub last_emitted: u64,
-    pub seen: bool,
+struct KpgFloor {
+    /// What each source declared; [`FLOOR_RELEASE`] for nothing.
+    sources: [u64; MAX_SOURCES],
+    /// The committed GC floor; [`FLOOR_RELEASE`] while there is none.
+    committed: u64,
+    /// The floor last told, and when it is due again.
+    told: u64,
+    due_ms: u64,
+    kpg_id: u16,
+    used: bool,
 }
 
 impl KpgFloor {
-    pub const fn empty() -> Self {
-        Self {
-            kpg_id: 0,
-            sources: [u64::MAX; MAX_SOURCES],
-            last_emitted: 0,
-            seen: false,
-        }
+    const EMPTY: Self = Self {
+        sources: [FLOOR_RELEASE; MAX_SOURCES],
+        committed: FLOOR_RELEASE,
+        told: 0,
+        due_ms: 0,
+        kpg_id: 0,
+        used: false,
+    };
+
+    fn floor(&self) -> u64 {
+        self.sources.iter().fold(self.committed, |m, &f| m.min(f))
     }
 }
 
+/// The floors told to `durability`, one per kpg.
 #[repr(C)]
-pub struct CompactionTable {
-    pub floors: [KpgFloor; MAX_KPG],
-    pub len: u16,
+pub struct FloorTable {
+    slots: [KpgFloor; MAX_KPG],
 }
 
-impl CompactionTable {
-    pub fn init(&mut self) {
-        let mut i = 0;
-        while i < MAX_KPG {
-            self.floors[i] = KpgFloor::empty();
-            i += 1;
-        }
-        self.len = 0;
+impl Default for FloorTable {
+    fn default() -> Self {
+        Self::new()
     }
 }
 
-pub fn find_or_alloc(t: &mut CompactionTable, kpg_id: u16) -> Option<usize> {
-    let len = t.len as usize;
-    let mut i = 0;
-    while i < len {
-        if t.floors[i].kpg_id == kpg_id {
-            return Some(i);
+impl FloorTable {
+    pub const fn new() -> Self {
+        Self {
+            slots: [KpgFloor::EMPTY; MAX_KPG],
         }
-        i += 1;
     }
-    if len >= MAX_KPG {
-        return None;
-    }
-    t.floors[len] = KpgFloor::empty();
-    t.floors[len].kpg_id = kpg_id;
-    t.len += 1;
-    Some(len)
-}
 
-pub fn aggregate(f: &KpgFloor) -> Option<u64> {
-    if !f.seen {
-        return None;
-    }
-    let mut m = u64::MAX;
-    let mut i = 0;
-    while i < MAX_SOURCES {
-        if f.sources[i] < m {
-            m = f.sources[i];
+    fn slot(&mut self, kpg_id: u16) -> Option<&mut KpgFloor> {
+        let at = self
+            .slots
+            .iter()
+            .position(|s| s.used && s.kpg_id == kpg_id)
+            .or_else(|| self.slots.iter().position(|s| !s.used))?;
+        let s = self.slots.get_mut(at)?;
+        if !s.used {
+            *s = KpgFloor {
+                kpg_id,
+                used: true,
+                ..KpgFloor::EMPTY
+            };
         }
-        i += 1;
+        Some(s)
     }
-    if m == u64::MAX {
+
+    /// `source` needs `kpg_id` kept from `floor` on, or ([`FLOOR_RELEASE`])
+    /// no longer needs it. `false`: an unknown source, or no room for
+    /// another kpg.
+    pub fn declare(&mut self, source: u8, kpg_id: u16, floor: u64) -> bool {
+        usize::from(source) < MAX_SOURCES
+            && self
+                .slot(kpg_id)
+                .and_then(|s| s.sources.get_mut(usize::from(source)))
+                .map(|f| *f = floor)
+                .is_some()
+    }
+
+    /// `kpg_id`'s committed GC floor.
+    pub fn commit(&mut self, kpg_id: u16, floor: u64) -> bool {
+        self.slot(kpg_id).map(|s| s.committed = floor).is_some()
+    }
+
+    /// The next `(kpg, floor)` to tell: one that moved, or is due again.
+    /// Stays due until [`told`](Self::told).
+    pub fn due(&mut self, now_ms: u64) -> Option<(u16, u64)> {
+        for s in self.slots.iter_mut().filter(|s| s.used) {
+            let floor = s.floor();
+            if floor == FLOOR_RELEASE && s.told == FLOOR_RELEASE {
+                // Released, and told so.
+                *s = KpgFloor::EMPTY;
+            } else if floor != s.told || now_ms >= s.due_ms {
+                return Some((s.kpg_id, floor));
+            }
+        }
         None
-    } else {
-        Some(m)
     }
-}
 
-/// Apply a `(source, kpg, floor)` and return
-/// `Some((kpg, aggregated_floor))` when the per-kpg aggregate changed.
-pub fn apply(
-    t: &mut CompactionTable,
-    source: u8,
-    kpg_id: u16,
-    declared: u64,
-) -> Option<(u16, u64)> {
-    let src = source as usize;
-    if src >= MAX_SOURCES {
-        return None;
-    }
-    let idx = find_or_alloc(t, kpg_id)?;
-    t.floors[idx].sources[src] = declared;
-    t.floors[idx].seen = true;
-    let agg = aggregate(&t.floors[idx])?;
-    if agg != t.floors[idx].last_emitted {
-        t.floors[idx].last_emitted = agg;
-        Some((kpg_id, agg))
-    } else {
-        None
+    /// `(kpg_id, floor)` is on its way.
+    pub fn told(&mut self, kpg_id: u16, floor: u64, now_ms: u64) {
+        if let Some(s) = self.slots.iter_mut().find(|s| s.used && s.kpg_id == kpg_id) {
+            s.told = floor;
+            s.due_ms = now_ms.saturating_add(REPUBLISH_MS);
+        }
     }
 }
 
@@ -152,12 +162,10 @@ pub const GC_CLAIM_VERSION: u16 = 1;
 /// Fixed wire length of one encoded [`RetentionClaim`].
 pub const GC_CLAIM_WIRE_LEN: usize = 40;
 
-/// Version of the [`GcFloorRecord`] wire encoding. This one is a
-/// REPLICATED, DURABLE format — a change is a format break requiring a
-/// version bump plus an explicit migration, never a silent edit.
+/// Version of the [`GcFloorRecord`] wire encoding.
 pub const GC_FLOOR_VERSION: u16 = 1;
 /// Fixed wire length of one encoded [`GcFloorRecord`].
-pub const GC_FLOOR_WIRE_LEN: usize = 32;
+pub const GC_FLOOR_WIRE_LEN: usize = 24;
 
 // ── Claim sources (the full claim set's single-range subset) ─────────
 //
@@ -169,9 +177,10 @@ pub const GC_FLOOR_WIRE_LEN: usize = 32;
 /// Reads in flight and unresolved intents: the oldest revision any
 /// active reader on this range still needs. Required.
 pub const CLAIM_SOURCE_ACTIVE_READ: u8 = 0;
-/// Configured operator retention / legal hold. Required — an operator
-/// floor of 0 is a real, expressible answer ("retain everything"), so
-/// its ABSENCE must never be read as that.
+/// Configured operator retention / legal hold
+/// ([`ClaimTable::claim_operator`]). Required — an operator floor of 0 is a
+/// real, expressible answer ("retain everything"), so its ABSENCE must
+/// never be read as that.
 pub const CLAIM_SOURCE_OPERATOR: u8 = 1;
 /// Watch and change-feed cursors. Reserved — the watch registry
 /// produces it when it supports resume-from-history.
@@ -272,26 +281,17 @@ impl RetentionClaim {
 /// Wire layout (`GC_FLOOR_VERSION` 1, all integers LE):
 ///
 /// ```text
-/// [version:u16][payload_len:u16]     // 0..2, 2..4   payload_len = 28
+/// [version:u16][payload_len:u16]     // 0..2, 2..4   payload_len = 20
 /// [kpg_id:u16][rsvd:u16]             // 4..8
 /// [floor_revision:u64]               // 8..16
-/// [committed_high_water:u64]         // 16..24
-/// [proposer_id:u32]                  // 24..28
-/// [claim_generation:u32]             // 28..32
+/// [proposer_id:u32]                  // 16..20
+/// [claim_generation:u32]             // 20..24
 /// ```
-///
-/// `committed_high_water` is carried in the record — not merely used to
-/// derive `floor_revision` — so the durable history says WHICH
-/// allocator position the decision was clamped against. Without it a
-/// future reader cannot tell a floor that respected the clamp from one
-/// that was computed some other way, and invariant 13 would be
-/// unauditable after the fact.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct GcFloorRecord {
     pub kpg_id: u16,
     pub floor_revision: u64,
-    pub committed_high_water: u64,
     pub proposer_id: u32,
     /// Bumped by the proposer on every distinct proposal, so a stale
     /// committed record from a superseded proposal is identifiable.
@@ -308,17 +308,13 @@ impl GcFloorRecord {
         out[4..6].copy_from_slice(&self.kpg_id.to_le_bytes());
         out[6..8].copy_from_slice(&0u16.to_le_bytes());
         out[8..16].copy_from_slice(&self.floor_revision.to_le_bytes());
-        out[16..24].copy_from_slice(&self.committed_high_water.to_le_bytes());
-        out[24..28].copy_from_slice(&self.proposer_id.to_le_bytes());
-        out[28..32].copy_from_slice(&self.claim_generation.to_le_bytes());
+        out[16..20].copy_from_slice(&self.proposer_id.to_le_bytes());
+        out[20..24].copy_from_slice(&self.claim_generation.to_le_bytes());
         Some(GC_FLOOR_WIRE_LEN)
     }
 
     /// Parse exactly one record. Fails closed on any other length, an
-    /// unknown version, a disagreeing declared length, or a floor above
-    /// the high water it claims to have been clamped against (that
-    /// combination is self-contradictory, so it cannot be trusted to
-    /// authorize reclamation).
+    /// unknown version or a disagreeing declared length.
     pub fn decode(src: &[u8]) -> Option<Self> {
         if src.len() != GC_FLOOR_WIRE_LEN {
             return None;
@@ -329,21 +325,14 @@ impl GcFloorRecord {
         if u16::from_le_bytes([src[2], src[3]]) as usize != GC_FLOOR_WIRE_LEN - 4 {
             return None;
         }
-        let rec = Self {
+        Some(Self {
             kpg_id: u16::from_le_bytes([src[4], src[5]]),
             floor_revision: u64::from_le_bytes([
                 src[8], src[9], src[10], src[11], src[12], src[13], src[14], src[15],
             ]),
-            committed_high_water: u64::from_le_bytes([
-                src[16], src[17], src[18], src[19], src[20], src[21], src[22], src[23],
-            ]),
-            proposer_id: u32::from_le_bytes([src[24], src[25], src[26], src[27]]),
-            claim_generation: u32::from_le_bytes([src[28], src[29], src[30], src[31]]),
-        };
-        if rec.floor_revision > rec.committed_high_water {
-            return None;
-        }
-        Some(rec)
+            proposer_id: u32::from_le_bytes([src[16], src[17], src[18], src[19]]),
+            claim_generation: u32::from_le_bytes([src[20], src[21], src[22], src[23]]),
+        })
     }
 }
 
@@ -362,16 +351,18 @@ pub enum FloorBlocked {
     /// a stale claim proves the holder stopped reporting, not that it
     /// stopped needing history.
     SourceStale { source: u8 },
-    /// No committed allocator high water has been observed, so there is
-    /// nothing safe to clamp against (see `mvcc.rs`).
-    AllocatorUnestablished,
     /// The candidate does not move the floor forward. Not an error —
     /// just nothing to propose.
     NoAdvance { candidate: u64, committed: u64 },
-    /// A proposal for this kpg is already outstanding; one at a time,
-    /// exactly like the allocator's reserve advance.
+    /// A proposal for this kpg is already outstanding: one at a time,
+    /// until its record comes back or [`PROPOSE_AGAIN_MS`] has passed.
     ProposalOutstanding,
 }
+
+/// How long a proposal is waited for before the floor is proposed anew.
+/// One refused by consensus, or lost with a leader, comes back as nothing;
+/// two that both commit are one floor, since floors only rise.
+pub const PROPOSE_AGAIN_MS: u64 = 10_000;
 
 /// One source's slot in a kpg's claim set.
 #[repr(C)]
@@ -417,6 +408,7 @@ pub struct KpgClaims {
     pub committed_floor: u64,
     /// The floor of the outstanding proposal, if any. Grants nothing.
     pub proposed_floor: u64,
+    pub proposed_at_ms: u64,
     pub slots: [ClaimSlot; MAX_SOURCES],
 }
 
@@ -429,6 +421,7 @@ impl KpgClaims {
             claim_generation: 0,
             committed_floor: 0,
             proposed_floor: 0,
+            proposed_at_ms: 0,
             slots: [ClaimSlot::empty(); MAX_SOURCES],
         }
     }
@@ -441,12 +434,6 @@ pub struct ClaimTable {
     pub len: u16,
     /// Bit set of sources that must be fresh — see [`source_bit`].
     pub required_sources: u8,
-    pub high_water_established: bool,
-    /// The timestamp allocator's COMMITTED high water (`mvcc.rs`
-    /// `ReserveState::committed_high_water`, i.e. the `interval_end` of
-    /// a committed `MSG_TS_LEASE`). Monotone. **Never** the issued
-    /// watermark — see the module docs, rule 3.
-    pub committed_high_water: u64,
 }
 
 impl ClaimTable {
@@ -458,8 +445,6 @@ impl ClaimTable {
         }
         self.len = 0;
         self.required_sources = required_sources;
-        self.high_water_established = false;
-        self.committed_high_water = 0;
     }
 
     fn find(&self, kpg_id: u16) -> Option<usize> {
@@ -489,14 +474,25 @@ impl ClaimTable {
         Some(len)
     }
 
-    /// Fold one COMMITTED allocator high water in. Monotone: a lower
-    /// value is ignored rather than applied, because the clamp may only
-    /// ever be as permissive as the most durable thing we have seen.
-    pub fn observe_high_water(&mut self, committed_high_water: u64) {
-        if committed_high_water > self.committed_high_water {
-            self.committed_high_water = committed_high_water;
+    /// Restate the operator's claim on every kpg: the last `retain`
+    /// revisions below its active-read claim, all of them for `u32::MAX`.
+    /// A kpg with no active-read claim gets none and stays blocked.
+    pub fn claim_operator(&mut self, retain: u32) {
+        let used = usize::from(self.len);
+        for e in self.entries.iter_mut().take(used) {
+            let active = e.slots[usize::from(CLAIM_SOURCE_ACTIVE_READ)];
+            if !active.present {
+                continue;
+            }
+            e.slots[usize::from(CLAIM_SOURCE_OPERATOR)] = ClaimSlot {
+                floor_revision: match retain {
+                    u32::MAX => 0,
+                    n => active.floor_revision.saturating_sub(u64::from(n)),
+                },
+                present: true,
+                ..ClaimSlot::empty()
+            };
         }
-        self.high_water_established = true;
     }
 
     /// Record one claim. Returns `false` when the claim is dropped:
@@ -525,19 +521,18 @@ impl ClaimTable {
 
     /// The floor the claims would permit, or why they permit nothing.
     ///
-    /// Order of checks is the order of severity, so the reported reason
-    /// names the most fundamental problem: required sources first (a
-    /// missing claim means we do not KNOW the answer), then the
-    /// allocator clamp (we know the claims but have no safe ceiling),
-    /// then whether it actually moves.
+    /// The active-read claim is needed whatever the required set says: it
+    /// is the one that names a revision of the store, and so the ceiling
+    /// of the rest, any of which may ask for nothing (`u64::MAX`).
     pub fn candidate_floor(&self, kpg_id: u16, now_ms: u64) -> Result<u64, FloorBlocked> {
         let Some(idx) = self.find(kpg_id) else {
             return Err(FloorBlocked::UnknownKpg);
         };
         let e = &self.entries[idx];
+        let required = self.required_sources | source_bit(CLAIM_SOURCE_ACTIVE_READ);
         let mut s = 0usize;
         while s < MAX_SOURCES {
-            if self.required_sources & source_bit(s as u8) != 0 {
+            if required & source_bit(s as u8) != 0 {
                 let slot = &e.slots[s];
                 if !slot.present {
                     return Err(FloorBlocked::SourceMissing { source: s as u8 });
@@ -548,40 +543,14 @@ impl ClaimTable {
             }
             s += 1;
         }
-        if !self.high_water_established {
-            return Err(FloorBlocked::AllocatorUnestablished);
-        }
-        // Min over every claim that is present AND fresh. An optional
-        // source that has gone stale still constrains us to whatever it
-        // last asked for: dropping a stale claim's floor would make
-        // staleness *raise* the floor, which is backwards.
-        //
-        // Tracked with an explicit `any` flag rather than a `u64::MAX`
-        // sentinel: `u64::MAX` is a legitimate claim value ("I need
-        // nothing retained"), and conflating it with "no claims at all"
-        // would turn the most permissive claim into a hard block.
-        let mut candidate = u64::MAX;
-        let mut any = false;
-        let mut s = 0usize;
-        while s < MAX_SOURCES {
-            let slot = &e.slots[s];
-            if slot.present {
-                any = true;
-                if slot.floor_revision < candidate {
-                    candidate = slot.floor_revision;
-                }
-            }
-            s += 1;
-        }
-        if !any {
-            // No claims at all and none required: there is no evidence
-            // to advance on. Hold.
-            return Err(FloorBlocked::SourceMissing { source: 0 });
-        }
-        // Rule 3: clamp to the COMMITTED allocator high water.
-        if candidate > self.committed_high_water {
-            candidate = self.committed_high_water;
-        }
+        // Min over every claim that is present. A source that has gone stale
+        // still constrains us to whatever it last asked for: dropping a
+        // stale claim's floor would make staleness *raise* the floor.
+        let candidate = e
+            .slots
+            .iter()
+            .filter(|s| s.present)
+            .fold(u64::MAX, |m, s| m.min(s.floor_revision));
         if candidate <= e.committed_floor {
             return Err(FloorBlocked::NoAdvance {
                 candidate,
@@ -603,24 +572,30 @@ impl ClaimTable {
         proposer_id: u32,
     ) -> Result<GcFloorRecord, FloorBlocked> {
         let candidate = self.candidate_floor(kpg_id, now_ms)?;
-        let high_water = self.committed_high_water;
         let Some(idx) = self.find(kpg_id) else {
             return Err(FloorBlocked::UnknownKpg);
         };
-        if self.entries[idx].awaiting_commit {
+        let e = &mut self.entries[idx];
+        if e.awaiting_commit && now_ms.saturating_sub(e.proposed_at_ms) < PROPOSE_AGAIN_MS {
             return Err(FloorBlocked::ProposalOutstanding);
         }
-        let e = &mut self.entries[idx];
         e.claim_generation = e.claim_generation.wrapping_add(1);
         e.proposed_floor = candidate;
+        e.proposed_at_ms = now_ms;
         e.awaiting_commit = true;
         Ok(GcFloorRecord {
             kpg_id,
             floor_revision: candidate,
-            committed_high_water: high_water,
             proposer_id,
             claim_generation: e.claim_generation,
         })
+    }
+
+    /// The proposal just planned never left: plan it again next time.
+    pub fn unpropose(&mut self, kpg_id: u16) {
+        if let Some(e) = self.find(kpg_id).and_then(|i| self.entries.get_mut(i)) {
+            e.awaiting_commit = false;
+        }
     }
 
     /// Fold a COMMITTED floor record in. This is the ONLY path that
@@ -633,9 +608,6 @@ impl ClaimTable {
     /// the entry, because a committed decision is authoritative even
     /// for a coordinator that has just started and has no claims yet.
     pub fn observe_committed_floor(&mut self, rec: &GcFloorRecord) -> Option<u64> {
-        if rec.floor_revision > rec.committed_high_water {
-            return None; // self-contradictory; never trust it
-        }
         let idx = self.find_or_alloc(rec.kpg_id)?;
         let e = &mut self.entries[idx];
         // Our own outstanding proposal is settled by any committed

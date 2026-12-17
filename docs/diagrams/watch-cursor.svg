@@ -1,0 +1,127 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="920" height="232" viewBox="0 0 920 232"
+     role="img" aria-labelledby="t d"
+     font-family="-apple-system, BlinkMacSystemFont, Segoe UI, Helvetica, Arial, sans-serif">
+  <title id="t">A durable subscription’s cursor</title>
+  <desc id="d">The key is a zero byte, then lattice/watch-cursor/, the owner name, a slash and the shard as four hex digits. The record is the magic LWC1 at byte 0, version u8 of 1 at 4, shard u16 at 5, last_safe_rev u64 at 7, subscription_generation u32 at 15 and digest u32 at 19, the FNV-1a of everything before it.</desc>
+  <style>
+    /* Diagram palette. Every diagram paints its own white background (.bg), so it reads the same
+       on any page and in any viewer. Text is one neutral ink; each box's border is a deeper shade
+       of its own fill; colour otherwise lives in fills, lines and marks. */
+
+    .bg    { fill: #ffffff; }
+
+    /* Text */
+    .band, .lab, .labr, .name, .corename, .head, .headl, .headr, .sub, .note, .cell,
+    .key, .keyr, .tag, .tagl, .chip, .btn, .btnl, .targets { fill: #1f2328; }
+    .band, .lab, .labr { font-size: 11px; letter-spacing: 2.2px; }
+    .band  { text-anchor: middle; }
+    .lab   { text-anchor: start; }
+    .labr  { text-anchor: end; }
+    .name, .corename { font-size: 14px; font-weight: 600; letter-spacing: .5px; text-anchor: middle; }
+    .head, .headl, .headr { font-size: 12.5px; font-weight: 600; }
+    .head  { text-anchor: middle; }
+    .headl { text-anchor: start; }
+    .headr { text-anchor: end; font-weight: 400; }
+    .sub   { font-size: 11.5px; text-anchor: middle; }
+    .note  { font-size: 12px; text-anchor: middle; }
+    .cell  { font-size: 12.5px; text-anchor: middle; }
+    .key, .keyr { font-size: 12px; }
+    .key   { text-anchor: start; }
+    .keyr  { text-anchor: end; }
+    .tag, .tagl { font-size: 11px; }
+    .tag   { text-anchor: middle; }
+    .tagl  { text-anchor: start; }
+    .chip  { font-size: 10.5px; font-weight: 600; letter-spacing: 1px; text-anchor: middle; }
+    .btn, .btnl { font-size: 12.5px; font-weight: 600; text-anchor: middle; }
+    .targets { font-size: 12px; text-anchor: middle; }
+    .mono, .targets { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+
+    /* Primary: neutrals and the accent */
+    .box   { fill: #ffffff; stroke: #8c959f; }
+    .core  { fill: #eaf5ff; stroke: #54aeff; }
+    .frame { fill: none; stroke: #1f2328; stroke-width: 1.4; }
+    .plat  { fill: none; stroke: #1f2328; stroke-dasharray: 4 3; }
+    .wire  { fill: none; stroke: #6e7781; stroke-width: 1.4; }
+    .live  { fill: none; stroke: #0969da; stroke-width: 1.4; stroke-dasharray: 5 4; }
+    .fail  { fill: none; stroke: #6e7781; stroke-width: 1.4; stroke-dasharray: 5 4; }
+    .rule  { fill: none; stroke: #d1d9e0; }
+    .lead  { fill: none; stroke: #afb8c1; }
+    .gut   { fill: #8c959f; }
+    .add   { fill: #eaeef2; }
+    .dot   { fill: #8c959f; }
+    .dotl  { fill: #0969da; }
+    .ring  { fill: none; stroke: #6e7781; stroke-width: 1.2; }
+    .arrow { fill: #6e7781; }
+    .arrowl { fill: #0969da; }
+
+    /* Secondary: hues for colour-coding categories. -box is a tinted fill with a matching edge;
+       -soft is a paler box that nests inside its -box; -line is a stroke, combined with .wire,
+       .live or .frame; -mark fills dots, gutters and arrowheads. */
+    .teal-box   { fill: #d3f0e9; stroke: #4ac2ae; } .teal-soft   { fill: #f3fbf9; stroke: #4ac2ae; } .teal-line   { stroke: #13897b; } .teal-mark   { fill: #13897b; }
+    .green-box  { fill: #d7f2de; stroke: #4ac26b; } .green-soft  { fill: #f4fbf6; stroke: #4ac26b; } .green-line  { stroke: #1a7f37; } .green-mark  { fill: #1a7f37; }
+    .amber-box  { fill: #fbefc0; stroke: #d4a72c; } .amber-soft  { fill: #fefbec; stroke: #d4a72c; } .amber-line  { stroke: #9a6700; } .amber-mark  { fill: #9a6700; }
+    .orange-box { fill: #fbe4d2; stroke: #fb8f44; } .orange-soft { fill: #fef8f2; stroke: #fb8f44; } .orange-line { stroke: #bc4c00; } .orange-mark { fill: #bc4c00; }
+    .red-box    { fill: #fbdcda; stroke: #ff8182; } .red-soft    { fill: #fef6f5; stroke: #ff8182; } .red-line    { stroke: #cf222e; } .red-mark    { fill: #cf222e; }
+    .pink-box   { fill: #f9dcec; stroke: #ff80c8; } .pink-soft   { fill: #fef6fa; stroke: #ff80c8; } .pink-line   { stroke: #bf3989; } .pink-mark   { fill: #bf3989; }
+    .purple-box { fill: #e9e0fb; stroke: #c297ff; } .purple-soft { fill: #f9f6fe; stroke: #c297ff; } .purple-line { stroke: #8250df; } .purple-mark { fill: #8250df; }
+
+    /* High contrast: darker ink, edges and lines; fills unchanged. */
+    @media (prefers-contrast: more) {
+      .band, .lab, .labr, .name, .corename, .head, .headl, .headr, .sub, .note, .cell,
+      .key, .keyr, .tag, .tagl, .chip, .btn, .btnl, .targets { fill: #000000; }
+      .box, .core, .frame, .plat, .wire, .fail, .ring, .lead,
+      .teal-box, .green-box, .amber-box, .orange-box, .red-box, .pink-box, .purple-box,
+      .teal-soft, .green-soft, .amber-soft, .orange-soft, .red-soft, .pink-soft, .purple-soft { stroke: #24292f; }
+      .live  { stroke: #023b95; }
+      .rule  { stroke: #59636e; }
+      .gut, .dot, .arrow { fill: #24292f; }
+      .dotl, .arrowl { fill: #023b95; }
+    }
+  </style>
+  <rect class="bg" width="100%" height="100%"/>
+  <defs>
+    <marker id="a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path class="arrow" d="M0 1 L9 5 L0 9 z"/></marker>
+    <marker id="al" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path class="arrowl" d="M0 1 L9 5 L0 9 z"/></marker>
+  </defs>
+  <text class="lab" x="40" y="40">KEY</text>
+  <line class="rule" x1="40" y1="50" x2="880" y2="50"/>
+  <rect class="amber-box" x="40" y="62" width="134.4" height="46" rx="0"/>
+  <text class="head" x="107.2" y="83">system prefix</text>
+  <text class="cell mono" x="107.2" y="101">\x00</text>
+  <rect class="box" x="174.4" y="62" width="285.6" height="46" rx="0"/>
+  <text class="head" x="317.2" y="83">namespace</text>
+  <text class="cell mono" x="317.2" y="101">lattice/watch-cursor/</text>
+  <rect class="core" x="460" y="62" width="235.2" height="46" rx="0"/>
+  <text class="head" x="577.6" y="83">owner</text>
+  <text class="cell mono" x="577.6" y="101">1 to 32 bytes, then /</text>
+  <rect class="core" x="695.2" y="62" width="184.8" height="46" rx="0"/>
+  <text class="head" x="787.6" y="83">shard</text>
+  <text class="cell mono" x="787.6" y="101">4 hex digits</text>
+  <text class="lab" x="40" y="138">RECORD</text>
+  <text class="headr" x="880" y="138">little-endian · 23 bytes</text>
+  <line class="rule" x1="40" y1="148" x2="880" y2="148"/>
+  <rect class="amber-box" x="40" y="160" width="100.8" height="46" rx="0"/>
+  <text class="head" x="90.4" y="181">magic</text>
+  <text class="cell mono" x="90.4" y="199">"LWC1"</text>
+  <text class="tagl mono" x="42" y="220">0</text>
+  <rect class="box" x="140.8" y="160" width="100.8" height="46" rx="0"/>
+  <text class="head" x="191.2" y="181">version</text>
+  <text class="cell mono" x="191.2" y="199">u8 = 1</text>
+  <text class="tagl mono" x="142.8" y="220">4</text>
+  <rect class="box" x="241.6" y="160" width="84" height="46" rx="0"/>
+  <text class="head" x="283.6" y="181">shard</text>
+  <text class="cell mono" x="283.6" y="199">u16</text>
+  <text class="tagl mono" x="243.6" y="220">5</text>
+  <rect class="core" x="325.6" y="160" width="184.8" height="46" rx="0"/>
+  <text class="head" x="418" y="181">last_safe_rev</text>
+  <text class="cell mono" x="418" y="199">u64</text>
+  <text class="tagl mono" x="327.6" y="220">7</text>
+  <rect class="box" x="510.4" y="160" width="218.4" height="46" rx="0"/>
+  <text class="head" x="619.6" y="181">subscription_generation</text>
+  <text class="cell mono" x="619.6" y="199">u32</text>
+  <text class="tagl mono" x="512.4" y="220">15</text>
+  <rect class="green-box" x="728.8" y="160" width="151.2" height="46" rx="0"/>
+  <text class="head" x="804.4" y="181">digest</text>
+  <text class="cell mono" x="804.4" y="199">u32</text>
+  <text class="tagl mono" x="730.8" y="220">19</text>
+</svg>

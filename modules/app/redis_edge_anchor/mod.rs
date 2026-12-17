@@ -13,14 +13,14 @@
 //!
 //! - TCP bind + accept against foundation/ip (NET_CMD_BIND /
 //!   NET_MSG_BOUND / NET_MSG_ACCEPTED).
-//! - Per-connection slot table with RESP2 parser state and pipeline
-//!   ordering. RESP3 negotiation via HELLO is recognised; framing is
+//! - Per-connection slot table with RESP2 parser state. Replies leave in
+//!   the order their commands were issued (`edge_queue::ReplyRing`),
+//!   inline ones included. RESP3 negotiation via HELLO is recognised; framing is
 //!   RESP2.
 //! - Inline session commands: PING, ECHO, QUIT, COMMAND, CLIENT, HELLO,
 //!   AUTH, SELECT, RESET. AUTH validates against the configured
-//!   `requirepass` param (empty => open server).
-//! - MULTI / EXEC / DISCARD queue state in the slot; `kv_state_worker`
-//!   owns the transaction fence.
+//!   `requirepass` param (empty => open server); until it has, only
+//!   AUTH, HELLO, QUIT and RESET run. MULTI and its family are refused.
 //! - The pub/sub session layer (`psa`): it mints a session for a
 //!   subscriber connection, forwards SUBSCRIBE / PUBLISH to the serving
 //!   `pubsub_worker`, relays the worker's message pushes back to the
@@ -32,8 +32,12 @@
 //!
 //! Every non-inline command (GET, SET, DEL, INCR, MGET, …) is wrapped
 //! in a `MSG_KV_REQUEST` envelope on `kv_out`. Responses arrive on
-//! `kv_in` as `MSG_KV_RESPONSE`; the anchor looks up the slot by
-//! `corr_id`, RESP-encodes the result, and ships it via NET_CMD_SEND.
+//! `kv_in` as `MSG_KV_RESPONSE` naming the slot and the command's
+//! `corr_id`; the anchor RESP-encodes the result into that command's
+//! place in the slot's replies, and ships it via NET_CMD_SEND. Two
+//! commands take several exchanges: an EXISTS of several keys one for
+//! each, their counts added up (`Gather`), and a KEYS one for each page
+//! (`ScanJob`).
 
 #![no_std]
 #![allow(
@@ -66,6 +70,14 @@ pub mod wire;
 #[path = "../../common/redis_codec.rs"]
 pub mod redis_codec;
 
+#[path = "../../common/conn_close.rs"]
+pub mod conn_close;
+#[path = "../../common/edge_queue.rs"]
+pub mod edge_queue;
+
+#[path = "../../common/pubsub_core.rs"]
+pub mod pubsub_core;
+
 #[path = "../../common/telemetry.rs"]
 pub mod telemetry;
 
@@ -78,9 +90,11 @@ pub mod envelope;
 pub mod secret_param;
 use envelope::{read_envelope, Inbox, ENVELOPE_HDR};
 
+use edge_queue::{Fill, FrameQueue, ReplyRing};
 use redis_codec::{
-    enc_array_header, enc_bulk, enc_error, enc_integer, enc_line_text, enc_null_bulk, enc_raw,
-    enc_simple_str, eq_ascii_ci, parse_i64, parse_one, Argv, Built, ParseStep,
+    allowed_unauthenticated, enc_array_header, enc_bulk, enc_error, enc_integer, enc_line_text,
+    enc_null_bulk, enc_raw, enc_simple_str, eq_ascii_ci, filter_scan, itoa, parse_i64, parse_one,
+    scan_pattern, Argv, Built, ParseStep, ReplyShape,
 };
 use session_anchor::session_core::session_ctrl as sc;
 use session_anchor::session_core::{session_app_id, CLASS_PUBSUB};
@@ -141,9 +155,9 @@ use wire::{
 // The SDK's Stream Surface contract, reached through the `abi` mount.
 
 use abi::contracts::net::net_proto::{
-    conn_id, CMD_BIND as NET_CMD_BIND, CMD_CLOSE as NET_CMD_CLOSE, CMD_SEND as NET_CMD_SEND,
-    CONN_ID_LEN, MSG_ACCEPTED as NET_MSG_ACCEPTED, MSG_BOUND as NET_MSG_BOUND,
-    MSG_CLOSED as NET_MSG_CLOSED, MSG_DATA as NET_MSG_DATA, MSG_ERROR as NET_MSG_ERROR,
+    conn_id, CMD_BIND as NET_CMD_BIND, CMD_SEND as NET_CMD_SEND, CONN_ID_LEN,
+    MSG_ACCEPTED as NET_MSG_ACCEPTED, MSG_BOUND as NET_MSG_BOUND, MSG_CLOSED as NET_MSG_CLOSED,
+    MSG_DATA as NET_MSG_DATA, MSG_ERROR as NET_MSG_ERROR,
 };
 
 // ── Per-slot capacities ───────────────────────────────────────────────
@@ -160,7 +174,7 @@ const MAX_CONNS: usize = 64;
 const RECV_BUF_SIZE: usize = kv_large::VALUE_MAX + 1024;
 
 /// Per-slot send buffer (RESP-encoded responses awaiting wire delivery).
-/// A reply longer than it streams through it (`Slot::ro_drain`).
+/// A reply longer than it streams through it, in pieces.
 const SEND_BUF_SIZE: usize = 4096;
 
 /// Scratch for NET_CMD frames and KV envelopes: every envelope the
@@ -176,11 +190,6 @@ const _: () = assert!(SCRATCH_BUF_SIZE >= wire::FRAME_PAYLOAD_MAX);
 /// length-prefixed form — so a rendering never stops part-way (a reply
 /// cut mid-array is one its client waits on forever).
 const RENDER_MAX: usize = 2 * max_usize(wire::KV_RESPONSE_BODY_MAX, RLG_OUT) + 64;
-
-/// Room a reply streamed in pieces leaves in `send_buf`: an inline
-/// reply (written to `send_buf` by `dispatch`, then moved into the ring)
-/// is at most this.
-const INLINE_ROOM: usize = 1024;
 
 const fn max_usize(a: usize, b: usize) -> usize {
     if a > b {
@@ -230,66 +239,33 @@ fluxor_rt::define_params! {
 /// 0xFFFF is unreachable long before the tables bind.
 const SLOT_FREE: u16 = 0xFFFF;
 
-// ── Per-conn response reorder buffer (task #17) ───────────────────────
+// ── Per-connection reply order ────────────────────────────────────────
 //
-// The router (kv_request_router) now lets genuinely-independent same-conn
-// ops (different keys) dispatch across its DIRECT / CONSENSUS / FENCE
-// paths concurrently instead of serializing every path transition — see
-// its per-key dependency barrier. Concurrent paths complete out of order
-// (a fast DIRECT read overtakes a slow CONSENSUS write on a *different*
-// key), so the anchor must restore per-conn FIFO at the client edge.
-//
-// Each command a slot issues reserves an ordered reorder entry. Forwarded
-// ops carry the router `corr_id` and fill their entry when MSG_KV_RESPONSE
-// arrives; inline replies (PING, etc.) fill immediately. The flusher only
-// releases a contiguous run of ready entries from the head, so the client
-// always sees replies in issue order regardless of completion order.
-//
-// Read-your-writes and no-reflecting-later-writes are NOT this buffer's
-// job — the router keeps same-key cross-path ops serialized. This buffer
-// only reorders responses whose ops the router already proved independent.
+// The router completes independent commands of one connection out of order
+// (its per-key dependency barrier keeps only dependent ones in sequence),
+// so each command takes its place in the slot's `ReplyRing` as it is
+// issued and replies leave from the head only.
 
-/// In-flight reply depth per conn. The command loop forwards a whole
-/// recv burst before any response drains, so the ring must hold the full
-/// pipeline, not just the out-of-order tail. A 4 KiB recv_buf holds ~128
-/// minimal commands; 256 covers that with headroom and matches the
-/// router's MAX_INFLIGHT. A client pipelining deeper than this is
-/// fail-closed (correctness over unbounded buffering). In-order
-/// completion (the common case) costs O(1) per reply and no arena.
+/// Replies one connection may be owed at once. The command loop forwards
+/// a whole receive burst before any response drains; a pipeline deeper
+/// than this waits, unparsed, in the receive buffer.
 const RO_DEPTH: usize = 256;
 
-/// Per-slot arena for stashed reply bytes: entries that arrived before
-/// the reorder head, and ready ones waiting for room in `send_buf`. Holds
+/// Bytes a connection's replies hold while they wait: for an earlier
+/// reply, or for room in `send_buf`. Holds
 /// every large-value answer that can complete out of order (one per
 /// session, each up to a whole reply) and room for the rest; an answer
 /// that still finds no room is answered BUSY (retryable) in its place.
 const RO_ARENA: usize = RLG_SESSIONS * (RLG_OUT + 64) + RENDER_MAX;
-// Offsets and lengths in the arena are u16.
-const _: () = assert!(RO_ARENA <= u16::MAX as usize);
-
-#[derive(Clone, Copy)]
-struct RoEntry {
-    /// Router correlation id for a forwarded op; 0 for an inline reply
-    /// (already ready at push time, no async match needed).
-    corr: u64,
-    /// Reply bytes have arrived.
-    ready: bool,
-    /// Stashed reply lives in `ro_arena[off..off+len]` (only set for a
-    /// ready entry that was NOT the head when it filled).
-    off: u16,
-    len: u16,
-}
-
-impl RoEntry {
-    const fn empty() -> Self {
-        Self {
-            corr: 0,
-            ready: false,
-            off: 0,
-            len: 0,
-        }
-    }
-}
+/// Commands at once whose answer is several exchanges' counts added up: a
+/// PUBLISH (a count from each pub/sub worker) or an EXISTS of several keys.
+const GATHERS: usize = 16;
+/// `SCAN … MATCH` and `KEYS` commands at once.
+const SCAN_JOBS: usize = 4;
+/// Longest pattern one keeps.
+const PATTERN_MAX: usize = 256;
+/// The keys a KEYS answers, framed: one reply, with its array header.
+const KEYS_OUT: usize = RENDER_MAX - 64;
 
 // ── Slot ──────────────────────────────────────────────────────────────
 
@@ -322,50 +298,30 @@ struct Slot {
     send_buf: [u8; SEND_BUF_SIZE],
     send_len: usize,
 
-    // Reply reorder ring (issue order). See RoEntry / RO_DEPTH above.
-    ro: [RoEntry; RO_DEPTH],
-    ro_head: u16,
-    ro_tail: u16,
-    ro_count: u16,
-    ro_arena: [u8; RO_ARENA],
-    ro_used: u16,
-    /// Set when the reorder buffer overflowed (ring or arena) — the conn
-    /// can no longer guarantee order, so it is closed.
-    ro_failed: bool,
-    /// Steps the ring head has been un-ready without any release. A lost
-    /// or dropped response (router inflight-full drop, force-settle) would
-    /// otherwise stall the whole conn head-of-line forever; past
-    /// RO_STALL_LIMIT the conn is failed closed. Reset on every release.
+    /// Bytes of `recv_buf` already parsed.
+    recv_at: usize,
+    /// Whole commands wait in `recv_buf` for the ring to have room.
+    paused: bool,
+    /// The peer has finished sending. What it asked for is answered, then
+    /// the connection is closed.
+    peer_done: bool,
+
+    ring: ReplyRing<RO_DEPTH, RO_ARENA>,
+    /// Steps the next reply owed has been awaited without any release. A
+    /// lost response would otherwise stall the connection for good; past
+    /// [`RO_STALL_LIMIT`] it is closed.
     ro_stall: u16,
 }
 
 impl Slot {
-    const fn free() -> Self {
-        Self {
-            conn_id: SLOT_FREE,
-            phase: SlotPhase::Open,
-            protocol: 2,
-            auth: 0,
-            db_index: 0,
-            tenant: DEFAULT_TENANT,
-            in_pubsub: false,
-            sub_count: 0,
-            pubsub_session: 0,
-            recv_buf: [0; RECV_BUF_SIZE],
-            recv_len: 0,
-            send_buf: [0; SEND_BUF_SIZE],
-            send_len: 0,
-            ro: [RoEntry::empty(); RO_DEPTH],
-            ro_head: 0,
-            ro_tail: 0,
-            ro_count: 0,
-            ro_arena: [0; RO_ARENA],
-            ro_used: 0,
-            ro_failed: false,
-            ro_stall: 0,
-        }
+    /// The received bytes not yet parsed: what an `Argv`'s views index.
+    fn recv(&self) -> &[u8] {
+        self.recv_buf
+            .get(self.recv_at..self.recv_len)
+            .unwrap_or(&[])
     }
 
+    /// The state a RESET returns to, and a new connection starts in.
     fn reset_session(&mut self) {
         self.protocol = 2;
         self.auth = 0;
@@ -374,215 +330,100 @@ impl Slot {
         self.in_pubsub = false;
         self.sub_count = 0;
         self.pubsub_session = 0;
-        self.recv_len = 0;
-        self.send_len = 0;
-        self.ro_reset();
     }
 
-    /// Clear all reorder state (session reset / slot reuse).
-    fn ro_reset(&mut self) {
-        self.ro = [RoEntry::empty(); RO_DEPTH];
-        self.ro_head = 0;
-        self.ro_tail = 0;
-        self.ro_count = 0;
-        self.ro_used = 0;
-        self.ro_failed = false;
+    /// Back to a free slot.
+    fn reset(&mut self) {
+        self.reset_session();
+        self.conn_id = SLOT_FREE;
+        self.phase = SlotPhase::Open;
+        self.recv_at = 0;
+        self.recv_len = 0;
+        self.paused = false;
+        self.peer_done = false;
+        self.send_len = 0;
+        self.ring.reset();
         self.ro_stall = 0;
     }
 
-    /// True while any issued reply is still pending release — inline
-    /// replies must then also route through the ring to keep order.
-    fn ro_active(&self) -> bool {
-        self.ro_count > 0
+    /// The replies owed can no longer be given in order: none is, and the
+    /// connection closes.
+    fn fail(&mut self) {
+        self.ring.reset();
+        self.phase = SlotPhase::Closing;
     }
 
-    /// Reserve the next ordered reorder slot for a forwarded op (fills
-    /// later, keyed by `corr`). Returns false if the ring is full — the
-    /// caller fails the conn closed.
-    fn ro_reserve(&mut self, corr: u64) -> bool {
-        if self.ro_failed {
-            return false;
-        }
-        if self.ro_count as usize >= RO_DEPTH {
-            self.ro_failed = true;
-            return false;
-        }
-        let idx = self.ro_tail as usize;
-        self.ro[idx] = RoEntry {
-            corr,
-            ready: false,
-            off: 0,
-            len: 0,
-        };
-        self.ro_tail = ((self.ro_tail as usize + 1) % RO_DEPTH) as u16;
-        self.ro_count += 1;
-        true
-    }
-
-    /// Append an already-ready reply (inline command) into the ring in
-    /// issue order. Returns false on overflow (caller fails the conn).
-    fn ro_push_ready(&mut self, reply: &[u8]) -> bool {
-        if self.ro_failed || self.ro_count as usize >= RO_DEPTH {
-            self.ro_failed = true;
-            return false;
-        }
-        let idx = self.ro_tail as usize;
-        self.ro[idx] = RoEntry {
-            corr: 0,
-            ready: true,
-            off: 0,
-            len: 0,
-        };
-        self.ro_tail = ((self.ro_tail as usize + 1) % RO_DEPTH) as u16;
-        self.ro_count += 1;
-        // If it landed at the head it can flush straight away; otherwise
-        // stash. `ro_stash_and_mark` handles both, keyed by ring position.
-        if !self.ro_stash(idx, reply) {
-            return false;
-        }
-        self.ro_drain();
-        true
-    }
-
-    /// Fill a forwarded op's reply by `corr`, then release any newly
-    /// contiguous head run. Returns false on arena overflow.
-    fn ro_fill(&mut self, corr: u64, reply: &[u8]) -> bool {
-        if self.ro_failed {
-            return false;
-        }
-        // Locate the (unique, oldest) not-ready entry with this corr.
-        let mut found: Option<usize> = None;
-        for step in 0..self.ro_count as usize {
-            let idx = (self.ro_head as usize + step) % RO_DEPTH;
-            if self.ro[idx].corr == corr && !self.ro[idx].ready {
-                found = Some(idx);
-                break;
-            }
-        }
-        let Some(idx) = found else {
-            // No matching outstanding entry (late/duplicate reply after a
-            // reset). Drop it; ordering of live entries is unaffected.
-            return true;
-        };
-        if !self.ro_stash(idx, reply) {
-            // No room for the answer: its command answered BUSY instead,
-            // which the arena always takes unless full to the byte.
-            self.ro_failed = false;
-            // (A literal here, not a `const` slice: that would be an
-            // absolute pointer a PIC module cannot relocate.)
-            if !self.ro_stash(idx, b"-BUSY reply backlog full, retry\r\n") {
-                return false;
-            }
-        }
-        self.ro_drain();
-        true
-    }
-
-    /// Mark ring entry `idx` ready and record its reply. The head is
-    /// still stashed (drained immediately after by `ro_drain`); keeping
-    /// one path is simpler than a special-case direct flush. Returns
-    /// false on arena overflow.
-    fn ro_stash(&mut self, idx: usize, reply: &[u8]) -> bool {
-        let len = reply.len();
-        if len > u16::MAX as usize || self.ro_used as usize + len > RO_ARENA {
-            self.ro_failed = true;
-            return false;
-        }
-        let off = self.ro_used as usize;
-        self.ro_arena[off..off + len].copy_from_slice(reply);
-        self.ro_used += len as u16;
-        self.ro[idx].off = off as u16;
-        self.ro[idx].len = len as u16;
-        self.ro[idx].ready = true;
-        true
-    }
-
-    /// Release the contiguous run of ready entries at the head into
-    /// send_buf, in issue order. Compacts the arena once the run drains.
-    fn ro_drain(&mut self) {
-        let start_count = self.ro_count;
-        while self.ro_count > 0 {
-            let head = self.ro_head as usize;
-            if !self.ro[head].ready {
-                break;
-            }
-            let off = self.ro[head].off as usize;
-            let len = self.ro[head].len as usize;
-            // Into send_buf as far as it has room; the rest waits for the
-            // next flush (never dropped: the client counts replies). A
-            // reply longer than send_buf goes out over several flushes,
-            // head first: nothing else is released until it has. A piece
-            // leaves `INLINE_ROOM` free, which a command answered inline
-            // while this one drains writes before the ring takes it.
-            let room = SEND_BUF_SIZE - self.send_len;
-            if len > room {
-                let room = room.saturating_sub(INLINE_ROOM);
-                if room == 0 {
-                    break;
-                }
-                self.send_buf[self.send_len..self.send_len + room]
-                    .copy_from_slice(&self.ro_arena[off..off + room]);
-                self.send_len += room;
-                self.ro[head].off = (off + room) as u16;
-                self.ro[head].len = (len - room) as u16;
-                self.ro_stall = 0;
-                break;
-            }
-            self.send_buf[self.send_len..self.send_len + len]
-                .copy_from_slice(&self.ro_arena[off..off + len]);
-            self.send_len += len;
-            self.ro[head] = RoEntry::empty();
-            self.ro_head = ((head + 1) % RO_DEPTH) as u16;
-            self.ro_count -= 1;
-        }
-        if self.ro_count < start_count {
-            // Made progress — reset the head-of-line stall watchdog.
+    fn drain(&mut self) {
+        if self.ring.drain(&mut self.send_buf, &mut self.send_len) {
             self.ro_stall = 0;
         }
-        if self.ro_count == 0 {
-            // Ring empty → reclaim the whole arena.
-            self.ro_used = 0;
-        } else {
-            self.ro_compact();
+    }
+
+    /// A reply already known, behind those of every command before it.
+    fn push_reply(&mut self, reply: &[u8]) {
+        if self.ring.push(reply) {
+            return;
+        }
+        self.drain();
+        if !self.ring.push(reply) {
+            self.fail();
         }
     }
 
-    /// Rebuild the arena from the still-stashed (ready, not-yet-released)
-    /// entries so drained bytes are reclaimed even under a conn that
-    /// never fully quiesces. O(RO_DEPTH × reply) and bounded.
-    fn ro_compact(&mut self) {
-        // In place, lowest offset first: each entry moves down, never over
-        // one not yet moved (no arena-sized copy on the stack).
-        let mut moved = [false; RO_DEPTH];
-        let mut used = 0usize;
-        loop {
-            let mut best: Option<usize> = None;
-            for step in 0..self.ro_count as usize {
-                let idx = (self.ro_head as usize + step) % RO_DEPTH;
-                let e = &self.ro[idx];
-                if e.ready && !moved[idx] && best.is_none_or(|b| e.off < self.ro[b].off) {
-                    best = Some(idx);
-                }
-            }
-            let Some(idx) = best else {
-                break;
-            };
-            let off = self.ro[idx].off as usize;
-            let len = self.ro[idx].len as usize;
-            // Forward, byte by byte (`used` <= `off`): `copy_within`'s
-            // panic message is a table a PIC module cannot relocate.
-            for k in 0..len {
-                if let Some(&b) = self.ro_arena.get(off + k) {
-                    if let Some(d) = self.ro_arena.get_mut(used + k) {
-                        *d = b;
-                    }
-                }
-            }
-            self.ro[idx].off = used as u16;
-            moved[idx] = true;
-            used += len;
+    /// The reply to the command `corr`, in its place. One whose command is
+    /// not awaited here (of a connection since gone) is dropped.
+    fn fill_reply(&mut self, corr: u64, reply: &[u8]) {
+        if self.ring.fill(corr, reply, false) != Fill::NoRoom {
+            return;
         }
-        self.ro_used = used as u16;
+        self.drain();
+        if self.ring.fill(corr, reply, false) == Fill::NoRoom
+            && self
+                .ring
+                .fill(corr, b"-BUSY reply backlog full, retry\r\n", false)
+                == Fill::NoRoom
+        {
+            self.fail();
+        }
+    }
+}
+
+/// A reply being rendered. Every reply fits whole (`RENDER_MAX`).
+struct Reply {
+    buf: [u8; RENDER_MAX],
+    len: usize,
+}
+
+impl Reply {
+    fn clear(&mut self) {
+        self.len = 0;
+    }
+    fn bytes(&self) -> &[u8] {
+        self.buf.get(..self.len).unwrap_or(&[])
+    }
+    fn raw(&mut self, b: &[u8]) {
+        let _ = enc_raw(&mut self.buf, &mut self.len, b);
+    }
+    fn text(&mut self, b: &[u8]) {
+        let _ = enc_line_text(&mut self.buf, &mut self.len, b);
+    }
+    fn error(&mut self, b: &[u8]) {
+        let _ = enc_error(&mut self.buf, &mut self.len, b);
+    }
+    fn simple(&mut self, b: &[u8]) {
+        let _ = enc_simple_str(&mut self.buf, &mut self.len, b);
+    }
+    fn integer(&mut self, n: i64) {
+        let _ = enc_integer(&mut self.buf, &mut self.len, n);
+    }
+    fn bulk(&mut self, b: &[u8]) {
+        let _ = enc_bulk(&mut self.buf, &mut self.len, b);
+    }
+    fn null(&mut self) {
+        let _ = enc_null_bulk(&mut self.buf, &mut self.len);
+    }
+    fn array(&mut self, n: i64) {
+        let _ = enc_array_header(&mut self.buf, &mut self.len, n);
     }
 }
 
@@ -620,32 +461,52 @@ enum AnchorPhase {
 
 /// Subscriber sessions the anchor can front.
 const PS_MAX: usize = 64;
-/// Concurrent PUBLISH fan-outs awaiting worker receiver counts.
-const PUB_PENDING: usize = 16;
 
-/// One in-flight PUBLISH: broadcast to every wired worker, its receiver
-/// counts summed and the total returned to the publisher's ordered
-/// reply slot once every worker has answered.
-#[repr(C)]
+/// One command answered with the sum of several exchanges' counts. Its
+/// place in the reply order is held under `corr`, its exchanges are
+/// `corr..corr + span`.
 #[derive(Clone, Copy)]
-struct PubPending {
-    corr: u64,
-    slot: u16,
-    remaining: u8,
+struct Gather {
     active: bool,
-    count: u32,
+    slot: usize,
+    corr: u64,
+    span: u64,
+    remaining: u8,
+    count: i64,
+    /// The first exchange's refusal, which answers the command
+    /// (`KV_RESULT_OK`: none).
+    refusal: u8,
 }
 
-impl PubPending {
+impl Gather {
     const fn free() -> Self {
         Self {
-            corr: 0,
-            slot: 0,
-            remaining: 0,
             active: false,
+            slot: 0,
+            corr: 0,
+            span: 0,
+            remaining: 0,
             count: 0,
+            refusal: types::KV_RESULT_OK,
         }
     }
+}
+
+/// A SCAN or KEYS whose keys are filtered by a pattern as each page comes
+/// back; a KEYS asks for pages until the last.
+struct ScanJob {
+    active: bool,
+    slot: usize,
+    /// The command's place in the reply order.
+    ro_corr: u64,
+    /// The page being read.
+    corr: u64,
+    keys: bool,
+    pattern: [u8; PATTERN_MAX],
+    pattern_len: usize,
+    count: usize,
+    len: usize,
+    out: [u8; KEYS_OUT],
 }
 
 #[repr(C)]
@@ -660,7 +521,6 @@ struct AnchorState {
     auth_request_out: i32,
     auth_decision_in: i32,
     disconnect_in: i32,
-    metrics_out: i32,
     /// Pub/sub worker channels (SessionCtrlV1 + MSG_PUBSUB_*). Worker 0
     /// is the one new subscriber sessions attach to; worker 1 is the
     /// standby a handoff moves sessions onto.
@@ -693,7 +553,10 @@ struct AnchorState {
     /// worker each is bound to, and the handoff relay that moves one
     /// between workers without dropping the subscriber.
     psa: SessionAnchor<PS_MAX>,
-    pub_pending: [PubPending; PUB_PENDING],
+    gathers: [Gather; GATHERS],
+    scans: [ScanJob; SCAN_JOBS],
+    /// The close the network channel has not taken.
+    owed_close: conn_close::OwedClose,
 
     // Configured AUTH password (redis `requirepass`). `requirepass_len`
     // == 0 means no auth is required and the server is open to
@@ -706,7 +569,7 @@ struct AnchorState {
     secret: secret_param::SecretTake,
     _pad2: [u8; 7],
 
-    // Monotonic counters emitted on `metrics_out` at
+    // Monotonic counters emitted on the telemetry ring at
     // a coarse step cadence; ids follow the manifest `[observability]
     // metrics` order (0=commands, 1=forwarded, 2=net_errors,
     // 3=auth_failures).
@@ -720,24 +583,19 @@ struct AnchorState {
     /// Outbound envelopes are built here; an inbound envelope is read
     /// whole into it (header room, then the payload).
     scratch: [u8; ENVELOPE_HDR + SCRATCH_BUF_SIZE],
-    /// A reply rendered before it enters its slot's reorder ring.
-    render: [u8; RENDER_MAX],
+    /// A reply rendered before it takes its place in its slot's ring.
+    reply: Reply,
     /// Commands carried through the large-value layer, one envelope for
     /// their exchanges, and a reply waiting for a session.
     lg: [RLgSlot; RLG_SESSIONS],
     lg_env: [u8; 3 + wire::KV_REQUEST_PAYLOAD_MAX],
     /// Answers holding a large value that found every session busy, in
-    /// order (`[head, tail)`), each `[slot:1][conn:2][ro_corr:8][op:1]
-    /// [result:1][len:2][body]`.
-    park: [u8; PARK_BYTES],
-    park_head: usize,
-    park_tail: usize,
-    /// Requests `kv_out` had no room for, in order (`[head, tail)`):
-    /// every request goes behind them, so a large value's chunks and its
-    /// write reach the store in the order the connection sent them.
-    outq: [u8; OUTQ_BYTES],
-    outq_head: usize,
-    outq_tail: usize,
+    /// order, each `[slot:1][conn:2][ro_corr:8][op:1][result:1][body]`.
+    park: FrameQueue<PARK_BYTES>,
+    /// Requests `kv_out` had no room for, in order: every request goes
+    /// behind them, so a large value's chunks and its write reach the store
+    /// in the order the connection sent them.
+    outq: FrameQueue<OUTQ_BYTES>,
     /// Cuts a large value into its chunks, as the command is sent.
     uploader: kv_large::Uploader,
 }
@@ -790,9 +648,8 @@ struct RLgSlot {
 /// Answers waiting for a session, in bytes. Replies keep flowing while
 /// they wait (the sessions' own fetches come back on the same channel).
 const PARK_BYTES: usize = 32768;
-/// A parked answer's head: slot, connection, reorder entry, op, result,
-/// body length.
-const PARK_HEAD: usize = 1 + 2 + 8 + 1 + 1 + 2;
+/// A parked answer's head: slot, connection, reorder entry, op, result.
+const PARK_HEAD: usize = 1 + 2 + 8 + 1 + 1;
 
 impl AnchorState {
     fn init(&mut self, syscalls: *const SyscallTable) {
@@ -804,7 +661,6 @@ impl AnchorState {
         self.auth_request_out = -1;
         self.auth_decision_in = -1;
         self.disconnect_in = -1;
-        self.metrics_out = -1;
         self.pubsub_out = -1;
         self.pubsub_in = -1;
         self.pubsub_out2 = -1;
@@ -824,7 +680,12 @@ impl AnchorState {
         self.corr_seq = 0;
         self.pubsub_seq = 0;
         self.anchor_id = [0; 8];
-        self.pub_pending = [PubPending::free(); PUB_PENDING];
+        self.gathers = [Gather::free(); GATHERS];
+        for j in self.scans.iter_mut() {
+            j.active = false;
+        }
+        self.owed_close = conn_close::OwedClose::new();
+        self.reply.clear();
         // psa is (re)initialised in module_new once anchor_id and the
         // wired worker set are known.
         self.requirepass = [0; REQUIREPASS_MAX];
@@ -837,27 +698,22 @@ impl AnchorState {
         self.m_auth_failures = 0;
         self.step_ctr = 0;
 
-        let mut i = 0;
-        while i < MAX_CONNS {
-            self.slots[i] = Slot::free();
-            i += 1;
+        for slot in self.slots.iter_mut() {
+            slot.reset();
         }
         for l in self.lg.iter_mut() {
             l.corr = 0;
             l.session.reset();
         }
-        self.park_head = 0;
-        self.park_tail = 0;
-        self.outq_head = 0;
-        self.outq_tail = 0;
+        self.park.reset();
+        self.outq.reset();
     }
 
     fn alloc_slot(&mut self, conn_id: u16) -> Option<usize> {
         for (i, slot) in self.slots.iter_mut().enumerate() {
             if slot.conn_id == SLOT_FREE {
+                slot.reset();
                 slot.conn_id = conn_id;
-                slot.phase = SlotPhase::Open;
-                slot.reset_session();
                 return Some(i);
             }
         }
@@ -873,20 +729,32 @@ impl AnchorState {
         None
     }
 
-    fn free_slot(&mut self, idx: usize) {
-        if idx < MAX_CONNS {
-            // A subscriber that drops takes its pub/sub session with it.
-            if self.slots[idx].pubsub_session != 0 {
-                let app = self.slots[idx].pubsub_session;
-                if let Some(sess) = self.psa.find_app(CLASS_PUBSUB, app) {
-                    let mut sink = ps_sink!(self);
-                    self.psa.detach(sess, sc::DETACH_CLIENT_GONE, &mut sink);
-                }
-            }
-            self.slots[idx].conn_id = SLOT_FREE;
-            self.slots[idx].phase = SlotPhase::Open;
-            self.slots[idx].reset_session();
+    /// End the slot's pub/sub session, if it has one.
+    fn detach_pubsub(&mut self, idx: usize) {
+        let app = self.slots[idx].pubsub_session;
+        if app == 0 {
+            return;
         }
+        if let Some(sess) = self.psa.find_app(CLASS_PUBSUB, app) {
+            let mut sink = ps_sink!(self);
+            self.psa.detach(sess, sc::DETACH_CLIENT_GONE, &mut sink);
+        }
+        self.slots[idx].pubsub_session = 0;
+    }
+
+    fn free_slot(&mut self, idx: usize) {
+        if idx >= MAX_CONNS {
+            return;
+        }
+        // A subscriber that drops takes its pub/sub session with it.
+        self.detach_pubsub(idx);
+        for g in self.gathers.iter_mut().filter(|g| g.slot == idx) {
+            g.active = false;
+        }
+        for j in self.scans.iter_mut().filter(|j| j.slot == idx) {
+            j.active = false;
+        }
+        self.slots[idx].reset();
     }
 
     fn next_corr(&mut self) -> u64 {
@@ -906,27 +774,32 @@ impl AnchorState {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Dispatch {
-    /// Response encoded into slot.send_buf. Caller flushes.
+    /// The reply, if any, is in `anchor.reply`; the caller gives it its
+    /// place.
     Handled,
-    /// Forwarded as MSG_KV_REQUEST on `kv_out`. Response arrives later
-    /// on `kv_in` and is encoded then.
+    /// The command has taken its place in the reply order, and its reply
+    /// fills it later.
     Forwarded,
-    /// Unrecoverable — close the slot.
-    Fatal,
 }
 
 /// Copy the command name (capped at 32 bytes) out of recv_buf so the
-/// dispatcher can drop the recv_buf borrow before mutating the slot
-/// for response encoding.
+/// dispatcher can drop the recv_buf borrow before mutating the slot.
 fn copy_cmd_name(slot: &Slot, argv: &Argv) -> ([u8; 32], usize) {
-    let v = argv.args[0];
+    let name = argv.arg(slot.recv(), 0);
     let mut out = [0u8; 32];
-    let len = (v.len as usize).min(32);
-    out[..len].copy_from_slice(&slot.recv_buf[v.offset as usize..v.offset as usize + len]);
+    let len = name.len().min(32);
+    out[..len].copy_from_slice(&name[..len]);
     (out, len)
 }
 
+/// Refuse a command with `text`.
+fn refuse(anchor: &mut AnchorState, text: &[u8]) -> Dispatch {
+    anchor.reply.error(text);
+    Dispatch::Handled
+}
+
 fn dispatch(anchor: &mut AnchorState, slot_idx: usize, argv: &Argv) -> Dispatch {
+    anchor.reply.clear();
     if argv.count == 0 {
         return Dispatch::Handled;
     }
@@ -935,26 +808,44 @@ fn dispatch(anchor: &mut AnchorState, slot_idx: usize, argv: &Argv) -> Dispatch 
     let (cmd_buf, cmd_len) = copy_cmd_name(&anchor.slots[slot_idx], argv);
     let cmd = &cmd_buf[..cmd_len];
 
+    // Ahead of every command, whoever answers it.
+    if anchor.requirepass_len > 0
+        && anchor.slots[slot_idx].auth != 1
+        && !allowed_unauthenticated(cmd)
+    {
+        return refuse(anchor, b"NOAUTH Authentication required.");
+    }
+
     // Inline session commands.
     if eq_ascii_ci(cmd, b"PING") {
-        return handle_ping(&mut anchor.slots[slot_idx], argv);
+        if argv.count >= 2 {
+            let AnchorState { slots, reply, .. } = anchor;
+            reply.bulk(argv.arg(slots[slot_idx].recv(), 1));
+        } else {
+            anchor.reply.simple(b"PONG");
+        }
+        return Dispatch::Handled;
     }
     if eq_ascii_ci(cmd, b"ECHO") {
-        return handle_echo(&mut anchor.slots[slot_idx], argv);
+        if argv.count < 2 {
+            return refuse(anchor, b"ERR wrong number of arguments for 'echo'");
+        }
+        let AnchorState { slots, reply, .. } = anchor;
+        reply.bulk(argv.arg(slots[slot_idx].recv(), 1));
+        return Dispatch::Handled;
     }
     if eq_ascii_ci(cmd, b"QUIT") {
-        let s = &mut anchor.slots[slot_idx];
-        let _ = enc_simple_str(&mut s.send_buf, &mut s.send_len, b"OK");
-        s.phase = SlotPhase::Closing;
+        // Closed once this and every reply owed before it has gone out.
+        anchor.reply.simple(b"OK");
+        anchor.slots[slot_idx].phase = SlotPhase::Closing;
         return Dispatch::Handled;
     }
     if eq_ascii_ci(cmd, b"COMMAND") {
-        let s = &mut anchor.slots[slot_idx];
-        let _ = enc_array_header(&mut s.send_buf, &mut s.send_len, 0);
+        anchor.reply.array(0);
         return Dispatch::Handled;
     }
     if eq_ascii_ci(cmd, b"CLIENT") {
-        return handle_client(&mut anchor.slots[slot_idx], argv);
+        return handle_client(anchor, slot_idx, argv);
     }
     if eq_ascii_ci(cmd, b"HELLO") {
         return handle_hello(anchor, slot_idx, argv);
@@ -963,12 +854,14 @@ fn dispatch(anchor: &mut AnchorState, slot_idx: usize, argv: &Argv) -> Dispatch 
         return handle_auth(anchor, slot_idx, argv);
     }
     if eq_ascii_ci(cmd, b"SELECT") {
-        return handle_select(&mut anchor.slots[slot_idx], argv);
+        return handle_select(anchor, slot_idx, argv);
     }
     if eq_ascii_ci(cmd, b"RESET") {
-        let s = &mut anchor.slots[slot_idx];
-        s.reset_session();
-        let _ = enc_simple_str(&mut s.send_buf, &mut s.send_len, b"RESET");
+        // The session starts over; the replies owed and the commands
+        // received behind this one stand.
+        anchor.detach_pubsub(slot_idx);
+        anchor.slots[slot_idx].reset_session();
+        anchor.reply.simple(b"RESET");
         return Dispatch::Handled;
     }
     if eq_ascii_ci(cmd, b"MULTI")
@@ -977,52 +870,48 @@ fn dispatch(anchor: &mut AnchorState, slot_idx: usize, argv: &Argv) -> Dispatch 
         || eq_ascii_ci(cmd, b"WATCH")
         || eq_ascii_ci(cmd, b"UNWATCH")
     {
-        return refuse_transaction(&mut anchor.slots[slot_idx], cmd);
+        // The anchor runs each command as it arrives and has no
+        // transaction to queue commands into; answering `QUEUED` and then
+        // `EXEC` would tell a client that writes happened that never did.
+        // A client needing several writes applied together uses the etcd
+        // `Txn` or a SQL transaction.
+        anchor.reply.raw(b"-ERR ");
+        anchor.reply.text(cmd);
+        anchor
+            .reply
+            .raw(b" is not supported: this server runs no Redis transactions\r\n");
+        return Dispatch::Handled;
     }
     if eq_ascii_ci(cmd, b"LATTICE.RELOCATE") {
         // Ops / test hook: drain the current active pub/sub worker onto
         // the standby. `session_relocator` drives this from a placement
         // event in production; this makes it triggerable from a client.
         let target: u8 = if argv.count >= 2 {
-            let v = argv.args[1];
-            let (off, len) = (v.offset as usize, v.len as usize);
-            parse_i64(&anchor.slots[slot_idx].recv_buf[off..off + len]).unwrap_or(1) as u8
+            parse_i64(argv.arg(anchor.slots[slot_idx].recv(), 1)).unwrap_or(1) as u8
         } else {
             1
         };
-        let begun = anchor.psa.relocate(target);
-        let s = &mut anchor.slots[slot_idx];
-        if begun {
-            let _ = enc_simple_str(&mut s.send_buf, &mut s.send_len, b"OK");
-        } else {
-            let _ = enc_error(
-                &mut s.send_buf,
-                &mut s.send_len,
+        if !anchor.psa.relocate(target) {
+            return refuse(
+                anchor,
                 b"ERR relocation refused: one is in progress or the target is not wired",
             );
         }
+        anchor.reply.simple(b"OK");
         return Dispatch::Handled;
     }
     if eq_ascii_ci(cmd, b"LATTICE.RELOCATING") {
         // Ops / test hook: 1 while a relocation is moving sessions.
-        let busy = i64::from(anchor.psa.relocating());
-        let s = &mut anchor.slots[slot_idx];
-        let _ = enc_integer(&mut s.send_buf, &mut s.send_len, busy);
+        anchor.reply.integer(i64::from(anchor.psa.relocating()));
         return Dispatch::Handled;
     }
     if eq_ascii_ci(cmd, b"LATTICE.RELOCATED") {
         // Ops / test hook: relocations completed, and the last one's
         // sessions moved and stayed.
-        let (done, moved, stayed) = (
-            i64::from(anchor.psa.relocations),
-            i64::from(anchor.psa.last_moved),
-            i64::from(anchor.psa.last_stayed),
-        );
-        let s = &mut anchor.slots[slot_idx];
-        let _ = enc_array_header(&mut s.send_buf, &mut s.send_len, 3)
-            && enc_integer(&mut s.send_buf, &mut s.send_len, done)
-            && enc_integer(&mut s.send_buf, &mut s.send_len, moved)
-            && enc_integer(&mut s.send_buf, &mut s.send_len, stayed);
+        anchor.reply.array(3);
+        anchor.reply.integer(i64::from(anchor.psa.relocations));
+        anchor.reply.integer(i64::from(anchor.psa.last_moved));
+        anchor.reply.integer(i64::from(anchor.psa.last_stayed));
         return Dispatch::Handled;
     }
     if eq_ascii_ci(cmd, b"PUBLISH") {
@@ -1035,129 +924,58 @@ fn dispatch(anchor: &mut AnchorState, slot_idx: usize, argv: &Argv) -> Dispatch 
     {
         return handle_subscribe_family(anchor, slot_idx, cmd, argv);
     }
-
-    {
-        let auth_required = anchor.requirepass_len > 0;
-        let s = &mut anchor.slots[slot_idx];
-        if auth_required && s.auth != 1 {
-            let _ = enc_error(
-                &mut s.send_buf,
-                &mut s.send_len,
-                b"NOAUTH Authentication required.",
-            );
-            return Dispatch::Handled;
-        }
+    if eq_ascii_ci(cmd, b"EXISTS") && argv.count > 2 {
+        return forward_exists(anchor, slot_idx, argv);
     }
-
     forward_to_router(anchor, slot_idx, cmd, argv)
 }
 
-fn handle_ping(slot: &mut Slot, argv: &Argv) -> Dispatch {
-    if argv.count >= 2 {
-        let v = argv.args[1];
-        let off = v.offset as usize;
-        let len = v.len as usize;
-        // Disjoint field borrow: recv_buf shared, send_buf + send_len mut.
-        let payload = &slot.recv_buf[off..off + len];
-        if !enc_bulk(&mut slot.send_buf, &mut slot.send_len, payload) {
-            return Dispatch::Fatal;
-        }
-    } else {
-        let _ = enc_simple_str(&mut slot.send_buf, &mut slot.send_len, b"PONG");
-    }
-    Dispatch::Handled
-}
-
-fn handle_echo(slot: &mut Slot, argv: &Argv) -> Dispatch {
+fn handle_client(anchor: &mut AnchorState, slot_idx: usize, argv: &Argv) -> Dispatch {
     if argv.count < 2 {
-        let _ = enc_error(
-            &mut slot.send_buf,
-            &mut slot.send_len,
-            b"ERR wrong number of arguments for 'echo'",
-        );
-        return Dispatch::Handled;
+        return refuse(anchor, b"ERR wrong number of arguments for 'client'");
     }
-    let v = argv.args[1];
-    let off = v.offset as usize;
-    let len = v.len as usize;
-    let payload = &slot.recv_buf[off..off + len];
-    if !enc_bulk(&mut slot.send_buf, &mut slot.send_len, payload) {
-        return Dispatch::Fatal;
-    }
-    Dispatch::Handled
-}
-
-fn handle_client(slot: &mut Slot, argv: &Argv) -> Dispatch {
-    if argv.count < 2 {
-        let _ = enc_error(
-            &mut slot.send_buf,
-            &mut slot.send_len,
-            b"ERR wrong number of arguments for 'client'",
-        );
-        return Dispatch::Handled;
-    }
-    // Copy subcommand out of recv_buf so we can mutate send_buf freely.
-    let v = argv.args[1];
-    let off = v.offset as usize;
-    let len = v.len as usize;
-    let mut sub = [0u8; 32];
-    let actual = len.min(32);
-    sub[..actual].copy_from_slice(&slot.recv_buf[off..off + actual]);
-    let sub = &sub[..actual];
-
-    let conn_id_as_int = slot.conn_id as i64;
-
+    let AnchorState { slots, reply, .. } = anchor;
+    let slot = &slots[slot_idx];
+    let sub = argv.arg(slot.recv(), 1);
     if eq_ascii_ci(sub, b"GETNAME") {
-        let _ = enc_null_bulk(&mut slot.send_buf, &mut slot.send_len);
+        reply.null();
     } else if eq_ascii_ci(sub, b"SETNAME")
         || eq_ascii_ci(sub, b"NO-EVICT")
         || eq_ascii_ci(sub, b"NO-TOUCH")
         || eq_ascii_ci(sub, b"REPLY")
     {
-        let _ = enc_simple_str(&mut slot.send_buf, &mut slot.send_len, b"OK");
+        reply.simple(b"OK");
     } else if eq_ascii_ci(sub, b"ID") {
-        let _ = enc_integer(&mut slot.send_buf, &mut slot.send_len, conn_id_as_int);
+        reply.integer(i64::from(slot.conn_id));
     } else {
-        let _ = enc_error(
-            &mut slot.send_buf,
-            &mut slot.send_len,
-            b"ERR unknown CLIENT subcommand",
-        );
+        reply.error(b"ERR unknown CLIENT subcommand");
     }
     Dispatch::Handled
 }
 
 fn handle_hello(anchor: &mut AnchorState, slot_idx: usize, argv: &Argv) -> Dispatch {
-    let auth_required = anchor.requirepass_len > 0;
-
-    // Parse the optional protover and an optional `AUTH user pass`
-    // clause: `HELLO [protover [AUTH username password] [SETNAME name]]`.
+    // `HELLO [protover [AUTH username password] [SETNAME name]]`. Without
+    // an AUTH clause the connection keeps the authentication it has.
     let mut new_protocol = anchor.slots[slot_idx].protocol;
     let mut proto_bad = false;
-    let mut auth_ok = !auth_required; // open server: already authenticated
+    let mut auth_ok = anchor.requirepass_len == 0 || anchor.slots[slot_idx].auth == 1;
+    let mut offered = false;
     {
-        let s = &anchor.slots[slot_idx];
-        if argv.count >= 2 {
-            let v = argv.args[1];
-            let bytes = &s.recv_buf[v.offset as usize..v.offset as usize + v.len as usize];
-            // protover is optional; only validate when it parses numeric.
-            if let Some(n) = parse_i64(bytes) {
-                if n == 2 || n == 3 {
-                    new_protocol = n as u8;
-                } else {
-                    proto_bad = true;
-                }
+        let recv = anchor.slots[slot_idx].recv();
+        // protover is optional; only validated when it parses numeric.
+        if let Some(n) = parse_i64(argv.arg(recv, 1)) {
+            if n == 2 || n == 3 {
+                new_protocol = n as u8;
+            } else {
+                proto_bad = true;
             }
         }
         let mut i = 2usize;
         while i < argv.count as usize {
-            let tok = argv.args[i];
-            let name = &s.recv_buf[tok.offset as usize..tok.offset as usize + tok.len as usize];
-            if eq_ascii_ci(name, b"AUTH") && i + 2 < argv.count as usize {
-                let pass_tok = argv.args[i + 2];
-                let lo = pass_tok.offset as usize;
-                let pass = &s.recv_buf[lo..lo + pass_tok.len as usize];
-                auth_ok = !auth_required || requirepass_matches(anchor, pass);
+            if eq_ascii_ci(argv.arg(recv, i), b"AUTH") && i + 2 < argv.count as usize {
+                offered = true;
+                auth_ok = anchor.requirepass_len == 0
+                    || requirepass_matches(anchor, argv.arg(recv, i + 2));
                 i += 3;
                 continue;
             }
@@ -1166,48 +984,42 @@ fn handle_hello(anchor: &mut AnchorState, slot_idx: usize, argv: &Argv) -> Dispa
     }
 
     if proto_bad {
-        let s = &mut anchor.slots[slot_idx];
-        let _ = enc_error(
-            &mut s.send_buf,
-            &mut s.send_len,
-            b"NOPROTO unsupported protocol version",
+        return refuse(anchor, b"NOPROTO unsupported protocol version");
+    }
+    if !auth_ok && !offered {
+        return refuse(
+            anchor,
+            b"NOAUTH HELLO must be called with the client already authenticated, otherwise the HELLO <proto> AUTH <user> <pass> option can be used to authenticate the client and select the RESP protocol version at the same time",
         );
-        return Dispatch::Handled;
     }
     if !auth_ok {
         anchor.m_auth_failures += 1;
-        let s = &mut anchor.slots[slot_idx];
-        let _ = enc_error(
-            &mut s.send_buf,
-            &mut s.send_len,
+        return refuse(
+            anchor,
             b"WRONGPASS invalid username-password pair or user is disabled.",
         );
-        return Dispatch::Handled;
     }
 
-    let slot = &mut anchor.slots[slot_idx];
+    let AnchorState { slots, reply, .. } = anchor;
+    let slot = &mut slots[slot_idx];
     slot.protocol = new_protocol;
     slot.auth = 1;
 
-    let conn_id_as_int = slot.conn_id as i64;
-    let proto_as_int = new_protocol as i64;
-
-    let pairs_count: i64 = 7;
-    let _ = enc_array_header(&mut slot.send_buf, &mut slot.send_len, pairs_count * 2);
-    let _ = enc_bulk(&mut slot.send_buf, &mut slot.send_len, b"server");
-    let _ = enc_bulk(&mut slot.send_buf, &mut slot.send_len, b"lattice");
-    let _ = enc_bulk(&mut slot.send_buf, &mut slot.send_len, b"version");
-    let _ = enc_bulk(&mut slot.send_buf, &mut slot.send_len, b"0.2.0");
-    let _ = enc_bulk(&mut slot.send_buf, &mut slot.send_len, b"proto");
-    let _ = enc_integer(&mut slot.send_buf, &mut slot.send_len, proto_as_int);
-    let _ = enc_bulk(&mut slot.send_buf, &mut slot.send_len, b"id");
-    let _ = enc_integer(&mut slot.send_buf, &mut slot.send_len, conn_id_as_int);
-    let _ = enc_bulk(&mut slot.send_buf, &mut slot.send_len, b"mode");
-    let _ = enc_bulk(&mut slot.send_buf, &mut slot.send_len, b"standalone");
-    let _ = enc_bulk(&mut slot.send_buf, &mut slot.send_len, b"role");
-    let _ = enc_bulk(&mut slot.send_buf, &mut slot.send_len, b"master");
-    let _ = enc_bulk(&mut slot.send_buf, &mut slot.send_len, b"modules");
-    let _ = enc_array_header(&mut slot.send_buf, &mut slot.send_len, 0);
+    reply.array(7 * 2);
+    reply.bulk(b"server");
+    reply.bulk(b"lattice");
+    reply.bulk(b"version");
+    reply.bulk(b"0.2.0");
+    reply.bulk(b"proto");
+    reply.integer(i64::from(new_protocol));
+    reply.bulk(b"id");
+    reply.integer(i64::from(slot.conn_id));
+    reply.bulk(b"mode");
+    reply.bulk(b"standalone");
+    reply.bulk(b"role");
+    reply.bulk(b"master");
+    reply.bulk(b"modules");
+    reply.array(0);
     Dispatch::Handled
 }
 
@@ -1218,93 +1030,40 @@ fn handle_hello(anchor: &mut AnchorState, slot_idx: usize, argv: &Argv) -> Dispa
 /// single-password auth only; ACL users are handled by `auth_manager`.
 fn handle_auth(anchor: &mut AnchorState, slot_idx: usize, argv: &Argv) -> Dispatch {
     if argv.count < 2 {
-        let s = &mut anchor.slots[slot_idx];
-        let _ = enc_error(
-            &mut s.send_buf,
-            &mut s.send_len,
-            b"ERR wrong number of arguments for 'auth' command",
-        );
-        return Dispatch::Handled;
+        return refuse(anchor, b"ERR wrong number of arguments for 'auth' command");
     }
-
     if anchor.requirepass_len == 0 {
-        let s = &mut anchor.slots[slot_idx];
-        let _ = enc_error(&mut s.send_buf, &mut s.send_len,
-            b"ERR Client sent AUTH, but no password is set. Did you mean AUTH <username> <password>?");
-        return Dispatch::Handled;
+        return refuse(
+            anchor,
+            b"ERR Client sent AUTH, but no password is set. Did you mean AUTH <username> <password>?",
+        );
     }
-
     // Password is the final argument (`AUTH pass` or `AUTH user pass`).
-    let pass_arg = argv.args[argv.count as usize - 1];
-    let ok = {
-        let s = &anchor.slots[slot_idx];
-        let lo = pass_arg.offset as usize;
-        let hi = lo + pass_arg.len as usize;
-        requirepass_matches(anchor, &s.recv_buf[lo..hi])
-    };
-
-    if !ok {
+    let pass = argv.arg(anchor.slots[slot_idx].recv(), argv.count as usize - 1);
+    if !requirepass_matches(anchor, pass) {
         anchor.m_auth_failures += 1;
-    }
-    let s = &mut anchor.slots[slot_idx];
-    if ok {
-        s.auth = 1;
-        let _ = enc_simple_str(&mut s.send_buf, &mut s.send_len, b"OK");
-    } else {
-        let _ = enc_error(
-            &mut s.send_buf,
-            &mut s.send_len,
+        return refuse(
+            anchor,
             b"WRONGPASS invalid username-password pair or user is disabled.",
         );
     }
+    anchor.slots[slot_idx].auth = 1;
+    anchor.reply.simple(b"OK");
     Dispatch::Handled
 }
 
-fn handle_select(slot: &mut Slot, argv: &Argv) -> Dispatch {
+fn handle_select(anchor: &mut AnchorState, slot_idx: usize, argv: &Argv) -> Dispatch {
     if argv.count < 2 {
-        let _ = enc_error(
-            &mut slot.send_buf,
-            &mut slot.send_len,
-            b"ERR wrong number of arguments for 'select'",
-        );
-        return Dispatch::Handled;
+        return refuse(anchor, b"ERR wrong number of arguments for 'select'");
     }
-    let v = argv.args[1];
-    let idx_opt = parse_i64(&slot.recv_buf[v.offset as usize..v.offset as usize + v.len as usize]);
-    let Some(idx) = idx_opt else {
-        let _ = enc_error(
-            &mut slot.send_buf,
-            &mut slot.send_len,
-            b"ERR invalid DB index",
-        );
-        return Dispatch::Handled;
+    let Some(idx) = parse_i64(argv.arg(anchor.slots[slot_idx].recv(), 1)) else {
+        return refuse(anchor, b"ERR invalid DB index");
     };
     if !(0..=15).contains(&idx) {
-        let _ = enc_error(
-            &mut slot.send_buf,
-            &mut slot.send_len,
-            b"ERR DB index is out of range",
-        );
-        return Dispatch::Handled;
+        return refuse(anchor, b"ERR DB index is out of range");
     }
-    slot.db_index = idx as u16;
-    let _ = enc_simple_str(&mut slot.send_buf, &mut slot.send_len, b"OK");
-    Dispatch::Handled
-}
-
-/// `MULTI`, `EXEC`, `DISCARD`, `WATCH`, `UNWATCH`: refused. The anchor runs
-/// each command as it arrives and has no transaction to queue commands
-/// into; answering `QUEUED` and then `EXEC` would tell a client that writes
-/// happened that never did. A client needing several writes applied
-/// together uses the etcd `Txn` or a SQL transaction.
-fn refuse_transaction(slot: &mut Slot, cmd: &[u8]) -> Dispatch {
-    let _ = enc_raw(&mut slot.send_buf, &mut slot.send_len, b"-ERR ");
-    let _ = enc_line_text(&mut slot.send_buf, &mut slot.send_len, cmd);
-    let _ = enc_raw(
-        &mut slot.send_buf,
-        &mut slot.send_len,
-        b" is not supported: this server runs no Redis transactions\r\n",
-    );
+    anchor.slots[slot_idx].db_index = idx as u16;
+    anchor.reply.simple(b"OK");
     Dispatch::Handled
 }
 
@@ -1379,11 +1138,20 @@ fn handle_subscribe_family(
     } else {
         PUBSUB_CTRL_UNSUBSCRIBE
     };
+    let n_names = (argv.count as usize).saturating_sub(1);
+    if is_sub && n_names == 0 {
+        // The worker acknowledges names: with none there would be no reply.
+        return refuse(anchor, b"ERR wrong number of arguments for 'subscribe'");
+    }
 
     // No worker wired: keep the connection usable with a local ack
     // (non-durable subscription, but the connection still works).
     if anchor.pubsub_out < 0 {
-        return local_subscribe_ack(&mut anchor.slots[slot_idx], is_sub, is_psub, argv);
+        return local_subscribe_ack(anchor, slot_idx, is_sub, is_psub, argv);
+    }
+    let recv = anchor.slots[slot_idx].recv();
+    if (1..=n_names).any(|i| argv.arg(recv, i).len() > pubsub_core::SUB_NAME_MAX) {
+        return refuse(anchor, b"ERR channel or pattern name too long");
     }
 
     let app = ensure_pubsub_session(anchor, slot_idx);
@@ -1391,37 +1159,28 @@ fn handle_subscribe_family(
         if !is_sub {
             // Nothing subscribed: answered as a connection with no
             // subscriptions is.
-            return local_subscribe_ack(&mut anchor.slots[slot_idx], is_sub, is_psub, argv);
+            return local_subscribe_ack(anchor, slot_idx, is_sub, is_psub, argv);
         }
-        let s = &mut anchor.slots[slot_idx];
-        let _ = enc_error(
-            &mut s.send_buf,
-            &mut s.send_len,
-            b"ERR no pub/sub session is free; try again later",
-        );
-        return Dispatch::Handled;
+        return refuse(anchor, b"ERR no pub/sub session is free; try again later");
     };
-    let n_names = (argv.count as usize).saturating_sub(1);
 
     // MSG_PUBSUB_CTRL: [session_header:20 (stamped by forward)]
-    //                  [ctrl:1][count:1] then names.
-    let mut body = [0u8; SCRATCH_BUF_SIZE];
+    //                  [ctrl:1][count:1] then names. Every name an `Argv`
+    // holds, at its bound, fits.
+    const CTRL_MAX: usize =
+        sc::SESSION_HEADER + 2 + redis_codec::MAX_ARGS * (2 + pubsub_core::SUB_NAME_MAX);
+    const _: () = assert!(CTRL_MAX <= pubsub_core::FRAME_MAX);
+    let mut body = [0u8; CTRL_MAX];
     let mut end = sc::SESSION_HEADER; // forward overwrites the header
     body[end] = ctrl;
-    body[end + 1] = n_names.min(255) as u8;
+    body[end + 1] = n_names as u8;
     end += 2;
-    let mut i = 0;
-    while i < n_names {
-        let v = argv.args[i + 1];
-        let (off, len) = (v.offset as usize, v.len as usize);
-        if end + 2 + len > body.len() {
-            break;
-        }
-        body[end..end + 2].copy_from_slice(&(len as u16).to_le_bytes());
+    for i in 1..=n_names {
+        let name = argv.arg(anchor.slots[slot_idx].recv(), i);
+        body[end..end + 2].copy_from_slice(&(name.len() as u16).to_le_bytes());
         end += 2;
-        body[end..end + len].copy_from_slice(&anchor.slots[slot_idx].recv_buf[off..off + len]);
-        end += len;
-        i += 1;
+        body[end..end + name.len()].copy_from_slice(name);
+        end += name.len();
     }
     let mut sink = ps_sink!(anchor);
     if !anchor
@@ -1430,13 +1189,7 @@ fn handle_subscribe_family(
     {
         // The worker's channel refused it: the worker's acks are the
         // reply, so none would come — answered here instead.
-        let s = &mut anchor.slots[slot_idx];
-        let _ = enc_error(
-            &mut s.send_buf,
-            &mut s.send_len,
-            b"ERR pub/sub worker busy; try again later",
-        );
-        return Dispatch::Handled;
+        return refuse(anchor, b"ERR pub/sub worker busy; try again later");
     }
     if is_sub {
         anchor.slots[slot_idx].in_pubsub = true;
@@ -1446,20 +1199,21 @@ fn handle_subscribe_family(
 
 /// Local (worker-less) subscribe acknowledgement — kept only for graphs
 /// that do not wire a pub/sub worker.
-fn local_subscribe_ack(slot: &mut Slot, is_sub: bool, is_psub: bool, argv: &Argv) -> Dispatch {
-    if is_sub {
-        slot.in_pubsub = true;
-    }
-    let n_args = (argv.count as usize).saturating_sub(1);
-    let mut i = 0;
-    while i < n_args {
+fn local_subscribe_ack(
+    anchor: &mut AnchorState,
+    slot_idx: usize,
+    is_sub: bool,
+    is_psub: bool,
+    argv: &Argv,
+) -> Dispatch {
+    let AnchorState { slots, reply, .. } = anchor;
+    let slot = &mut slots[slot_idx];
+    for i in 1..argv.count as usize {
         if is_sub {
             slot.sub_count = slot.sub_count.saturating_add(1).min(MAX_SUBS as u16);
-        } else if slot.sub_count > 0 {
-            slot.sub_count -= 1;
+        } else {
+            slot.sub_count = slot.sub_count.saturating_sub(1);
         }
-        let v = argv.args[i + 1];
-        let (off, len) = (v.offset as usize, v.len as usize);
         let kind: &[u8] = if is_sub {
             if is_psub {
                 b"psubscribe"
@@ -1471,63 +1225,107 @@ fn local_subscribe_ack(slot: &mut Slot, is_sub: bool, is_psub: bool, argv: &Argv
         } else {
             b"unsubscribe"
         };
-        let _ = enc_array_header(&mut slot.send_buf, &mut slot.send_len, 3);
-        let _ = enc_bulk(&mut slot.send_buf, &mut slot.send_len, kind);
-        let channel = &slot.recv_buf[off..off + len];
-        if !enc_bulk(&mut slot.send_buf, &mut slot.send_len, channel) {
-            return Dispatch::Fatal;
-        }
-        let _ = enc_integer(
-            &mut slot.send_buf,
-            &mut slot.send_len,
-            slot.sub_count as i64,
-        );
-        i += 1;
+        reply.array(3);
+        reply.bulk(kind);
+        reply.bulk(argv.arg(slot.recv(), i));
+        reply.integer(i64::from(slot.sub_count));
     }
-    if slot.sub_count == 0 {
-        slot.in_pubsub = false;
-    }
+    slot.in_pubsub = slot.sub_count > 0;
     Dispatch::Handled
+}
+
+/// Take the command's place in the reply order, filled with the sum of the
+/// `expected` answers its exchanges `corr..corr + span` bring. `false`:
+/// every `Gather` is taken.
+fn gather_begin(
+    anchor: &mut AnchorState,
+    slot_idx: usize,
+    corr: u64,
+    span: u64,
+    expected: u8,
+) -> bool {
+    let Some(g) = anchor.gathers.iter_mut().find(|g| !g.active) else {
+        return false;
+    };
+    if !anchor.slots[slot_idx].ring.reserve(corr, 0, false) {
+        return false;
+    }
+    *g = Gather {
+        active: true,
+        slot: slot_idx,
+        corr,
+        span,
+        remaining: expected,
+        count: 0,
+        refusal: types::KV_RESULT_OK,
+    };
+    true
+}
+
+/// The answer to one exchange of a gathered command: its count, or the
+/// result that refused it. `false`: `corr` is no gathered command's.
+fn gather_answer(anchor: &mut AnchorState, corr: u64, count: Result<i64, u8>) -> bool {
+    let AnchorState {
+        gathers,
+        slots,
+        reply,
+        ..
+    } = anchor;
+    let Some(g) = gathers
+        .iter_mut()
+        .find(|g| g.active && corr.wrapping_sub(g.corr) < g.span)
+    else {
+        return false;
+    };
+    match count {
+        Ok(n) => g.count += n,
+        Err(result) if g.refusal == types::KV_RESULT_OK => g.refusal = result,
+        Err(_) => {}
+    }
+    g.remaining = g.remaining.saturating_sub(1);
+    if g.remaining == 0 {
+        g.active = false;
+        let total = g.count.to_le_bytes();
+        let (result, body): (u8, &[u8]) = if g.refusal == types::KV_RESULT_OK {
+            (types::KV_RESULT_INTEGER, &total)
+        } else {
+            (g.refusal, &[])
+        };
+        answer(&mut slots[g.slot], reply, g.corr, result, body);
+    }
+    true
 }
 
 /// Broadcast a PUBLISH to every wired worker (a subscriber may sit on
 /// either during a handoff) and reserve an ordered reply slot for the
 /// summed receiver count.
 fn handle_publish(anchor: &mut AnchorState, slot_idx: usize, argv: &Argv) -> Dispatch {
-    if argv.count < 3 {
-        let s = &mut anchor.slots[slot_idx];
-        let _ = enc_error(
-            &mut s.send_buf,
-            &mut s.send_len,
-            b"ERR wrong number of arguments for 'publish'",
-        );
+    if argv.count != 3 {
+        return refuse(anchor, b"ERR wrong number of arguments for 'publish'");
+    }
+    if ps_worker_count(anchor) == 0 {
+        anchor.reply.integer(0);
         return Dispatch::Handled;
     }
-    let workers = ps_worker_count(anchor);
-    if workers == 0 {
-        let s = &mut anchor.slots[slot_idx];
-        let _ = enc_integer(&mut s.send_buf, &mut s.send_len, 0);
-        return Dispatch::Handled;
-    }
-    let cv = argv.args[1];
-    let mv = argv.args[2];
-    let (co, cl) = (cv.offset as usize, cv.len as usize);
-    let (mo, ml) = (mv.offset as usize, mv.len as usize);
     let corr = anchor.next_corr();
-
     // [corr:8][channel_len:2][channel][message_len:2][message]
-    let mut env = [0u8; SCRATCH_BUF_SIZE];
-    let mut end = 0usize;
-    env[end..end + 8].copy_from_slice(&corr.to_le_bytes());
-    end += 8;
-    env[end..end + 2].copy_from_slice(&(cl as u16).to_le_bytes());
-    end += 2;
-    env[end..end + cl].copy_from_slice(&anchor.slots[slot_idx].recv_buf[co..co + cl]);
-    end += cl;
-    env[end..end + 2].copy_from_slice(&(ml as u16).to_le_bytes());
-    end += 2;
-    env[end..end + ml].copy_from_slice(&anchor.slots[slot_idx].recv_buf[mo..mo + ml]);
-    end += ml;
+    let mut env = [0u8; pubsub_core::FRAME_MAX];
+    let recv = anchor.slots[slot_idx].recv();
+    let (channel, message) = (argv.arg(recv, 1), argv.arg(recv, 2));
+    if channel.len() + message.len() > pubsub_core::PUBLISH_MAX {
+        return refuse(anchor, b"ERR message too large");
+    }
+    env[..8].copy_from_slice(&corr.to_le_bytes());
+    let mut end = 8usize;
+    for field in [channel, message] {
+        env[end..end + 2].copy_from_slice(&(field.len() as u16).to_le_bytes());
+        end += 2;
+        env[end..end + field.len()].copy_from_slice(field);
+        end += field.len();
+    }
+    if !anchor.gathers.iter().any(|g| !g.active) {
+        return refuse(anchor, b"BUSY too many commands in flight, retry");
+    }
 
     let sys = anchor.syscalls;
     let mut sent = 0u8;
@@ -1537,32 +1335,55 @@ fn handle_publish(anchor: &mut AnchorState, slot_idx: usize, argv: &Argv) -> Dis
         }
     }
     if sent == 0 {
-        let s = &mut anchor.slots[slot_idx];
-        let _ = enc_error(
-            &mut s.send_buf,
-            &mut s.send_len,
-            b"BUSY pubsub worker backpressured",
-        );
-        return Dispatch::Handled;
+        return refuse(anchor, b"BUSY pubsub worker backpressured");
     }
-    // Track the fan-out so the summed count returns once every worker
-    // answered; reserve the ordered reply slot now.
-    if let Some(pp) = anchor.pub_pending.iter_mut().find(|p| !p.active) {
-        pp.active = true;
-        pp.corr = corr;
-        pp.slot = slot_idx as u16;
-        pp.remaining = sent;
-        pp.count = 0;
-    } else {
-        // Table full: answer 0 rather than hang the publisher.
-        let s = &mut anchor.slots[slot_idx];
-        let _ = enc_integer(&mut s.send_buf, &mut s.send_len, 0);
-        return Dispatch::Handled;
+    // A `Gather` is free and the ring has room (`process_slot` dispatches
+    // nothing without it).
+    let _ = gather_begin(anchor, slot_idx, corr, 1, sent);
+    Dispatch::Forwarded
+}
+
+/// EXISTS over several keys: one op for each key, since each key may be
+/// another range's, and the counts added up (a key named twice counts
+/// twice, as Redis counts it).
+fn forward_exists(anchor: &mut AnchorState, slot_idx: usize, argv: &Argv) -> Dispatch {
+    if anchor.kv_out < 0 {
+        return refuse(anchor, b"ERR router not wired");
     }
-    if !anchor.slots[slot_idx].ro_reserve(corr) {
-        anchor.slots[slot_idx].phase = SlotPhase::Closing;
-        return Dispatch::Fatal;
+    if !anchor.gathers.iter().any(|g| !g.active) {
+        return refuse(anchor, b"BUSY too many commands in flight, retry");
     }
+    let keys = argv.count as usize - 1;
+    let tenant = anchor.slots[slot_idx].tenant;
+    let mut first = 0u64;
+    for i in 1..=keys {
+        // Consecutive: nothing else takes one in between.
+        let corr = anchor.next_corr();
+        if i == 1 {
+            first = corr;
+        }
+        let AnchorState { slots, scratch, .. } = anchor;
+        let key = argv.arg(slots[slot_idx].recv(), i);
+        let Some(total) = put_request_head(
+            scratch,
+            corr,
+            tenant,
+            slot_idx as u8,
+            types::REQ_SERIALIZABLE,
+            types::KV_OP_EXISTS,
+            2 + key.len(),
+        ) else {
+            return refuse(anchor, b"ERR key too long");
+        };
+        scratch[REQ_BODY..REQ_BODY + 2].copy_from_slice(&(key.len() as u16).to_le_bytes());
+        scratch[REQ_BODY + 2..total].copy_from_slice(key);
+        if !kv_write(anchor, Frame::Scratch(total)) {
+            // The answers to those already sent find nothing waiting.
+            return refuse(anchor, b"BUSY router backpressured");
+        }
+    }
+    let _ = gather_begin(anchor, slot_idx, first, keys as u64, keys as u8);
+    anchor.m_forwarded += 1;
     Dispatch::Forwarded
 }
 
@@ -1605,11 +1426,8 @@ unsafe fn poll_pubsub_worker(anchor: &mut AnchorState, worker_idx: u8) -> bool {
         tmp[..len].copy_from_slice(&anchor.scratch[..len]);
         let mut sink = ps_sink!(anchor);
         let action = anchor.psa.on_frame(worker_idx, mt, &tmp[..len], &mut sink);
-        if let AnchorAction::Detached(idx) | AnchorAction::Lost(idx) = action {
-            // The session ended: clear the client slot's flag if it
-            // still points at this (now gone) session.
-            let app = session_app_id(anchor.psa.sessions[idx].session_id());
-            let _ = app;
+        if let AnchorAction::Detached(_) | AnchorAction::Lost(_) = action {
+            // The session ended: clear the client slot that still names it.
             for sl in anchor.slots.iter_mut() {
                 if sl.conn_id != SLOT_FREE
                     && sl.pubsub_session != 0
@@ -1627,113 +1445,73 @@ unsafe fn poll_pubsub_worker(anchor: &mut AnchorState, worker_idx: u8) -> bool {
     true
 }
 
-/// Accumulate a worker's receiver count for a broadcast PUBLISH; when
-/// every worker has answered, fill the publisher's ordered reply.
+/// A worker's receiver count for a broadcast PUBLISH.
 fn handle_published(anchor: &mut AnchorState, len: usize) {
     if len < 12 {
         return;
     }
-    let corr = u64::from_le_bytes([
-        anchor.scratch[0],
-        anchor.scratch[1],
-        anchor.scratch[2],
-        anchor.scratch[3],
-        anchor.scratch[4],
-        anchor.scratch[5],
-        anchor.scratch[6],
-        anchor.scratch[7],
-    ]);
-    let recv = u32::from_le_bytes([
-        anchor.scratch[8],
-        anchor.scratch[9],
-        anchor.scratch[10],
-        anchor.scratch[11],
-    ]);
-    let Some(pi) = anchor
-        .pub_pending
-        .iter()
-        .position(|p| p.active && p.corr == corr)
-    else {
-        return;
-    };
-    anchor.pub_pending[pi].count += recv;
-    anchor.pub_pending[pi].remaining = anchor.pub_pending[pi].remaining.saturating_sub(1);
-    if anchor.pub_pending[pi].remaining > 0 {
-        return;
-    }
-    let slot_idx = anchor.pub_pending[pi].slot as usize;
-    let total = anchor.pub_pending[pi].count as i64;
-    anchor.pub_pending[pi] = PubPending::free();
-    let mut reply = [0u8; 24];
-    let mut rl = 0usize;
-    if enc_integer(&mut reply, &mut rl, total)
-        && slot_idx < MAX_CONNS
-        && !anchor.slots[slot_idx].ro_fill(corr, &reply[..rl])
-    {
-        anchor.slots[slot_idx].phase = SlotPhase::Closing;
-    }
+    let mut corr = [0u8; 8];
+    corr.copy_from_slice(&anchor.scratch[..8]);
+    let mut count = [0u8; 4];
+    count.copy_from_slice(&anchor.scratch[8..12]);
+    let _ = gather_answer(
+        anchor,
+        u64::from_le_bytes(corr),
+        Ok(i64::from(u32::from_le_bytes(count))),
+    );
 }
 
 /// RESP-encode a `MSG_PUBSUB_MSG` push and append it to the subscriber
 /// connection named by its session id.
 fn deliver_pubsub_msg(anchor: &mut AnchorState, len: usize) {
-    if len < sc::SESSION_HEADER + 1 + 4 + 2 {
+    const HEAD: usize = sc::SESSION_HEADER + 1 + 4;
+    let AnchorState {
+        scratch,
+        slots,
+        reply,
+        psa,
+        ..
+    } = anchor;
+    let Some(msg) = scratch.get(..len).filter(|m| m.len() >= HEAD) else {
         return;
-    }
+    };
     let mut sid = [0u8; 16];
-    sid.copy_from_slice(&anchor.scratch[..16]);
+    sid.copy_from_slice(&msg[..16]);
     let app = session_app_id(&sid);
-    let kind = anchor.scratch[sc::SESSION_HEADER];
-    let count = u32::from_le_bytes([
-        anchor.scratch[sc::SESSION_HEADER + 1],
-        anchor.scratch[sc::SESSION_HEADER + 2],
-        anchor.scratch[sc::SESSION_HEADER + 3],
-        anchor.scratch[sc::SESSION_HEADER + 4],
-    ]);
-    let mut at = sc::SESSION_HEADER + 5;
-    let read_field = |buf: &[u8], at: &mut usize| -> Option<(usize, usize)> {
-        if *at + 2 > buf.len() {
-            return None;
-        }
-        let l = u16::from_le_bytes([buf[*at], buf[*at + 1]]) as usize;
-        *at += 2;
-        if *at + l > buf.len() {
-            return None;
-        }
-        let start = *at;
-        *at += l;
-        Some((start, l))
+    let kind = msg[sc::SESSION_HEADER];
+    let c = &msg[sc::SESSION_HEADER + 1..HEAD];
+    let count = u32::from_le_bytes([c[0], c[1], c[2], c[3]]);
+    let field = |at: usize| -> Option<&[u8]> {
+        let n = u16::from_le_bytes([*msg.get(at)?, *msg.get(at + 1)?]) as usize;
+        msg.get(at + 2..at + 2 + n)
     };
-    let Some((c_off, c_len)) = read_field(&anchor.scratch[..len], &mut at) else {
+    let Some(channel) = field(HEAD) else {
         return;
     };
-    let Some((p_off, p_len)) = read_field(&anchor.scratch[..len], &mut at) else {
+    let at = HEAD + 2 + channel.len();
+    let Some(pattern) = field(at) else {
         return;
     };
-    let Some((m_off, m_len)) = read_field(&anchor.scratch[..len], &mut at) else {
+    let Some(message) = field(at + 2 + pattern.len()) else {
         return;
     };
 
-    let mut channel = [0u8; 256];
-    let mut pattern = [0u8; 256];
-    let mut message = [0u8; 1024];
-    let cc = c_len.min(channel.len());
-    let pp = p_len.min(pattern.len());
-    let mm = m_len.min(message.len());
-    channel[..cc].copy_from_slice(&anchor.scratch[c_off..c_off + cc]);
-    pattern[..pp].copy_from_slice(&anchor.scratch[p_off..p_off + pp]);
-    message[..mm].copy_from_slice(&anchor.scratch[m_off..m_off + mm]);
-
-    let Some(slot_idx) = anchor
-        .slots
-        .iter()
-        .position(|s| s.conn_id != SLOT_FREE && s.pubsub_session == app)
+    // Count the relay so the delivery cursor matches the worker's
+    // out_produced at the next handoff.
+    if let Some(sess) = psa.find_app(CLASS_PUBSUB, app) {
+        psa.relayed(sess);
+    }
+    let Some(slot) = slots
+        .iter_mut()
+        .find(|s| s.conn_id != SLOT_FREE && s.pubsub_session == app)
     else {
         return;
     };
+    if slot.phase == SlotPhase::Closing {
+        return;
+    }
 
-    let mut buf = [0u8; 1536];
-    let mut bl = 0usize;
+    reply.clear();
     let (label, arity): (&[u8], i64) = match kind {
         PUBSUB_KIND_SUBSCRIBE => (b"subscribe", 3),
         PUBSUB_KIND_UNSUBSCRIBE => (b"unsubscribe", 3),
@@ -1743,47 +1521,29 @@ fn deliver_pubsub_msg(anchor: &mut AnchorState, len: usize) {
         PUBSUB_KIND_PMESSAGE => (b"pmessage", 4),
         _ => return,
     };
-    let _ = enc_array_header(&mut buf, &mut bl, arity);
-    let _ = enc_bulk(&mut buf, &mut bl, label);
-    match kind {
-        PUBSUB_KIND_MESSAGE => {
-            let _ = enc_bulk(&mut buf, &mut bl, &channel[..cc]);
-            let _ = enc_bulk(&mut buf, &mut bl, &message[..mm]);
-        }
-        PUBSUB_KIND_PMESSAGE => {
-            let _ = enc_bulk(&mut buf, &mut bl, &pattern[..pp]);
-            let _ = enc_bulk(&mut buf, &mut bl, &channel[..cc]);
-            let _ = enc_bulk(&mut buf, &mut bl, &message[..mm]);
-        }
-        _ => {
-            let _ = enc_bulk(&mut buf, &mut bl, &channel[..cc]);
-            let _ = enc_integer(&mut buf, &mut bl, count as i64);
-            anchor.slots[slot_idx].sub_count = count as u16;
-            if count == 0 {
-                anchor.slots[slot_idx].in_pubsub = false;
-            }
-        }
+    if arity == 3 && kind != PUBSUB_KIND_MESSAGE && count == pubsub_core::SUB_REFUSED {
+        reply.error(b"ERR too many subscriptions on this connection");
+        slot.push_reply(reply.bytes());
+        return;
     }
-    // Count the relay so the delivery cursor matches the worker's
-    // out_produced at the next handoff.
-    if let Some(sess) = anchor.psa.find_app(CLASS_PUBSUB, app) {
-        anchor.psa.relayed(sess);
+    reply.array(arity);
+    reply.bulk(label);
+    if kind == PUBSUB_KIND_PMESSAGE {
+        reply.bulk(pattern);
     }
-    let routed = if anchor.slots[slot_idx].ro_active() {
-        anchor.slots[slot_idx].ro_push_ready(&buf[..bl])
+    reply.bulk(channel);
+    if kind == PUBSUB_KIND_MESSAGE || kind == PUBSUB_KIND_PMESSAGE {
+        reply.bulk(message);
     } else {
-        let s = &mut anchor.slots[slot_idx];
-        if s.send_len + bl <= SEND_BUF_SIZE {
-            s.send_buf[s.send_len..s.send_len + bl].copy_from_slice(&buf[..bl]);
-            s.send_len += bl;
-            true
-        } else {
-            false
+        reply.integer(i64::from(count));
+        slot.sub_count = count as u16;
+        if count == 0 {
+            slot.in_pubsub = false;
         }
-    };
-    if !routed {
-        anchor.slots[slot_idx].phase = SlotPhase::Closing;
     }
+    // Behind the replies owed. A subscriber that does not read what it
+    // subscribed to outgrows its ring and is closed.
+    slot.push_reply(reply.bytes());
 }
 
 /// Drain one operator relocation command and drive the session handoff.
@@ -1826,6 +1586,46 @@ fn ps_step(anchor: &mut AnchorState) {
 
 // ── Router envelope builder ───────────────────────────────────────────
 
+/// `MSG_KV_REQUEST`'s head:
+/// `[corr:8][proto:1][tenant:4][conn:1][consistency:1][op:1][body_len:2]`.
+const REQ_HEAD: usize = 8 + 1 + 4 + 1 + 1 + 1 + 2;
+/// Where a request frame's op body starts.
+const REQ_BODY: usize = ENVELOPE_HDR + REQ_HEAD;
+
+/// Write the envelope and head of a request whose op body is `body_len`
+/// bytes, which the caller puts at [`REQ_BODY`]: the frame's length, or
+/// `None` when it is longer than `out` or than the router carries (it would
+/// drop one longer, and the command would never be answered).
+///
+/// `conn` is this anchor's SLOT INDEX (a caller-chosen routing slot the
+/// router echoes) — not the net connection id, which is a u16 and does not
+/// fit the byte.
+fn put_request_head(
+    out: &mut [u8],
+    corr: u64,
+    tenant: u32,
+    conn: u8,
+    consistency: u8,
+    op: u8,
+    body_len: usize,
+) -> Option<usize> {
+    let payload = REQ_HEAD + body_len;
+    let total = ENVELOPE_HDR + payload;
+    if total > out.len() || payload > wire::KV_REQUEST_PAYLOAD_MAX {
+        return None;
+    }
+    out[0] = MSG_KV_REQUEST;
+    out[1..3].copy_from_slice(&(payload as u16).to_le_bytes());
+    out[3..11].copy_from_slice(&corr.to_le_bytes());
+    out[11] = PROTO_REDIS;
+    out[12..16].copy_from_slice(&tenant.to_le_bytes());
+    out[16] = conn;
+    out[17] = consistency;
+    out[18] = op;
+    out[19..21].copy_from_slice(&(body_len as u16).to_le_bytes());
+    Some(total)
+}
+
 fn forward_to_router(
     anchor: &mut AnchorState,
     slot_idx: usize,
@@ -1833,33 +1633,24 @@ fn forward_to_router(
     argv: &Argv,
 ) -> Dispatch {
     if anchor.kv_out < 0 {
-        let s = &mut anchor.slots[slot_idx];
-        let _ = enc_error(&mut s.send_buf, &mut s.send_len, b"ERR router not wired");
-        return Dispatch::Handled;
+        return refuse(anchor, b"ERR router not wired");
     }
 
-    let mut body = [0u8; SCRATCH_BUF_SIZE - 64];
-    // Codec body builder operates on the raw recv_buf slice; the argv
-    // views are offsets into it. We pass the full recv_buf because
-    // ArgView offsets are absolute, not relative.
-    let built = redis_codec::build_op_body(&anchor.slots[slot_idx].recv_buf, cmd, argv, &mut body);
-
+    let mut body = [0u8; RLG_BODY];
+    let recv = anchor.slots[slot_idx].recv();
+    let shape = ReplyShape::of(recv, cmd, argv);
+    let built = redis_codec::build_op_body(recv, cmd, argv, &mut body);
     let (op, consistency, body_len) = match built {
         Built::Ok {
             op,
             consistency,
             body_len,
         } => (op, consistency, body_len),
-        Built::BadArgs(msg) => {
-            let s = &mut anchor.slots[slot_idx];
-            let _ = enc_error(&mut s.send_buf, &mut s.send_len, msg);
-            return Dispatch::Handled;
-        }
+        Built::BadArgs(msg) => return refuse(anchor, msg),
         Built::Unknown => {
-            let s = &mut anchor.slots[slot_idx];
-            let _ = enc_raw(&mut s.send_buf, &mut s.send_len, b"-ERR unknown command '");
-            let _ = enc_line_text(&mut s.send_buf, &mut s.send_len, cmd);
-            let _ = enc_raw(&mut s.send_buf, &mut s.send_len, b"'\r\n");
+            anchor.reply.raw(b"-ERR unknown command '");
+            anchor.reply.text(cmd);
+            anchor.reply.raw(b"'\r\n");
             return Dispatch::Handled;
         }
     };
@@ -1867,10 +1658,19 @@ fn forward_to_router(
     // A value past the point protocols' bound: refused before any chunk
     // is sent, as every point edge refuses it.
     if !kv_large::values_within(op, &body[..body_len], kv_large::VALUE_MAX) {
-        let s = &mut anchor.slots[slot_idx];
-        let _ = enc_error(&mut s.send_buf, &mut s.send_len, b"ERR value too large");
-        return Dispatch::Handled;
+        return refuse(anchor, b"ERR value too large");
     }
+    // A filtered walk keeps its pattern until its last page.
+    let scan = match scan_pattern(recv, cmd, argv) {
+        None => None,
+        Some(p) if p.len() > PATTERN_MAX => {
+            return refuse(anchor, b"ERR pattern too long");
+        }
+        Some(_) => match anchor.scans.iter().position(|j| !j.active) {
+            Some(j) => Some(j),
+            None => return refuse(anchor, b"BUSY too many scans in flight, retry"),
+        },
+    };
     let corr = anchor.next_corr();
     // A value too large for one write: its chunks go first, in order, and
     // the command after them (rewritten to name its manifest).
@@ -1878,105 +1678,146 @@ fn forward_to_router(
     {
         match upload_chunks(anchor, slot_idx, op, &mut body, body_len) {
             Some(r) => r,
-            None => {
-                let s = &mut anchor.slots[slot_idx];
-                let _ = enc_error(
-                    &mut s.send_buf,
-                    &mut s.send_len,
-                    b"BUSY router backpressured",
-                );
-                return Dispatch::Handled;
-            }
+            None => return refuse(anchor, b"BUSY router backpressured"),
         }
     } else {
         (op, body_len)
     };
     let tenant = anchor.slots[slot_idx].tenant;
 
-    // Envelope head: [corr:8][proto:1][tenant:4][conn:1][cons:1][op:1][body_len:2] = 18
-    let head_len = 8 + 1 + 4 + 1 + 1 + 1 + 2;
     // A read that may meet a large value goes marked (an MGET; a SET that
     // answers the value it replaced): the answer says which values are
     // manifests, never refusing the whole command.
-    let (body_len, marked) = {
-        let at = 3 + head_len;
-        match anchor
-            .scratch
-            .get_mut(at..)
-            .and_then(|o| kv_large::mark_read(op, &body[..body_len], o))
-        {
-            Some(n) => (n, true),
-            None => (body_len, false),
+    let marked = anchor
+        .scratch
+        .get_mut(REQ_BODY..)
+        .and_then(|o| kv_large::mark_read(op, &body[..body_len], o));
+    let body_len = match marked {
+        Some(n) => n,
+        None => {
+            match anchor.scratch.get_mut(REQ_BODY..REQ_BODY + body_len) {
+                Some(d) => d.copy_from_slice(&body[..body_len]),
+                None => return refuse(anchor, b"ERR command too large"),
+            }
+            body_len
         }
     };
-    let payload_len = head_len + body_len;
-    if payload_len > u16::MAX as usize {
-        let s = &mut anchor.slots[slot_idx];
-        let _ = enc_error(&mut s.send_buf, &mut s.send_len, b"ERR command too large");
-        return Dispatch::Handled;
-    }
-    let total = 3 + payload_len;
-    if total > SCRATCH_BUF_SIZE {
-        let s = &mut anchor.slots[slot_idx];
-        let _ = enc_error(&mut s.send_buf, &mut s.send_len, b"ERR scratch overflow");
-        return Dispatch::Handled;
-    }
-
-    let scratch = &mut anchor.scratch[..total];
-    scratch[0] = MSG_KV_REQUEST;
-    scratch[1] = (payload_len & 0xFF) as u8;
-    scratch[2] = ((payload_len >> 8) & 0xFF) as u8;
-
-    let mut p = 3;
-    scratch[p..p + 8].copy_from_slice(&corr.to_le_bytes());
-    p += 8;
-    scratch[p] = PROTO_REDIS;
-    p += 1;
-    scratch[p..p + 4].copy_from_slice(&tenant.to_le_bytes());
-    p += 4;
-    // The head's conn byte is this anchor's SLOT INDEX (a caller-
-    // chosen routing slot the router echoes) — NOT the net conn id,
-    // which is u16 now and does not fit the byte.
-    scratch[p] = slot_idx as u8;
-    p += 1;
-    scratch[p] = consistency;
-    p += 1;
-    scratch[p] = op;
-    p += 1;
-    scratch[p] = (body_len & 0xFF) as u8;
-    scratch[p + 1] = ((body_len >> 8) & 0xFF) as u8;
-    p += 2;
-    if !marked {
-        scratch[p..p + body_len].copy_from_slice(&body[..body_len]);
-    }
-
-    let sys = anchor.syscalls;
-    let kv_out = anchor.kv_out;
-    if sys.is_null() {
-        return Dispatch::Fatal;
-    }
-    let _ = kv_out;
+    let conn = slot_idx as u8;
+    let Some(total) = put_request_head(
+        &mut anchor.scratch,
+        corr,
+        tenant,
+        conn,
+        consistency,
+        op,
+        body_len,
+    ) else {
+        return refuse(anchor, b"ERR command too large");
+    };
     if !kv_write(anchor, Frame::Scratch(total)) {
-        let s = &mut anchor.slots[slot_idx];
-        let _ = enc_error(
-            &mut s.send_buf,
-            &mut s.send_len,
-            b"BUSY router backpressured",
-        );
-        return Dispatch::Handled;
+        return refuse(anchor, b"BUSY router backpressured");
     }
-    // Reserve the ordered reorder slot for this in-flight op (issue order).
-    // The response fills it later by `corr` in `handle_kv_response`; the
-    // flusher only releases from the head, preserving per-conn FIFO even
-    // though the router may now complete this op out of order relative to
-    // an independent same-conn op on another path. Ring full → the conn
-    // has pipelined past our bound; fail it closed (order can't be kept).
-    if !anchor.slots[slot_idx].ro_reserve(corr) {
-        anchor.slots[slot_idx].phase = SlotPhase::Closing;
-        return Dispatch::Fatal;
+    // The command's place in the reply order, filled by `corr` when its
+    // response arrives. `process_slot` dispatches only with room for it.
+    if !anchor.slots[slot_idx]
+        .ring
+        .reserve(corr, shape as u8, false)
+    {
+        anchor.slots[slot_idx].fail();
+        return Dispatch::Forwarded;
+    }
+    if let Some(j) = scan {
+        let AnchorState { scans, slots, .. } = anchor;
+        let job = &mut scans[j];
+        let pattern = scan_pattern(slots[slot_idx].recv(), cmd, argv).unwrap_or(&[]);
+        job.active = true;
+        job.slot = slot_idx;
+        job.ro_corr = corr;
+        job.corr = corr;
+        job.keys = eq_ascii_ci(cmd, b"KEYS");
+        job.pattern[..pattern.len()].copy_from_slice(pattern);
+        job.pattern_len = pattern.len();
+        job.count = 0;
+        job.len = 0;
     }
     anchor.m_forwarded += 1;
     Dispatch::Forwarded
+}
+
+/// A page of scan job `i`, at `scratch[off..off + len]`: its matching keys
+/// kept, and the command answered — or, for a KEYS, the next page asked for.
+fn scan_page(anchor: &mut AnchorState, i: usize, result: u8, off: usize, len: usize) {
+    let corr = anchor.next_corr();
+    let AnchorState {
+        scans,
+        slots,
+        reply,
+        scratch,
+        ..
+    } = &mut *anchor;
+    let job = &mut scans[i];
+    let slot = &mut slots[job.slot];
+    let body = scratch.get(off..off + len).unwrap_or(&[]);
+    if result != types::KV_RESULT_SCAN_CURSOR {
+        job.active = false;
+        answer(slot, reply, job.ro_corr, result, body);
+        return;
+    }
+    let pattern = &job.pattern[..job.pattern_len];
+    let page = filter_scan(
+        body,
+        |key| pubsub_core::glob_match(pattern, key),
+        &mut job.out,
+        &mut job.len,
+    );
+    let Some((cursor, kept)) = page else {
+        job.active = false;
+        slot.fill_reply(
+            job.ro_corr,
+            b"-ERR the keys do not fit one reply: use SCAN with MATCH\r\n",
+        );
+        return;
+    };
+    job.count += kept;
+    if !job.keys || cursor == 0 {
+        job.active = false;
+        reply.clear();
+        if !job.keys {
+            let mut digits = [0u8; 24];
+            let n = itoa(cursor as i64, &mut digits);
+            reply.array(2);
+            reply.bulk(&digits[..n]);
+        }
+        reply.array(job.count as i64);
+        reply.raw(&job.out[..job.len]);
+        slot.fill_reply(job.ro_corr, reply.bytes());
+        return;
+    }
+    // [cursor:8][limit:2]
+    let mut next = [0u8; 10];
+    next[..8].copy_from_slice(&cursor.to_le_bytes());
+    next[8..].copy_from_slice(&u16::MAX.to_le_bytes());
+    let head = put_request_head(
+        scratch,
+        corr,
+        slot.tenant,
+        job.slot as u8,
+        types::REQ_SERIALIZABLE,
+        types::KV_OP_SCAN,
+        next.len(),
+    );
+    job.corr = corr;
+    // Progress: the reply is awaited afresh.
+    slot.ro_stall = 0;
+    let Some(total) = head else {
+        return;
+    };
+    scratch[REQ_BODY..total].copy_from_slice(&next);
+    if !kv_write(anchor, Frame::Scratch(total)) {
+        let AnchorState { scans, slots, .. } = anchor;
+        scans[i].active = false;
+        slots[scans[i].slot].fill_reply(scans[i].ro_corr, b"-BUSY router backpressured\r\n");
+    }
 }
 
 // ── KV response decoder ───────────────────────────────────────────────
@@ -2027,87 +1868,94 @@ unsafe fn handle_kv_response(anchor: &mut AnchorState) -> bool {
 
     let p = &anchor.scratch[..payload_len];
     let corr = u64::from_le_bytes([p[0], p[1], p[2], p[3], p[4], p[5], p[6], p[7]]);
-    let conn_id = p[8];
+    // The head's conn byte is the SLOT INDEX this anchor stamped on
+    // the request (the router echoes it).
+    let slot_idx = p[8] as usize;
     let result = p[9];
-    // p[10..18] = revision (unused by the RESP mapping; carried for
-    // WATCH revisions and numeric responses).
     let body_len = u16::from_le_bytes([p[18], p[19]]) as usize;
-    let body_off = 20;
+    let body_off = RESP_HEAD;
     if body_off + body_len > payload_len {
         return false;
     }
 
-    // An exchange of a command carried through the large-value layer.
-    if corr != 0 {
+    // An exchange of a command that takes several.
+    if corr > LG_UNSENT {
         if let Some(i) = anchor.lg.iter().position(|l| l.corr == corr) {
             lg_reply(anchor, i, result, body_off, body_len);
             return true;
         }
     }
-
-    // The head's conn byte is the SLOT INDEX this anchor stamped on
-    // the request (the router echoes it). Validate occupancy — a slot
-    // freed while a reply was in flight must not resurrect.
-    let slot_idx = conn_id as usize;
-    if slot_idx >= MAX_CONNS || anchor.slots[slot_idx].conn_id == SLOT_FREE {
+    if let Some(i) = anchor.scans.iter().position(|j| j.active && j.corr == corr) {
+        scan_page(anchor, i, result, body_off, body_len);
         return true;
     }
+    let count = if result == types::KV_RESULT_INTEGER && body_len >= 8 {
+        let mut n = [0u8; 8];
+        n.copy_from_slice(&anchor.scratch[body_off..body_off + 8]);
+        Ok(i64::from_le_bytes(n))
+    } else {
+        Err(result)
+    };
+    if gather_answer(anchor, corr, count) {
+        return true;
+    }
+
+    // The command's own place, by its `corr`: none when its connection has
+    // gone, whoever holds the slot now.
+    let Some(tag) = anchor.slots.get(slot_idx).and_then(|s| s.ring.tag(corr)) else {
+        return true;
+    };
 
     // A marked answer (an MGET's; a manifest for a value): unmarked here,
     // or — holding a large value — expanded through a session.
     let marked_op = match result {
         types::KV_RESULT_ARRAY => Some(types::KV_OP_MGET),
-        types::KV_RESULT_MANIFEST if body_len > 0 => Some(types::KV_OP_GET),
+        types::KV_RESULT_MANIFEST if body_len > 0 => {
+            // The value a write replaced is laid out as its answer is.
+            let replaced = tag == ReplyShape::Previous as u8;
+            Some(if replaced {
+                types::KV_OP_PUT
+            } else {
+                types::KV_OP_GET
+            })
+        }
         _ => None,
     };
-    if let Some(op) = marked_op {
-        let mut out = [0u8; RLG_OUT];
-        let plain = kv_large::unmark(
-            op,
-            &[],
-            result,
-            &anchor.scratch[body_off..body_off + body_len],
-            &mut out,
-        );
-        match plain {
-            Ok(Some((r, n))) => {
-                ro_answer(anchor, slot_idx, corr, r, &out[..n]);
-            }
-            Ok(None) => lg_expand(anchor, slot_idx, corr, op, result, body_off, body_len),
-            Err(_) => ro_answer(anchor, slot_idx, corr, types::KV_RESULT_INTERNAL, &[]),
-        }
+    let AnchorState {
+        slots,
+        reply,
+        scratch,
+        ..
+    } = &mut *anchor;
+    let slot = &mut slots[slot_idx];
+    let body = &scratch[body_off..body_off + body_len];
+    let Some(op) = marked_op else {
+        answer(slot, reply, corr, result, body);
         return true;
+    };
+    let mut out = [0u8; RLG_OUT];
+    match kv_large::unmark(op, &[], result, body, &mut out) {
+        Ok(Some((r, n))) => answer(slot, reply, corr, r, &out[..n]),
+        Ok(None) => lg_expand(anchor, slot_idx, corr, op, result, body_off, body_len),
+        Err(_) => answer(slot, reply, corr, types::KV_RESULT_INTERNAL, &[]),
     }
-
-    // Copy the body out of scratch before mutably borrowing the slot
-    // (scratch and slots both live on AnchorState; can't mutably
-    // borrow one while reading the other).
-    let mut body = [0u8; wire::KV_RESPONSE_BODY_MAX];
-    let blen = body_len.min(wire::KV_RESPONSE_BODY_MAX);
-    body[..blen].copy_from_slice(&anchor.scratch[body_off..body_off + blen]);
-
-    // Encode the RESP reply into a temp, then release it through the
-    // reorder ring by `corr`, NOT straight to send_buf — the router may
-    // have completed this op ahead of an earlier same-conn op on another
-    // path. `ro_fill` flushes to send_buf only when this reply reaches
-    // the head, preserving per-conn FIFO. Every forwarded op reserves its
-    // entry in `forward_to_router`, so a live op always matches; a reply
-    // with no matching entry is a late arrival after a session reset and
-    // is correctly dropped (that session's pending replies were discarded).
-    ro_answer(anchor, slot_idx, corr, result, &body[..blen]);
     true
 }
 
-/// Answer the command whose reorder entry is `corr` on `slot_idx`.
-fn ro_answer(anchor: &mut AnchorState, slot_idx: usize, corr: u64, result: u8, body: &[u8]) {
-    let AnchorState { render, slots, .. } = anchor;
-    let mut reply_len = 0usize;
-    redis_codec::encode_kv_reply(&mut render[..], &mut reply_len, result, body);
-    let slot = &mut slots[slot_idx];
-    if !slot.ro_fill(corr, &render[..reply_len]) {
-        // Reorder buffer overflowed → order can no longer be guaranteed.
-        slot.phase = SlotPhase::Closing;
-    }
+/// Answer the command `corr` of `slot`, in its place.
+fn answer(slot: &mut Slot, reply: &mut Reply, corr: u64, result: u8, body: &[u8]) {
+    let Some(tag) = slot.ring.tag(corr) else {
+        return;
+    };
+    reply.clear();
+    redis_codec::encode_reply_as(
+        ReplyShape::from_u8(tag),
+        &mut reply.buf,
+        &mut reply.len,
+        result,
+        body,
+    );
+    slot.fill_reply(corr, reply.bytes());
 }
 
 /// A request frame to write to `kv_out`: in `scratch`, or in `lg_env`.
@@ -2124,8 +1972,6 @@ fn kv_write(anchor: &mut AnchorState, frame: Frame) -> bool {
         scratch,
         lg_env,
         outq,
-        outq_head,
-        outq_tail,
         syscalls,
         kv_out,
         ..
@@ -2134,26 +1980,13 @@ fn kv_write(anchor: &mut AnchorState, frame: Frame) -> bool {
         Frame::Scratch(n) => &mut scratch[..n],
         Frame::Lg(n) => &mut lg_env[..n],
     };
-    if *outq_head == *outq_tail && !syscalls.is_null() && *kv_out >= 0 {
+    if outq.is_empty() && !syscalls.is_null() && *kv_out >= 0 {
         let n = bytes.len();
         if unsafe { ((**syscalls).channel_write)(*kv_out, bytes.as_mut_ptr(), n) } == n as i32 {
             return true;
         }
     }
-    // Behind the others: compact first when the tail has run out.
-    if *outq_tail + bytes.len() > OUTQ_BYTES && *outq_head > 0 {
-        outq.copy_within(*outq_head..*outq_tail, 0);
-        *outq_tail -= *outq_head;
-        *outq_head = 0;
-    }
-    match outq.get_mut(*outq_tail..*outq_tail + bytes.len()) {
-        Some(d) => {
-            d.copy_from_slice(bytes);
-            *outq_tail += bytes.len();
-            true
-        }
-        None => false,
-    }
+    outq.push(&[&*bytes])
 }
 
 /// Write waiting requests, in order, while `kv_out` takes them.
@@ -2162,18 +1995,13 @@ fn flush_outq(anchor: &mut AnchorState) {
     if sys.is_null() || kv_out < 0 {
         return;
     }
-    while anchor.outq_head < anchor.outq_tail {
-        let h = anchor.outq_head;
-        // [msg][len:2][payload]
-        let len = 3 + u16::from_le_bytes([anchor.outq[h + 1], anchor.outq[h + 2]]) as usize;
-        let n = unsafe { ((*sys).channel_write)(kv_out, anchor.outq[h..].as_mut_ptr(), len) };
-        if n != len as i32 {
+    while let Some(f) = anchor.outq.front() {
+        let len = f.len();
+        if unsafe { ((*sys).channel_write)(kv_out, f.as_mut_ptr(), len) } != len as i32 {
             return;
         }
-        anchor.outq_head += len;
+        anchor.outq.pop();
     }
-    anchor.outq_head = 0;
-    anchor.outq_tail = 0;
 }
 
 /// Send a large value's chunks (the command's op body in `body[..len]`),
@@ -2187,7 +2015,6 @@ fn upload_chunks(
     body: &mut [u8],
     len: usize,
 ) -> Option<(u8, usize)> {
-    const REQ_HEAD: usize = 8 + 1 + 4 + 1 + 1 + 1 + 2;
     let tenant = anchor.slots[slot_idx].tenant;
     if !anchor
         .uploader
@@ -2201,19 +2028,16 @@ fn upload_chunks(
         // The chunk's reply is not awaited: the command after it, on the
         // same ordered path, is refused if the chunk did not land.
         let corr = anchor.next_corr();
-        let payload = REQ_HEAD + n;
-        let total = 3 + payload;
-        let e = &mut anchor.lg_env;
-        e[0] = MSG_KV_REQUEST;
-        e[1..3].copy_from_slice(&(payload as u16).to_le_bytes());
-        e[3..11].copy_from_slice(&corr.to_le_bytes());
-        e[11] = PROTO_REDIS;
-        e[12..16].copy_from_slice(&tenant.to_le_bytes());
-        e[16] = LG_CHUNK_CONN;
-        e[17] = types::REQ_SERIALIZABLE;
-        e[18] = kv_large::UPLOAD_OP;
-        e[19..21].copy_from_slice(&(n as u16).to_le_bytes());
-        e[21..total].copy_from_slice(&chunk[..n]);
+        let total = put_request_head(
+            &mut anchor.lg_env,
+            corr,
+            tenant,
+            LG_CHUNK_CONN,
+            types::REQ_SERIALIZABLE,
+            kv_large::UPLOAD_OP,
+            n,
+        )?;
+        anchor.lg_env[REQ_BODY..total].copy_from_slice(&chunk[..n]);
         if !kv_write(anchor, Frame::Lg(total)) {
             return None;
         }
@@ -2243,34 +2067,17 @@ fn park(
     off: usize,
     len: usize,
 ) -> bool {
-    let need = PARK_HEAD + len;
-    let AnchorState {
-        park,
-        park_head,
-        park_tail,
-        scratch,
-        ..
-    } = &mut *anchor;
-    if *park_tail + need > PARK_BYTES && *park_head > 0 {
-        park.copy_within(*park_head..*park_tail, 0);
-        *park_tail -= *park_head;
-        *park_head = 0;
-    }
-    let (Some(d), Some(body)) = (
-        park.get_mut(*park_tail..*park_tail + need),
-        scratch.get(off..off + len),
-    ) else {
+    let AnchorState { park, scratch, .. } = &mut *anchor;
+    let Some(body) = scratch.get(off..off + len) else {
         return false;
     };
-    d[0] = slot_idx as u8;
-    d[1..3].copy_from_slice(&conn_id.to_le_bytes());
-    d[3..11].copy_from_slice(&ro_corr.to_le_bytes());
-    d[11] = op;
-    d[12] = result;
-    d[13..15].copy_from_slice(&(len as u16).to_le_bytes());
-    d[PARK_HEAD..].copy_from_slice(body);
-    *park_tail += need;
-    true
+    let mut head = [0u8; PARK_HEAD];
+    head[0] = slot_idx as u8;
+    head[1..3].copy_from_slice(&conn_id.to_le_bytes());
+    head[3..11].copy_from_slice(&ro_corr.to_le_bytes());
+    head[11] = op;
+    head[12] = result;
+    park.push(&[&head, body])
 }
 
 /// Expand an answer holding a large value (at `scratch[off..off + len]`)
@@ -2287,15 +2094,9 @@ fn lg_expand(
     let conn_id = anchor.slots[slot_idx].conn_id;
     // Behind answers already waiting, or with no session free: parked.
     let free = anchor.lg.iter().position(|l| l.corr == 0);
-    let Some(i) = free.filter(|_| anchor.park_head == anchor.park_tail || off == PARK_REPLAY)
-    else {
+    let Some(i) = free.filter(|_| anchor.park.is_empty() || off == PARK_REPLAY) else {
         if !park(anchor, slot_idx, conn_id, ro_corr, op, result, off, len) {
-            let mut reply = [0u8; 64];
-            let mut n = 0usize;
-            let _ = enc_error(&mut reply, &mut n, b"BUSY large values backlogged, retry");
-            if !anchor.slots[slot_idx].ro_fill(ro_corr, &reply[..n]) {
-                anchor.slots[slot_idx].phase = SlotPhase::Closing;
-            }
+            anchor.slots[slot_idx].fill_reply(ro_corr, b"-BUSY large values backlogged, retry\r\n");
         }
         return;
     };
@@ -2358,7 +2159,6 @@ fn lg_act(
 /// Send session `i`'s exchange (`op`, its `send[..n]`); with no room on
 /// `kv_out` it waits for [`lg_step`].
 fn lg_send(anchor: &mut AnchorState, i: usize, op: u8, n: usize) {
-    const REQ_HEAD: usize = 8 + 1 + 4 + 1 + 1 + 1 + 2;
     let corr = anchor.next_corr();
     let chunk = op == kv_large::UPLOAD_OP || op == kv_large::FETCH_OP;
     let (conn, consistency) = if chunk {
@@ -2366,29 +2166,18 @@ fn lg_send(anchor: &mut AnchorState, i: usize, op: u8, n: usize) {
     } else {
         (anchor.lg[i].slot_idx as u8, anchor.lg[i].consistency)
     };
-    let payload = REQ_HEAD + n;
-    let total = 3 + payload;
     let tenant = anchor.lg[i].tenant;
-    let sent = {
+    let total = {
         let AnchorState { lg, lg_env, .. } = &mut *anchor;
-        match (lg[i].send.get(..n), total <= lg_env.len()) {
-            (Some(body), true) => {
-                lg_env[0] = MSG_KV_REQUEST;
-                lg_env[1..3].copy_from_slice(&(payload as u16).to_le_bytes());
-                lg_env[3..11].copy_from_slice(&corr.to_le_bytes());
-                lg_env[11] = PROTO_REDIS;
-                lg_env[12..16].copy_from_slice(&tenant.to_le_bytes());
-                lg_env[16] = conn;
-                lg_env[17] = consistency;
-                lg_env[18] = op;
-                lg_env[19..21].copy_from_slice(&(n as u16).to_le_bytes());
-                lg_env[21..total].copy_from_slice(body);
-                true
-            }
-            _ => false,
+        let total = put_request_head(lg_env, corr, tenant, conn, consistency, op, n);
+        if let (Some(total), Some(body)) = (total, lg[i].send.get(..n)) {
+            lg_env[REQ_BODY..total].copy_from_slice(body);
+            total
+        } else {
+            0
         }
     };
-    if !sent {
+    if total == 0 {
         lg_finish(anchor, i, types::KV_RESULT_TOO_LARGE, &[]);
         return;
     }
@@ -2433,7 +2222,8 @@ fn lg_finish(anchor: &mut AnchorState, i: usize, result: u8, body: &[u8]) {
     anchor.lg[i].corr = 0;
     anchor.lg[i].session.reset();
     if anchor.slots[slot_idx].conn_id == conn_id {
-        ro_answer(anchor, slot_idx, ro_corr, result, body);
+        let AnchorState { slots, reply, .. } = anchor;
+        answer(&mut slots[slot_idx], reply, ro_corr, result, body);
     }
 }
 
@@ -2458,32 +2248,24 @@ fn lg_step(anchor: &mut AnchorState) {
         }
     }
     // Parked answers, in order, into the sessions free.
-    while anchor.park_head < anchor.park_tail && anchor.lg.iter().any(|l| l.corr == 0) {
-        let h = anchor.park_head;
-        let p = &anchor.park[h..];
-        let slot_idx = p[0] as usize;
-        let conn_id = u16::from_le_bytes([p[1], p[2]]);
-        let ro_corr = u64::from_le_bytes(p[3..11].try_into().unwrap_or([0; 8]));
-        let (op, result) = (p[11], p[12]);
-        let len = u16::from_le_bytes([p[13], p[14]]) as usize;
-        anchor.park_head += PARK_HEAD + len;
-        if anchor.slots[slot_idx].conn_id != conn_id {
-            continue;
-        }
+    while anchor.lg.iter().any(|l| l.corr == 0) {
         // Through the scratch the reply path reads answers from.
         let AnchorState { park, scratch, .. } = &mut *anchor;
-        let (Some(dst), Some(src)) = (
-            scratch.get_mut(..len),
-            park.get(h + PARK_HEAD..h + PARK_HEAD + len),
-        ) else {
-            continue;
+        let Some(p) = park.front() else {
+            break;
         };
-        dst.copy_from_slice(src);
-        lg_expand(anchor, slot_idx, ro_corr, op, result, PARK_REPLAY, len);
-    }
-    if anchor.park_head == anchor.park_tail {
-        anchor.park_head = 0;
-        anchor.park_tail = 0;
+        let slot_idx = p[0] as usize;
+        let conn_id = u16::from_le_bytes([p[1], p[2]]);
+        let mut ro_corr = [0u8; 8];
+        ro_corr.copy_from_slice(&p[3..11]);
+        let (op, result) = (p[11], p[12]);
+        let len = p.len() - PARK_HEAD;
+        scratch[..len].copy_from_slice(&p[PARK_HEAD..]);
+        park.pop();
+        if anchor.slots[slot_idx].conn_id == conn_id {
+            let ro_corr = u64::from_le_bytes(ro_corr);
+            lg_expand(anchor, slot_idx, ro_corr, op, result, PARK_REPLAY, len);
+        }
     }
 }
 
@@ -2504,6 +2286,11 @@ unsafe fn poll_net_in(anchor: &mut AnchorState) -> bool {
     // (tick_hz / segments_per_op) — too low for clients that split a
     // logical command into multiple TCP segments.
     const PER_TICK_NET_BUDGET: u32 = 32;
+    // Nothing more is read while a close is owed: the channel that has no
+    // room for it would have none for the next.
+    if !anchor.owed_close.settled(&*sys, anchor.net_out) {
+        return false;
+    }
     let mut processed: u32 = 0;
     while processed < PER_TICK_NET_BUDGET {
         let poll = ((*sys).channel_poll)(anchor.net_in, POLL_IN);
@@ -2526,6 +2313,9 @@ unsafe fn poll_net_in(anchor: &mut AnchorState) -> bool {
 
         dispatch_net_frame(anchor, msg_type, payload);
         processed += 1;
+        if !anchor.owed_close.settled(&*sys, anchor.net_out) {
+            return false;
+        }
     }
     true // hit the budget with more queued → Burst
 }
@@ -2571,7 +2361,7 @@ unsafe fn dispatch_net_frame(anchor: &mut AnchorState, msg_type: u8, payload: &[
                 if anchor.alloc_slot(new_id).is_some() {
                     dev_log(&*sys, 3, b"[redis_anc] accepted".as_ptr(), 20);
                 } else {
-                    let _ = net_send_close_pic(anchor, new_id);
+                    anchor.owed_close.close(&*sys, anchor.net_out, new_id);
                     dev_log(
                         &*sys,
                         2,
@@ -2594,7 +2384,12 @@ unsafe fn dispatch_net_frame(anchor: &mut AnchorState, msg_type: u8, payload: &[
             if payload.len() >= CONN_ID_LEN {
                 let conn_id = conn_id(payload);
                 if let Some(idx) = anchor.find_slot(conn_id) {
+                    if conn_close::peer_finished(payload) {
+                        anchor.slots[idx].peer_done = true;
+                        return;
+                    }
                     anchor.free_slot(idx);
+                    anchor.owed_close.close(&*sys, anchor.net_out, conn_id);
                     dev_log(&*sys, 3, b"[redis_anc] client closed".as_ptr(), 25);
                 }
             }
@@ -2612,6 +2407,7 @@ unsafe fn dispatch_net_frame(anchor: &mut AnchorState, msg_type: u8, payload: &[
                 let conn_id = conn_id(payload);
                 if let Some(idx) = anchor.find_slot(conn_id) {
                     anchor.free_slot(idx);
+                    anchor.owed_close.close(&*sys, anchor.net_out, conn_id);
                     anchor.m_net_errors += 1;
                     dev_log(&*sys, 2, b"[redis_anc] client net error".as_ptr(), 27);
                 }
@@ -2641,176 +2437,131 @@ unsafe fn net_send_bind_pic(anchor: &mut AnchorState) -> bool {
     wrote > 0
 }
 
-unsafe fn net_send_close_pic(anchor: &mut AnchorState, conn_id: u16) -> bool {
+/// Send slot `idx`'s pending bytes: `false` when the channel had no room.
+unsafe fn net_send_data_pic(anchor: &mut AnchorState, idx: usize) -> bool {
     let sys = anchor.syscalls;
     let out_chan = anchor.net_out;
     if sys.is_null() || out_chan < 0 {
         return false;
     }
-    let payload = abi::contracts::net::net_proto::close(conn_id, false);
-    let scratch = anchor.scratch.as_mut_ptr();
-    let wrote = net_write_frame(
-        &*sys,
-        out_chan,
-        NET_CMD_CLOSE,
-        payload.as_ptr(),
-        payload.len(),
-        scratch,
-        SCRATCH_BUF_SIZE,
-    );
-    wrote > 0
-}
-
-unsafe fn net_send_data_pic(anchor: &mut AnchorState, conn_id: u16, data: &[u8]) -> bool {
-    let sys = anchor.syscalls;
-    let out_chan = anchor.net_out;
-    if sys.is_null() || out_chan < 0 {
-        return false;
-    }
+    let AnchorState { slots, scratch, .. } = anchor;
+    let slot = &slots[idx];
+    let data = &slot.send_buf[..slot.send_len];
     let payload_len = CONN_ID_LEN + data.len();
-    if payload_len + NET_FRAME_HDR > NET_OUT_MAX_RECORD {
-        return false;
-    }
-    let id = conn_id.to_le_bytes();
-    let scratch = anchor.scratch.as_mut_ptr();
-    *scratch = NET_CMD_SEND;
-    *scratch.add(1) = (payload_len & 0xFF) as u8;
-    *scratch.add(2) = ((payload_len >> 8) & 0xFF) as u8;
-    *scratch.add(NET_FRAME_HDR) = id[0];
-    *scratch.add(NET_FRAME_HDR + 1) = id[1];
-    core::ptr::copy_nonoverlapping(
-        data.as_ptr(),
-        scratch.add(NET_FRAME_HDR + CONN_ID_LEN),
-        data.len(),
-    );
+    scratch[0] = NET_CMD_SEND;
+    scratch[1..NET_FRAME_HDR].copy_from_slice(&(payload_len as u16).to_le_bytes());
+    scratch[NET_FRAME_HDR..NET_FRAME_HDR + CONN_ID_LEN]
+        .copy_from_slice(&slot.conn_id.to_le_bytes());
+    scratch[NET_FRAME_HDR + CONN_ID_LEN..][..data.len()].copy_from_slice(data);
     let total = NET_FRAME_HDR + payload_len;
-    let n = ((*sys).channel_write)(out_chan, scratch, total);
+    let n = ((*sys).channel_write)(out_chan, scratch.as_mut_ptr(), total);
     n == total as i32
 }
 
-/// Append `data` to slot.recv_buf and parse out as many commands as
-/// possible.
+/// Take received bytes and run the commands they complete. The buffer holds
+/// one command at its bound: more than it has room for is taken a piece at
+/// a time, as the commands before it are parsed out of it.
 fn handle_client_data(anchor: &mut AnchorState, slot_idx: usize, data: &[u8]) {
-    {
+    let mut rest = data;
+    while !rest.is_empty() {
         let slot = &mut anchor.slots[slot_idx];
-        let avail = RECV_BUF_SIZE - slot.recv_len;
-        if data.len() > avail {
-            let _ = enc_error(
-                &mut slot.send_buf,
-                &mut slot.send_len,
-                b"ERR receive buffer full",
-            );
+        if slot.phase == SlotPhase::Closing {
+            // Nothing after a QUIT, or a connection that failed, is run.
+            return;
+        }
+        let n = rest.len().min(RECV_BUF_SIZE - slot.recv_len);
+        if n == 0 {
+            slot.push_reply(b"-ERR receive buffer full\r\n");
             slot.phase = SlotPhase::Closing;
             return;
         }
-        let n = slot.recv_len;
-        slot.recv_buf[n..n + data.len()].copy_from_slice(data);
-        slot.recv_len = n + data.len();
-    }
-
-    loop {
-        let outcome = {
-            let slot = &anchor.slots[slot_idx];
-            if slot.recv_len == 0 {
-                break;
-            }
-            match parse_one(&slot.recv_buf[..slot.recv_len]) {
-                ParseStep::Incomplete => StepResult::Wait,
-                ParseStep::Error(reply) => StepResult::Err(reply),
-                ParseStep::Ready { consumed, argv } => StepResult::Ready(consumed, argv),
-            }
-        };
-
-        match outcome {
-            StepResult::Wait => break,
-            StepResult::Err(reply) => {
-                let slot = &mut anchor.slots[slot_idx];
-                let _ = enc_raw(&mut slot.send_buf, &mut slot.send_len, reply);
-                slot.phase = SlotPhase::Closing;
-                slot.recv_len = 0;
-                break;
-            }
-            StepResult::Ready(consumed, argv) => {
-                // Snapshot before dispatch so an inline reply written to
-                // send_buf can be re-sequenced through the reorder ring if
-                // earlier forwarded ops on this conn are still in flight.
-                let was_active = anchor.slots[slot_idx].ro_active();
-                let pre_len = anchor.slots[slot_idx].send_len;
-                let outcome = dispatch(anchor, slot_idx, &argv);
-                if outcome == Dispatch::Fatal {
-                    anchor.slots[slot_idx].phase = SlotPhase::Closing;
-                    break;
-                }
-                // Inline (Handled) reply while forwarded ops are pending:
-                // move the bytes dispatch just appended into the ring so
-                // they release only after the earlier ops, not ahead of
-                // them. Forwarded ops reserved their own slot already.
-                if outcome == Dispatch::Handled && was_active {
-                    let slot = &mut anchor.slots[slot_idx];
-                    if slot.send_len > pre_len {
-                        let mut reply = [0u8; SEND_BUF_SIZE];
-                        let rlen = slot.send_len - pre_len;
-                        reply[..rlen].copy_from_slice(&slot.send_buf[pre_len..slot.send_len]);
-                        slot.send_len = pre_len; // retract from send_buf
-                        if !slot.ro_push_ready(&reply[..rlen]) {
-                            slot.phase = SlotPhase::Closing;
-                            break;
-                        }
-                    }
-                }
-                let slot = &mut anchor.slots[slot_idx];
-                if consumed >= slot.recv_len {
-                    slot.recv_len = 0;
-                } else {
-                    slot.recv_buf.copy_within(consumed..slot.recv_len, 0);
-                    slot.recv_len -= consumed;
-                }
-            }
-        }
+        let (now, later) = rest.split_at(n);
+        slot.recv_buf[slot.recv_len..slot.recv_len + n].copy_from_slice(now);
+        slot.recv_len += n;
+        rest = later;
+        process_slot(anchor, slot_idx);
     }
 }
 
-enum StepResult {
-    Wait,
-    Err(&'static [u8]),
-    Ready(usize, Argv),
+/// Run the whole commands in a slot's receive buffer, while its reply ring
+/// has room for each; the rest wait for [`resume_paused`].
+fn process_slot(anchor: &mut AnchorState, slot_idx: usize) {
+    loop {
+        let slot = &mut anchor.slots[slot_idx];
+        slot.paused = false;
+        if slot.phase == SlotPhase::Closing || slot.recv_at >= slot.recv_len {
+            break;
+        }
+        if !slot.ring.has_room() {
+            slot.drain();
+            if !slot.ring.has_room() {
+                slot.paused = true;
+                break;
+            }
+        }
+        match parse_one(slot.recv()) {
+            ParseStep::Incomplete => break,
+            ParseStep::Error(reply) => {
+                slot.push_reply(reply);
+                slot.phase = SlotPhase::Closing;
+            }
+            ParseStep::Ready { consumed, argv } => {
+                let outcome = dispatch(anchor, slot_idx, &argv);
+                let AnchorState { slots, reply, .. } = &mut *anchor;
+                let slot = &mut slots[slot_idx];
+                if outcome == Dispatch::Handled && reply.len > 0 {
+                    slot.push_reply(reply.bytes());
+                }
+                slot.recv_at += consumed;
+            }
+        }
+    }
+    // What is left moves down once, not after every command.
+    let slot = &mut anchor.slots[slot_idx];
+    if slot.recv_at > 0 {
+        let from = slot.recv_at.min(slot.recv_len);
+        slot.recv_buf.copy_within(from..slot.recv_len, 0);
+        slot.recv_len -= from;
+        slot.recv_at = 0;
+    }
+}
+
+/// Run the commands that waited for room in their connection's ring.
+fn resume_paused(anchor: &mut AnchorState) {
+    for i in 0..MAX_CONNS {
+        if anchor.slots[i].paused {
+            process_slot(anchor, i);
+        }
+    }
 }
 
 /// Flush pending send_buf bytes for each slot as NET_CMD_SEND frames.
-/// If a slot is Closing and its send_buf drains, close the connection.
+/// A Closing slot is closed once every reply it owes has gone out, and is
+/// kept until the close itself is written.
 unsafe fn flush_slots(anchor: &mut AnchorState) {
-    let mut i = 0;
-    while i < MAX_CONNS {
-        let (conn_id, send_len, phase) = {
-            let s = &anchor.slots[i];
-            (s.conn_id, s.send_len, s.phase)
-        };
+    for i in 0..MAX_CONNS {
+        let conn_id = anchor.slots[i].conn_id;
         if conn_id == SLOT_FREE {
-            i += 1;
             continue;
         }
-        // Send, then release replies waiting for room, while each round
-        // sends something.
-        let mut rounds = 0;
-        while anchor.slots[i].send_len > 0 && rounds < 4 {
-            let send_len = anchor.slots[i].send_len;
-            // Copy out so net_send_data_pic can use anchor.scratch
-            // without aliasing slot.send_buf.
-            let mut tmp = [0u8; SEND_BUF_SIZE];
-            tmp[..send_len].copy_from_slice(&anchor.slots[i].send_buf[..send_len]);
-            if !net_send_data_pic(anchor, conn_id, &tmp[..send_len]) {
+        // Release replies, then send, while each round sends something.
+        for _ in 0..4 {
+            anchor.slots[i].drain();
+            let n = anchor.slots[i].send_len;
+            if n == 0 || !net_send_data_pic(anchor, i) {
                 break;
             }
             anchor.slots[i].send_len = 0;
-            anchor.slots[i].ro_drain();
-            rounds += 1;
         }
-        let _ = send_len;
-        if phase == SlotPhase::Closing && anchor.slots[i].send_len == 0 {
-            let _ = net_send_close_pic(anchor, conn_id);
+        let slot = &anchor.slots[i];
+        if (slot.phase == SlotPhase::Closing || (slot.peer_done && !slot.paused))
+            && slot.send_len == 0
+            && slot.ring.is_empty()
+            && !anchor.syscalls.is_null()
+            && conn_close::send_close(&*anchor.syscalls, anchor.net_out, conn_id)
+        {
             anchor.free_slot(i);
         }
-        i += 1;
     }
 }
 
@@ -2860,8 +2611,10 @@ pub extern "C" fn module_new(
     anchor.net_out = out_chan;
 
     // Discover additional ports.
-    // input order  (manifest): net_in[0], kv_in[1], auth_decision[2], disconnect[3]
-    // output order (manifest): net_out[0], kv_out[1], auth_request[2], metrics[3]
+    // input order  (manifest): net_in[0], kv_in[1], auth_decision[2], disconnect[3],
+    //   pubsub_in[4], pubsub_in2[5], relocate_in[6]
+    // output order (manifest): net_out[0], kv_out[1], auth_request[2],
+    //   pubsub_out[4], pubsub_out2[5]
     unsafe {
         let sys = &*sys_ptr;
         anchor.kv_in = dev_channel_port(sys, 0, 1);
@@ -2872,7 +2625,6 @@ pub extern "C" fn module_new(
         anchor.relocate_in = dev_channel_port(sys, 0, 6);
         anchor.kv_out = dev_channel_port(sys, 1, 1);
         anchor.auth_request_out = dev_channel_port(sys, 1, 2);
-        anchor.metrics_out = dev_channel_port(sys, 1, 3);
         anchor.pubsub_out = dev_channel_port(sys, 1, 4);
         anchor.pubsub_out2 = dev_channel_port(sys, 1, 5);
     }
@@ -2918,17 +2670,17 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
         ps_step(anchor);
         lg_step(anchor);
         let m_ps = m_ps0 || m_ps1 || m_rel;
+        resume_paused(anchor);
         ro_stall_sweep(anchor);
         flush_slots(anchor);
 
-        // Emit module-scope counters on `metrics_out` at a
+        // Emit module-scope counters on the telemetry ring at a
         // coarse cadence (no-op until the port is wired). ids follow the
         // manifest `[observability] metrics` order.
         anchor.step_ctr = anchor.step_ctr.wrapping_add(1);
         if anchor.step_ctr.is_multiple_of(5000) && !anchor.syscalls.is_null() {
             telemetry::emit_counters(
                 &*anchor.syscalls,
-                anchor.metrics_out,
                 &[
                     anchor.m_commands,
                     anchor.m_forwarded,
@@ -2946,34 +2698,25 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
     }
 }
 
-/// Steps a conn's reorder ring may sit with an un-ready head before it is
-/// failed closed. A lost / dropped response (router inflight-full drop or
-/// force-settle) would otherwise stall the whole conn head-of-line
-/// forever. Set well above the slowest legitimate op (a quorum write +
-/// fence is tens of steps at tick_us=1000); reset on every release.
+/// Steps a connection's next reply may be awaited before the connection is
+/// closed: the response was lost (a router drop, a force-settle). Set well
+/// above the slowest legitimate op (a quorum write + fence is tens of steps
+/// at tick_us=1000); restarted on every release.
 const RO_STALL_LIMIT: u16 = 8192;
 
-/// Per-step head-of-line watchdog for the reorder ring. Runs after
-/// response draining so a ring that released this step is not penalised.
-unsafe fn ro_stall_sweep(anchor: &mut AnchorState) {
-    for i in 0..MAX_CONNS {
-        let slot = &mut anchor.slots[i];
-        if slot.conn_id == SLOT_FREE || slot.phase == SlotPhase::Closing {
-            continue;
-        }
-        // Nothing pending, or a ready head waiting only for the network
-        // to take its bytes: not a stall.
-        if slot.ro_count == 0 || slot.ro[slot.ro_head as usize].ready {
+/// Per-step watchdog over the replies owed. Runs after response draining so
+/// a connection answered this step is not penalised.
+fn ro_stall_sweep(anchor: &mut AnchorState) {
+    for slot in anchor.slots.iter_mut() {
+        // A ready head waits only for the network to take its bytes: not a
+        // stall.
+        if slot.conn_id == SLOT_FREE || !slot.ring.head_waiting() {
             slot.ro_stall = 0;
             continue;
         }
         slot.ro_stall = slot.ro_stall.saturating_add(1);
-        if slot.ro_stall > RO_STALL_LIMIT || slot.ro_failed {
-            // Order can no longer be guaranteed — drop the pending replies
-            // and close. The client reconnects; same failure mode as any
-            // send_buf overflow / protocol error.
-            slot.ro_reset();
-            slot.phase = SlotPhase::Closing;
+        if slot.ro_stall > RO_STALL_LIMIT {
+            slot.fail();
         }
     }
 }

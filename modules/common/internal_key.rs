@@ -94,6 +94,40 @@ impl ValueKind {
     }
 }
 
+// ── Transaction state ─────────────────────────────────────────────────
+
+/// User-key prefix of the write intents, each keyed by the user key it
+/// shadows.
+pub const KS_TXN_INTENT: u32 = 0x8009_0001;
+/// User-key prefix of the home transaction records, keyed by transaction id.
+pub const KS_TXN_RECORD: u32 = 0x8009_0002;
+
+/// Whether `key` is an intent or a transaction record. They come and go as
+/// the store's own bookkeeping, among a client's keys: a change feed, and the
+/// snapshot it starts from, leave them out, or it would tell of writes and
+/// deletes no client made.
+pub fn is_txn_state(key: &[u8]) -> bool {
+    key.starts_with(&KS_TXN_INTENT.to_be_bytes()) || key.starts_with(&KS_TXN_RECORD.to_be_bytes())
+}
+
+/// [`is_txn_state`] of the user key in the encoded internal key `src`.
+pub fn encodes_txn_state(src: &[u8]) -> bool {
+    let mut user = [0u8; 4];
+    let mut at = IDENTITY_PREFIX_LEN;
+    for b in &mut user {
+        match src.get(at..) {
+            Some(rest) if rest.starts_with(&KEY_ESCAPE) => at += KEY_ESCAPE.len(),
+            Some(&[c, ..]) if c != 0 => {
+                *b = c;
+                at += 1;
+            }
+            // It ends here.
+            _ => return false,
+        }
+    }
+    is_txn_state(&user)
+}
+
 // ── Encode ────────────────────────────────────────────────────────────
 
 /// Encode a full internal key into `out`. Returns the encoded length,

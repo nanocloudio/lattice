@@ -100,11 +100,15 @@ pub const MAX_PARTICIPANTS: usize = 8;
 /// [prepared:u8]`.
 pub const PARTICIPANT_WIRE_LEN: usize = 21;
 /// Fixed part of an encoded [`TransactionRecord`]: header + every field
-/// except the variable participant array.
-pub const TXN_RECORD_FIXED_WIRE_LEN: usize = 78;
+/// except the participants and the keys.
+pub const TXN_RECORD_FIXED_WIRE_LEN: usize = 89;
+/// Bytes of keys a record names, each `[len:u16][key]`. A format bound as
+/// [`MAX_PARTICIPANTS`] is: a transaction whose keys do not fit cannot be
+/// finished by anyone but its coordinator.
+pub const TXN_KEYS_MAX: usize = 512;
 /// Largest possible encoded [`TransactionRecord`].
 pub const TXN_RECORD_MAX_WIRE_LEN: usize =
-    TXN_RECORD_FIXED_WIRE_LEN + MAX_PARTICIPANTS * PARTICIPANT_WIRE_LEN;
+    TXN_RECORD_FIXED_WIRE_LEN + MAX_PARTICIPANTS * PARTICIPANT_WIRE_LEN + TXN_KEYS_MAX;
 /// Encoded length of an [`IntentRecord`] — fixed, no variable part.
 pub const INTENT_WIRE_LEN: usize = 49;
 
@@ -130,6 +134,10 @@ pub enum TxnStatus {
     Committed = 3,
     /// Durably aborted. TERMINAL: no transition leaves this state.
     Aborted = 4,
+    /// No intent of the decided transaction is left anywhere, so nobody
+    /// needs its record. Asked for, never held: the record goes
+    /// ([`TransactionRecord::settled`]).
+    Settled = 5,
 }
 
 impl TxnStatus {
@@ -139,6 +147,7 @@ impl TxnStatus {
             2 => Some(Self::Staging),
             3 => Some(Self::Committed),
             4 => Some(Self::Aborted),
+            5 => Some(Self::Settled),
             _ => None,
         }
     }
@@ -349,12 +358,16 @@ pub struct ObservedParticipant {
 /// [participant_count:u8]                    // 61
 /// [heartbeat_unix_ms:u64]                   // 62..70
 /// [expiry_unix_ms:u64]                      // 70..78
-/// [participant × count: 21 bytes each]      // 78..
+/// [opened_at:u64]                           // 78..86
+/// [keep:u8]                                 // 86
+/// [keys_len:u16]                            // 87..89
+/// [participant × count: 21 bytes each]      // 89..
+/// [keys: [len:u16][key] each]               // 89 + count * 21..
 /// ```
 ///
-/// `payload_len` = `74 + count * 21`, and decode requires `src.len()`
-/// to equal `4 + payload_len` exactly: truncation at any byte and any
-/// trailing byte are equally fatal.
+/// `payload_len` = `85 + count * 21 + keys_len`, and decode requires
+/// `src.len()` to equal `4 + payload_len` exactly: truncation at any byte
+/// and any trailing byte are equally fatal.
 ///
 /// Field semantics:
 ///
@@ -378,13 +391,25 @@ pub struct ObservedParticipant {
 ///   restarts or the transaction is pushed and must re-lay its intents.
 ///   Intents from an older epoch are abandoned and must never resolve.
 /// - `status`: the outcome (see [`TxnStatus`]).
-/// - `heartbeat_unix_ms` / `expiry_unix_ms`: administrative liveness
-///   only, exactly as `mvcc::TimestampLease::lease_expiry_unix_ms` is —
+/// - `heartbeat_unix_ms` / `expiry_unix_ms`: when the record was opened
+///   and when anyone may have it aborted, stamped by the home range from the
+///   committed clock ([`admit_record`]; what the writer put there is
+///   ignored). Administrative liveness only, exactly as `mvcc::TimestampLease::lease_expiry_unix_ms` is —
 ///   they bound how long an abandoned transaction can hold intents
 ///   before a reaper may *replicate* an abort. They take part in NO
 ///   ordering or visibility decision. Expiry does not abort anything by
 ///   itself; only a replicated `Aborted` status does — expiry is a
 ///   replicated decision, not a local-clock side effect.
+/// - `opened_at`: which opening of the record this is: the home store's
+///   revision at it, put there by the home range and told to the opener. A
+///   `Staging` or `Committed` names it, so one meant for a record since
+///   deleted cannot advance another under the same id.
+/// - `keep`: the record outlives the transaction. For an id that is used
+///   again: the record is what stops a second run.
+/// - `keys`: EVERY key the transaction stages, or none. With them anyone can
+///   finish the transaction and delete its record; a record that names none is
+///   its coordinator's alone to settle, and one that names only some loses the
+///   writes it leaves out.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TransactionRecord {
@@ -397,8 +422,12 @@ pub struct TransactionRecord {
     pub status: TxnStatus,
     pub heartbeat_unix_ms: u64,
     pub expiry_unix_ms: u64,
+    pub opened_at: u64,
+    pub keep: bool,
     participant_count: u8,
     participants: [Participant; MAX_PARTICIPANTS],
+    keys_len: u16,
+    keys: [u8; TXN_KEYS_MAX],
 }
 
 impl TransactionRecord {
@@ -414,8 +443,12 @@ impl TransactionRecord {
         status: TxnStatus::Pending,
         heartbeat_unix_ms: 0,
         expiry_unix_ms: 0,
+        opened_at: 0,
+        keep: false,
         participant_count: 0,
         participants: [Participant::EMPTY; MAX_PARTICIPANTS],
+        keys_len: 0,
+        keys: [0; TXN_KEYS_MAX],
     };
 
     /// Begin a transaction record. Fails closed on a zero transaction id
@@ -442,12 +475,102 @@ impl TransactionRecord {
             provisional_commit_timestamp: read_timestamp,
             priority,
             epoch,
-            status: TxnStatus::Pending,
             heartbeat_unix_ms,
             expiry_unix_ms,
-            participant_count: 0,
-            participants: [Participant::EMPTY; MAX_PARTICIPANTS],
+            ..Self::EMPTY
         })
+    }
+
+    /// Anyone's request to abort `transaction_id` if its time has run out: the
+    /// record's home range decides ([`admit_record`]). It carries the zero
+    /// read timestamp no coordinator's record has ([`Self::begin`]).
+    pub const fn expired_abort(transaction_id: u128, home_range_id: [u8; 16], epoch: u32) -> Self {
+        Self {
+            transaction_id,
+            home_range_id,
+            epoch,
+            status: TxnStatus::Aborted,
+            ..Self::EMPTY
+        }
+    }
+
+    /// Whether this is an [`Self::expired_abort`].
+    pub fn is_expired_abort(&self) -> bool {
+        self.status == TxnStatus::Aborted && self.read_timestamp == 0
+    }
+
+    /// The request to delete the record of `transaction_id` opened at
+    /// `opened_at`, every intent of the transaction being gone: from its
+    /// coordinator once every participant has acked its resolve, or from
+    /// whoever resolved every key it names ([`admit_record`]).
+    pub const fn settled(
+        transaction_id: u128,
+        home_range_id: [u8; 16],
+        epoch: u32,
+        opened_at: u64,
+    ) -> Self {
+        Self {
+            transaction_id,
+            home_range_id,
+            epoch,
+            opened_at,
+            status: TxnStatus::Settled,
+            ..Self::EMPTY
+        }
+    }
+
+    /// How long from `now_ms` the transaction is its coordinator's alone:
+    /// past it an [`Self::expired_abort`] succeeds, or, decided, anyone may
+    /// finish it.
+    pub fn time_left(&self, now_ms: u64) -> u64 {
+        if self.clock_unset(now_ms) {
+            TXN_LIFETIME_MS
+        } else {
+            self.expiry_unix_ms.saturating_sub(now_ms)
+        }
+    }
+
+    /// The record's times are not of the clock that reads `now_ms`: it was
+    /// opened before the first tick, or on another store (it moved with its
+    /// range, or came from a backup), whose clock was ahead.
+    fn clock_unset(&self, now_ms: u64) -> bool {
+        self.expiry_unix_ms == 0 || self.expiry_unix_ms > now_ms.saturating_add(TXN_LIFETIME_MS)
+    }
+
+    /// The same record, its time starting at `now_ms` (0: no tick yet).
+    fn stamped(&self, now_ms: u64) -> Self {
+        Self {
+            heartbeat_unix_ms: now_ms,
+            expiry_unix_ms: if now_ms == 0 {
+                0
+            } else {
+                now_ms.saturating_add(TXN_LIFETIME_MS)
+            },
+            ..*self
+        }
+    }
+
+    /// Name one of the keys the transaction stages.
+    pub fn add_key(&mut self, key: &[u8]) -> Result<(), TxnError> {
+        let at = usize::from(self.keys_len);
+        let end = at + 2 + key.len();
+        let (Some(to), Ok(len)) = (self.keys.get_mut(at..end), u16::try_from(key.len())) else {
+            return Err(TxnError::TooManyBytes {
+                bytes: end as u32,
+                limit: TXN_KEYS_MAX as u32,
+            });
+        };
+        let (head, body) = to.split_at_mut(2);
+        head.copy_from_slice(&len.to_le_bytes());
+        body.copy_from_slice(key);
+        self.keys_len = end as u16;
+        Ok(())
+    }
+
+    /// The named key at offset `at` (0: the first), and the offset of the
+    /// next. `None` past the last.
+    pub fn key_at(&self, at: usize) -> Option<(&[u8], usize)> {
+        key_in(self.keys.get(..usize::from(self.keys_len))?, at)
     }
 
     pub fn participant_count(&self) -> usize {
@@ -513,7 +636,9 @@ impl TransactionRecord {
 
     /// Encoded length of this record.
     pub fn wire_len(&self) -> usize {
-        TXN_RECORD_FIXED_WIRE_LEN + self.participant_count as usize * PARTICIPANT_WIRE_LEN
+        TXN_RECORD_FIXED_WIRE_LEN
+            + self.participant_count as usize * PARTICIPANT_WIRE_LEN
+            + usize::from(self.keys_len)
     }
 
     /// Serialize to the versioned wire form. Returns the encoded length,
@@ -536,6 +661,9 @@ impl TransactionRecord {
         out[61] = self.participant_count;
         out[62..70].copy_from_slice(&self.heartbeat_unix_ms.to_le_bytes());
         out[70..78].copy_from_slice(&self.expiry_unix_ms.to_le_bytes());
+        out[78..86].copy_from_slice(&self.opened_at.to_le_bytes());
+        out[86] = u8::from(self.keep);
+        out[87..89].copy_from_slice(&self.keys_len.to_le_bytes());
         let mut n = TXN_RECORD_FIXED_WIRE_LEN;
         for p in self.participants() {
             out[n..n + 16].copy_from_slice(&p.range_id);
@@ -543,6 +671,7 @@ impl TransactionRecord {
             out[n + 20] = u8::from(p.prepared);
             n += PARTICIPANT_WIRE_LEN;
         }
+        out[n..total].copy_from_slice(&self.keys[..usize::from(self.keys_len)]);
         Some(total)
     }
 
@@ -550,8 +679,9 @@ impl TransactionRecord {
     /// record. Fails closed on: any length other than the exact encoded
     /// length (truncation at ANY byte, or trailing bytes), an unknown
     /// version, a declared payload length that disagrees with the
-    /// participant count, an unknown status byte, a participant count
-    /// above [`MAX_PARTICIPANTS`], and a prepared byte other than 0/1.
+    /// participant count and the keys' length, an unknown status byte, a
+    /// participant count above [`MAX_PARTICIPANTS`], a prepared or keep byte
+    /// other than 0/1, and keys that do not fill their length exactly.
     pub fn decode(src: &[u8]) -> Option<Self> {
         if src.len() < TXN_RECORD_FIXED_WIRE_LEN {
             return None;
@@ -563,8 +693,10 @@ impl TransactionRecord {
         if count > MAX_PARTICIPANTS {
             return None;
         }
-        let total = TXN_RECORD_FIXED_WIRE_LEN + count * PARTICIPANT_WIRE_LEN;
-        if src.len() != total {
+        let keys_len = u16::from_le_bytes(src[87..89].try_into().ok()?);
+        let keys_at = TXN_RECORD_FIXED_WIRE_LEN + count * PARTICIPANT_WIRE_LEN;
+        let total = keys_at + usize::from(keys_len);
+        if src.len() != total || usize::from(keys_len) > TXN_KEYS_MAX {
             return None;
         }
         let payload_len = u16::from_le_bytes(src[2..4].try_into().ok()?) as usize;
@@ -581,9 +713,23 @@ impl TransactionRecord {
             status: TxnStatus::from_u8(src[60])?,
             heartbeat_unix_ms: u64::from_le_bytes(src[62..70].try_into().ok()?),
             expiry_unix_ms: u64::from_le_bytes(src[70..78].try_into().ok()?),
+            opened_at: u64::from_le_bytes(src[78..86].try_into().ok()?),
+            keep: match src[86] {
+                0 => false,
+                1 => true,
+                _ => return None,
+            },
             participant_count: count as u8,
             participants: [Participant::EMPTY; MAX_PARTICIPANTS],
+            keys_len,
+            keys: [0; TXN_KEYS_MAX],
         };
+        let keys = src.get(keys_at..)?;
+        let mut at = 0;
+        while at < keys.len() {
+            at = key_in(keys, at)?.1;
+        }
+        rec.keys.get_mut(..keys.len())?.copy_from_slice(keys);
         let mut n = TXN_RECORD_FIXED_WIRE_LEN;
         for p in rec.participants.iter_mut().take(count) {
             let prepared = match src[n + 20] {
@@ -600,6 +746,14 @@ impl TransactionRecord {
         }
         Some(rec)
     }
+}
+
+/// The key at offset `at` of `keys` (`[len:u16][key]` each), and the offset
+/// of the next.
+fn key_in(keys: &[u8], at: usize) -> Option<(&[u8], usize)> {
+    let len = u16::from_le_bytes(*keys.get(at..)?.first_chunk()?);
+    let end = at + 2 + usize::from(len);
+    Some((keys.get(at + 2..end)?, end))
 }
 
 // ── Intent record ─────────────────────────────────────────────────────
@@ -811,7 +965,8 @@ pub fn resolve_intent(intent: &IntentRecord, record: &TransactionRecord) -> Inte
     match record.status {
         TxnStatus::Committed => IntentResolution::Commit(record.provisional_commit_timestamp),
         TxnStatus::Aborted => IntentResolution::Abort,
-        TxnStatus::Pending | TxnStatus::Staging => IntentResolution::Pending,
+        // `Settled` is a request, which no record holds.
+        TxnStatus::Pending | TxnStatus::Staging | TxnStatus::Settled => IntentResolution::Pending,
     }
 }
 
@@ -828,6 +983,8 @@ pub fn resolve_intent(intent: &IntentRecord, record: &TransactionRecord) -> Inte
 /// Staging  → Committed    participant proof complete, decision made
 /// Pending  → Aborted      abandoned or refused before prepare
 /// Staging  → Aborted      prepare failed, conflict lost, expiry reaped
+/// Committed → Settled     every intent resolved: the record goes
+/// Aborted  → Settled
 /// X        → X            idempotent redelivery of the same record
 /// ```
 ///
@@ -858,6 +1015,7 @@ pub fn validate_status_transition(from: TxnStatus, to: TxnStatus) -> Result<(), 
         (TxnStatus::Pending, TxnStatus::Aborted) => true,
         (TxnStatus::Staging, TxnStatus::Committed) => true,
         (TxnStatus::Staging, TxnStatus::Aborted) => true,
+        (TxnStatus::Committed | TxnStatus::Aborted, TxnStatus::Settled) => true,
         // Terminal states have no outgoing edges, and nothing moves
         // backwards.
         _ => false,
@@ -868,6 +1026,198 @@ pub fn validate_status_transition(from: TxnStatus, to: TxnStatus) -> Result<(), 
         Err(TxnError::IllegalTransition { from, to })
     }
 }
+
+// ── When a transaction commits ────────────────────────────────────────
+//
+// Every version a transaction writes, on every range, carries one commit
+// timestamp C. A change feed of a range says "all at or below T is written"
+// and a consumer resumes from that T, so C may never land below what any
+// participant has said:
+//
+// 1. A yes to a prepare on range r fixes a floor F_r, above every timestamp
+//    r has given out or stated closed, and no lower than the one the prepare
+//    was sent with. A repeated prepare is told a new, higher one: what it
+//    stages may be in a span that has since moved in, from a store that had
+//    closed more.
+// 2. The coordinator cuts L from a `timestamp_allocator` lease before it
+//    opens the record, sends it with every prepare, and commits at
+//    C = max(L, every floor it was told). C is in the record from the first
+//    write after the last vote, and whoever resolves in the coordinator's
+//    place, or resumes it, takes C from there.
+// 3. Until the transaction's last intent on r is gone, r states no timestamp
+//    at or above the first F_r it told closed.
+// 4. r writes the transaction's versions at C, or at its own floor for the
+//    transaction if C is below it, which by 2 it is not, and stamps every
+//    later write above it. An intent r holds no floor for (one restored
+//    from a backup) is written no lower than the resolve command's own
+//    stamp.
+//
+// C may be far past r's own lease: r then counts on from C until a lease
+// covers it. So a timestamp orders the writes of one range, and one
+// transaction's against every range it touched; two unrelated writes on
+// different ranges may share one.
+
+// ── The home range's decision ─────────────────────────────────────────
+
+/// How long a coordinator has from opening its record to deciding. Past it
+/// the coordinator is taken for dead, and whoever meets one of its intents
+/// may have the transaction aborted: longer than `txn_coordinator` itself
+/// takes to give up (`DECISION_TIMEOUT_MS` and one `ATTEMPT_TIMEOUT_MS`),
+/// so a live one is not cut short.
+pub const TXN_LIFETIME_MS: u64 = 60_000;
+
+/// What the home range does with a record write.
+#[allow(
+    clippy::large_enum_variant,
+    reason = "one lives on the stack of one apply, and there is no heap to box a record in"
+)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Admitted {
+    /// Hold this record.
+    Hold(TransactionRecord),
+    /// Delete the record it holds.
+    Delete,
+    /// Nothing is held, and nothing need be: what was asked for is so.
+    Nothing,
+    /// Refuse: what is held stands.
+    Refuse,
+}
+
+/// The home range's ruling on the record write `incoming`, over the `prev`
+/// it holds now, in a command at revision `at`.
+///
+/// A function of the log alone: `now_ms` is the committed clock at the
+/// write's place in it (0 before the first tick). Whichever of a
+/// coordinator's `Committed` and another's abort is ordered first is the
+/// decision, and the other is refused. With no record there is nothing to
+/// abort or settle, and only a `Pending` opens one ("When a record goes",
+/// below).
+pub fn admit_record(
+    prev: Option<&TransactionRecord>,
+    incoming: &TransactionRecord,
+    now_ms: u64,
+    at: u64,
+) -> Admitted {
+    let Some(prev) = prev else {
+        return match incoming.status {
+            TxnStatus::Pending => Admitted::Hold(TransactionRecord {
+                opened_at: at,
+                ..incoming.stamped(now_ms)
+            }),
+            TxnStatus::Aborted | TxnStatus::Settled => Admitted::Nothing,
+            TxnStatus::Staging | TxnStatus::Committed => Admitted::Refuse,
+        };
+    };
+    if incoming.is_expired_abort() {
+        return if now_ms != 0 && prev.clock_unset(now_ms) {
+            // Its time starts here.
+            Admitted::Hold(prev.stamped(now_ms))
+        } else if prev.status.is_undecided() && is_expired(prev, now_ms) {
+            Admitted::Hold(TransactionRecord {
+                status: TxnStatus::Aborted,
+                ..*prev
+            })
+        } else {
+            Admitted::Refuse
+        };
+    }
+    if validate_status_transition(prev.status, incoming.status).is_err() {
+        return Admitted::Refuse;
+    }
+    let same_opening = incoming.opened_at == prev.opened_at;
+    match incoming.status {
+        // Opened again: its coordinator restarted, and has its time anew.
+        TxnStatus::Pending => Admitted::Hold(TransactionRecord {
+            opened_at: prev.opened_at,
+            ..incoming.stamped(now_ms)
+        }),
+        TxnStatus::Settled => {
+            let same = same_opening
+                && incoming.home_range_id == prev.home_range_id
+                && incoming.epoch == prev.epoch;
+            if !same {
+                Admitted::Refuse
+            } else if prev.keep {
+                Admitted::Hold(TransactionRecord {
+                    keys_len: 0,
+                    keys: [0; TXN_KEYS_MAX],
+                    ..*prev
+                })
+            } else {
+                Admitted::Delete
+            }
+        }
+        TxnStatus::Staging | TxnStatus::Committed if !same_opening => Admitted::Refuse,
+        // An abort needs to name no opening: whichever it meets is not
+        // committed, and the one that was meant never will be.
+        TxnStatus::Staging | TxnStatus::Committed | TxnStatus::Aborted => {
+            Admitted::Hold(TransactionRecord {
+                heartbeat_unix_ms: prev.heartbeat_unix_ms,
+                expiry_unix_ms: prev.expiry_unix_ms,
+                opened_at: prev.opened_at,
+                ..*incoming
+            })
+        }
+    }
+}
+
+// ── When a record goes ────────────────────────────────────────────────
+//
+// A record is needed for as long as an intent of its transaction may be
+// found: the intent names it as the authority, and whoever finds no record
+// there takes the transaction for aborted. So the rule is
+//
+//     a `Committed` record is deleted only once no intent of its
+//     transaction is left, and none can be staged after;
+//     and no record means: not committed, or nothing left to commit.
+//
+// Age never deletes one. `Settled` does, sent by one who has had a resolve
+// acked for EVERY key the transaction stages: the coordinator, after it has
+// told its submitter, or a sweeper (`txn_sweep.rs`), which every coordinator
+// runs and which takes up the records that are past their time, by the keys
+// in them. An ack says the key holds no intent of the transaction, because
+// the store that gives it is the key's own: one the key has left, or has not
+// reached, refuses the resolve (`span_move.rs`), however old the sender's
+// map. And none comes later. A transaction commits only when every prepare
+// was answered yes, and one is sent again only after an answer that says it
+// was not applied, so all of them are before the resolves.
+//
+// What can still arrive, and what it meets:
+//
+// - A resolve, again or late: no intent of the transaction, so no effect.
+// - `Settled` again, from another sweeper or a replay: no record, and
+//   `Nothing` to do. From before the id was opened again: another
+//   `opened_at`, refused.
+// - An abort by a help or a sweeper whose copy of the store was behind:
+//   `Nothing`, answered as aborted, and NOT written. The helper then
+//   resolves as aborted an intent that its own copy still showed: at the
+//   resolve's place in the log it is gone. A record written there instead
+//   would name no key, and nobody would ever delete it.
+// - A `Staging` or `Committed` of a coordinator so slow that its transaction
+//   was aborted, resolved and deleted meanwhile: refused, there being no
+//   record, or one opened again. It learns that the transaction did not
+//   commit; or, if it had sent a `Committed` before and lost the answer, that
+//   it cannot know, for that one may have been admitted and finished.
+// - A `Pending` sent twice and delivered late: opens the record again, with
+//   nothing staged behind it. Nobody can commit it, for the coordinator of
+//   the first holds the first's `opened_at`. The sweep ends it.
+// - A prepare of an aborted transaction, delivered after its resolve: stages
+//   an intent nobody will commit. A coordinator that lost a prepare's answer
+//   leaves its record to the sweep, which comes a lifetime later and resolves
+//   the key again; after that, whoever meets the intent (a reader, a writer,
+//   a feed it holds back) finds no record and has it dropped.
+//
+// A replica behind in its log, a restart and a restored backup hold a store
+// as it was at one place in its log. The intents and the record of a
+// transaction are then as they were at that place, the deletion is after the
+// resolves in every log it depends on, and what is stale in such a copy only
+// ever prompts a command; the log it goes to decides. (A backup is of one
+// store, refused where there are several.) A record that moves with its range
+// keeps its `opened_at`, and the target's later revisions are above it.
+//
+// Nothing is deleted for an id that is used again (`keep`): without its
+// record a declared transaction would run once more after every restart. Its
+// record loses its keys instead, which says that nothing is left to do.
 
 // ── Commit preconditions ──────────────────────────────────────────────
 
@@ -1134,8 +1484,8 @@ impl TxnLimits {
     /// - `max_participants` 8 — equals the format bound
     ///   [`MAX_PARTICIPANTS`]; commit latency is the max over
     ///   participants, so width is a latency multiplier.
-    /// - `max_lifetime_ms` 30_000 with `heartbeat_interval_ms` 1_000 —
-    ///   30 heartbeats of slack before a live transaction looks dead.
+    /// - [`TXN_LIFETIME_MS`] with `heartbeat_interval_ms` 1_000 —
+    ///   60 heartbeats of slack before a live transaction looks dead.
     /// - `max_intents_per_range` 4096 — bounds how much provisional
     ///   state a range must carry (and a reader must resolve) before
     ///   backpressure.
@@ -1146,7 +1496,7 @@ impl TxnLimits {
         max_bytes: 1 << 20,
         max_read_spans: 128,
         max_participants: MAX_PARTICIPANTS as u32,
-        max_lifetime_ms: 30_000,
+        max_lifetime_ms: TXN_LIFETIME_MS,
         heartbeat_interval_ms: 1_000,
         max_intents_per_range: 4096,
         max_retries: 8,

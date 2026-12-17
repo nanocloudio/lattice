@@ -172,7 +172,6 @@ struct FanoutState {
     frames_out: i32,
     progress_out: i32,
     kv_out: i32,
-    metrics_out: i32,
 
     /// Count of frames emitted since boot (for the metrics surface).
     frames_emitted: u64,
@@ -224,7 +223,7 @@ struct FanoutState {
     /// Frames the in-flight backfill has put on the wire.
     replay_sent: u64,
 
-    // Monotonic counters emitted on `metrics_out` at
+    // Monotonic counters emitted on the telemetry ring at
     // a coarse step cadence; ids follow the manifest `[observability]
     // metrics` order (0=events, 1=delivered, 2=dropped, 3=replayed,
     // 4=replays_unserviceable). `dropped` counts frames for a graph with
@@ -252,7 +251,6 @@ impl FanoutState {
         self.frames_out = -1;
         self.progress_out = -1;
         self.kv_out = -1;
-        self.metrics_out = -1;
         self.frames_emitted = 0;
         self.skipped_replays = 0;
         self.active = false;
@@ -990,7 +988,6 @@ pub extern "C" fn module_new(
         fanout.kv_in = dev_channel_port(sys, 0, 2);
         fanout.progress_out = dev_channel_port(sys, 1, 1);
         fanout.kv_out = dev_channel_port(sys, 1, 2);
-        fanout.metrics_out = dev_channel_port(sys, 1, 3);
     }
     0
 }
@@ -1035,14 +1032,13 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
             }
         }
 
-        // Emit module-scope counters on `metrics_out` at a
+        // Emit module-scope counters on the telemetry ring at a
         // coarse cadence (no-op until the port is wired). ids follow the
         // manifest `[observability] metrics` order.
         fanout.step_ctr = fanout.step_ctr.wrapping_add(1);
         if fanout.step_ctr.is_multiple_of(5000) && !fanout.syscalls.is_null() {
             telemetry::emit_counters(
                 &*fanout.syscalls,
-                fanout.metrics_out,
                 &[
                     fanout.m_events,
                     fanout.m_delivered,

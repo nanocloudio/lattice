@@ -27,7 +27,7 @@ name     = "server"
 features = ["profile_server"]
 
 # The cluster clock, coming back committed. In a replicated graph this
-# is `lattice_apply_bridge.records_out`; in a graph with no replication
+# is the state worker's `records_out`; in a graph with no replication
 # it is this module's own `propose_out`, which is then also the command
 # channel's ordering. Either way the module's `now_ms` advances only
 # from a tick that has been through whatever ordering the graph has, and
@@ -78,11 +78,6 @@ name = "tick_out"
 direction = "output"
 content_type = "OctetStream"
 buffer_size = 16384
-
-[[ports]]
-name = "metrics"
-direction = "output"
-content_type = "OctetStream"
 
 # Tick proposals. With `propose_wrap = 1` this goes to
 # `gateway.client_requests` and each tick becomes a committed entry; with

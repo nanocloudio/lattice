@@ -15,7 +15,7 @@ Lattice's document model is generic; MongoDB is one dialect of it.
 | JSON codec | `modules/common/json_tree.rs` | RFC 8259 text ↔ tree for JSON dialects: integers as integers, other numbers as their exact literal; rendering spells other dialects' types as JSON (shortest round-trip doubles, base64 binary, RFC 3339 timestamps) |
 | Schema directives | `modules/common/doc_schema.rs` | A graph's `schema` / `patch_keys` params (`name=value;…`, nanocloud's grammar) translated into a collection's descriptor; rendering directives stay the dialect's |
 | Rendering | `modules/common/doc_render.rs` | A JSON dialect's answers from the schema's templates: views, stream framing (events, bookmarks, list tails) and server-side tables, over trees |
-| Document wire | `modules/app/doc_wire_anchor` | The canonical operations over TCP, `[len:u32][MSG_DOC_REQUEST]` frames; no dialect, no authentication. A frame past one channel frame (to 16 MiB) streams to the executor as `wire::MSG_PART` parts, and a large answer comes back the same way |
+| Document wire | `modules/app/doc_wire_anchor` | The canonical operations over TCP, `[len:u32][MSG_DOC_REQUEST]` frames; no dialect, no authentication. A frame past one channel frame (to 16 MiB) streams to the executor as `wire::MSG_PART` parts, and a large answer comes back the same way. The head's `conn` is the anchor's own: a number no two connections share, so an answer that outlives its client reaches no one. A receiver puts one large request together at a time (`modules/common/doc_upload.rs`): another that starts meanwhile is answered busy, one that stops arriving for 10 s is answered timeout, and one whose client leaves is dropped; requests of one frame are served throughout |
 | JSON dialect | `modules/app/doc_json_dialect` (`_big`: to 1.5 MiB) | The JSON document wire in front of the executor: JSON ⇄ tree, the collection's descriptor from the graph's `schema` / `patch_keys` / `id_paths` / `rv_path` params (sent with every write; the first write creates the collection), and answers rendered by the schema — ownership entries placed at `owners`, a view's template, an apply's conflicts as the schema words them; lists as the client's List head, the items and the schema's `list.tail` (revision, text continuation), or as a Table with the graph's `table` columns. A write through a view changes only the view's `write.<v>` paths and is recorded under it |
 
 A dialect translates and renders; the executor executes. The executor never
@@ -135,7 +135,8 @@ answer does.
 A watch asked with `FLAG_FOLLOW` stays open: the executor keeps it (up to
 `MAX_FOLLOWS`) and answers every later change in its span on the same
 `corr`, each answer with `RFLAG_MORE`, until an error, `compacted` or a
-cancel (`FLAG_CANCEL` on that `corr`) ends it. The worker's change
+cancel (`FLAG_CANCEL` on that `corr`) ends it, or its client's connection
+closes (the anchor reports it, `OP_SESSION_END`). The worker's change
 notifications (`kv_state_worker.mutations` → `document_executor.changes_in`)
 say when; what is answered is always read from the store's history at the
 watch's cursor, so a lost notification costs latency (every followed watch
@@ -166,8 +167,8 @@ and the deleting revision; with nothing new and a bookmark asked for
 `J_FLAG_FOLLOW` the watch stays open: the dialect follows it on the executor
 and answers every later batch of changes on the client's `corr` as event
 lines (`RFLAG_MORE`), with a bookmark a minute when the client asked for
-them, until `J_FLAG_CANCEL` on that `corr` or an answer that ends it
-(`expired`).
+them, until `J_FLAG_CANCEL` on that `corr`, an answer that ends it
+(`expired`), or the end of the client's connection.
 
 ## Compound ids
 

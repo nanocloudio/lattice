@@ -629,6 +629,8 @@ pub struct ReserveState {
     pub committed_high_water: u64,
     /// How far into the committed reserve has been handed out.
     pub issued_high_water: u64,
+    /// `interval_start` of the outstanding proposal, or 0 when none.
+    pub pending_start: u64,
     /// `interval_end` of the outstanding proposal, or 0 when none.
     pub pending_end: u64,
     /// Newest record observed, for successor validation.
@@ -645,6 +647,7 @@ impl ReserveState {
             epoch: 0,
             committed_high_water: 0,
             issued_high_water: 0,
+            pending_start: 0,
             pending_end: 0,
             prev: TimestampLease::EMPTY,
             phase: ReservePhase::Unestablished,
@@ -683,6 +686,11 @@ impl ReserveState {
     ///   commits later it arrives here as another record and is folded
     ///   in the same way).
     ///
+    /// The newest record observed, delivered again, changes nothing. The
+    /// state worker sends it ahead of the next record after a restart or an
+    /// installed image, when the log no longer holds it, and a proposal sent
+    /// twice because its first copy went unanswered can commit twice.
+    ///
     /// Fails closed with a [`LeaseError`] if the record breaks
     /// succession against the newest record already observed. A caller
     /// that gets an error must drop the record and count it — it must
@@ -695,6 +703,9 @@ impl ReserveState {
             return Err(LeaseError::IntervalTooLarge { size: rec.size() });
         }
         if self.has_prev {
+            if *rec == self.prev {
+                return Ok(());
+            }
             validate_successor(&self.prev, rec)?;
         }
 
@@ -706,12 +717,12 @@ impl ReserveState {
             self.committed_high_water = rec.interval_end;
         }
         if ours {
-            // Our own advance is now durable. If it covers the proposal
-            // we were waiting on, we are free to propose again.
-            if self.phase == ReservePhase::AwaitingCommit && rec.interval_end >= self.pending_end {
-                self.pending_end = 0;
-                self.phase = ReservePhase::Ready;
-            }
+            // Our own advance is now durable. An outstanding proposal is
+            // this record, or starts below it and can only be refused by
+            // succession now: either way we are free to propose again.
+            self.pending_start = 0;
+            self.pending_end = 0;
+            self.phase = ReservePhase::Ready;
         } else {
             // Someone else's interval. Inherit the high water, never the
             // reserve, and move our epoch strictly past theirs.
@@ -720,6 +731,7 @@ impl ReserveState {
             if bumped > self.epoch {
                 self.epoch = bumped;
             }
+            self.pending_start = 0;
             self.pending_end = 0;
             self.phase = ReservePhase::Ready;
         }
@@ -728,21 +740,25 @@ impl ReserveState {
         Ok(())
     }
 
-    /// Establish an allocator over a committed log that is **proven to
+    /// Establish an allocator over a history that is **proven to
     /// contain no allocator records**, at high water 0.
     ///
-    /// This is the empty-log bootstrap and the ONLY way an allocator
+    /// This is the empty-history bootstrap and the ONLY way an allocator
     /// becomes issuable without a committed record. It carries a
     /// precondition the caller must actually hold:
     ///
-    /// > every committed allocator record that exists has already been
-    /// > delivered to [`observe_committed`](Self::observe_committed).
+    /// > if any allocator record was ever committed, the newest one has
+    /// > already been delivered to
+    /// > [`observe_committed`](Self::observe_committed).
     ///
-    /// In the graph that is `MSG_WAL_REPLAY_COMPLETE` arriving on the
-    /// same `committed_state` port as the replayed records, after them —
-    /// which is exactly what the substrate emits it for. Calling this on
-    /// a log whose records have not all been seen re-issues timestamps
-    /// and is the corruption this whole file exists to prevent.
+    /// Replay of the log alone does not give that: the log is trimmed
+    /// below the applied position, and the state worker resumes at its
+    /// durable position without replaying what lies below. The worker
+    /// keeps the newest allocator record with its state and sends it on
+    /// before any later record, so `MSG_WAL_REPLAY_COMPLETE` must follow
+    /// that record on the same `committed_state` port. Calling this
+    /// before the newest record has been seen re-issues timestamps and is
+    /// the corruption this whole file exists to prevent.
     ///
     /// No-op once established: a live allocator's position is already
     /// authoritative, and the signal may legitimately arrive after
@@ -754,6 +770,7 @@ impl ReserveState {
             // previous incarnation to move past.
             self.phase = ReservePhase::Ready;
             self.issued_high_water = self.committed_high_water;
+            self.pending_start = 0;
             self.pending_end = 0;
         }
     }
@@ -836,16 +853,42 @@ impl ReserveState {
         }
         let (start, end) =
             next_interval(self.committed_high_water, span).ok_or(IssueError::Overflow)?;
+        self.pending_start = start;
         self.pending_end = end;
         self.phase = ReservePhase::AwaitingCommit;
-        Ok(TimestampLease {
+        Ok(self.pending_record())
+    }
+
+    /// The outstanding advance, to propose again when its commit has not
+    /// been seen in good time. A proposal refused by consensus or lost with
+    /// a leader produces no record, and without another copy the allocator
+    /// would wait for it forever. It is the same record every time: the
+    /// first copy to commit is folded and every later one changes nothing.
+    pub fn pending_advance(&self) -> Option<TimestampLease> {
+        if self.phase != ReservePhase::AwaitingCommit {
+            return None;
+        }
+        Some(self.pending_record())
+    }
+
+    fn pending_record(&self) -> TimestampLease {
+        TimestampLease {
             allocator_id: self.allocator_id,
             epoch: self.epoch,
-            interval_start: start,
-            interval_end: end,
+            interval_start: self.pending_start,
+            interval_end: self.pending_end,
             issued_to: ISSUED_TO_NONE,
             lease_expiry_unix_ms: 0,
-        })
+        }
+    }
+
+    /// Give up an advance whose proposal was never sent.
+    pub fn cancel_advance(&mut self) {
+        if self.phase == ReservePhase::AwaitingCommit {
+            self.pending_start = 0;
+            self.pending_end = 0;
+            self.phase = ReservePhase::Ready;
+        }
     }
 
     /// Build an ESTABLISHMENT probe record to propose while
@@ -853,18 +896,18 @@ impl ReserveState {
     /// ordered replay-complete signal reaches the allocator's
     /// `committed_state` port.
     ///
-    /// Safety does not rest on the caller knowing whether the log is
-    /// empty. The probe is proposed through consensus like any record,
-    /// so it lands AFTER every record already in the log, and
+    /// Safety does not rest on the caller knowing whether anything was
+    /// ever issued. The probe is proposed through consensus like any
+    /// record, so it lands AFTER every record already committed, and
     /// [`observe_committed`](Self::observe_committed) folds records in
-    /// log order:
+    /// that order:
     ///
-    /// - **Log empty**: the probe is the first record. Folding it
+    /// - **Nothing committed before**: the probe is the first record. Folding it
     ///   establishes the allocator (foreign branch — the probe's epoch
     ///   is not this incarnation's post-fold epoch), adopting its high
     ///   water with no reserve. Correct: nothing was ever issued.
-    /// - **Log non-empty**: the earlier records fold first and
-    ///   establish the allocator; when the probe arrives its interval
+    /// - **Something committed before**: at least the newest of those
+    ///   records folds first and establishes the allocator; when the probe arrives its interval
     ///   `[seen_high_water, …)` built below is either a valid successor
     ///   (harmless extra advance) or — if it raced a concurrent record
     ///   — an interval regression that `validate_successor` refuses,
@@ -874,13 +917,11 @@ impl ReserveState {
     /// The caller retries on a coarse cadence while `Unestablished`;
     /// duplicate probes are refused by succession the same way.
     ///
-    /// Shared precondition with [`establish_empty_log`]
-    /// (Self::establish_empty_log): the committed log must still
-    /// CONTAIN every allocator record ever committed. WAL compaction
-    /// that discards lease records without carrying the high water in
-    /// the snapshot would let a probe re-issue timestamps — the same
-    /// hazard the replay-complete path has, gated today by the pinned
-    /// compaction floor.
+    /// The second case needs the newest committed record to arrive ahead
+    /// of the probe even when the log has been trimmed past it. The state
+    /// worker carries that record in its state and sends it before any
+    /// later one, after a restart and after an installed image; nothing
+    /// older is needed, because the newest record's end is the high water.
     pub fn plan_bootstrap(&mut self, chunk: u64) -> Result<TimestampLease, IssueError> {
         if self.phase != ReservePhase::Unestablished {
             return Err(IssueError::BadRequest);

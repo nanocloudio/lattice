@@ -58,6 +58,10 @@ pub enum StoreError {
     /// Provider capacity exhausted (bounded arenas / memtable full).
     /// The caller must apply backpressure, not drop.
     Backpressure,
+    /// The device has no room for what the operation writes. Nothing
+    /// published is harmed and everything held still reads; the same
+    /// operation succeeds once there is room.
+    NoSpace,
     /// Malformed input (bad span, bad snapshot chunk, bad batch).
     Malformed,
     /// Underlying storage fault; the range must quarantine, not guess.
@@ -118,16 +122,15 @@ pub struct ApplyResult {
     pub flush_wanted: bool,
 }
 
-/// Snapshot capture request. `applied_index` is the exact
-/// Clustor apply prefix the snapshot must represent — never "roughly
-/// now".
+/// What an installed image must be: the state at exactly this applied
+/// index, of this range generation.
 #[derive(Clone, Copy, Debug)]
 pub struct SnapshotRequest {
     pub applied_index: u64,
     pub range_generation: u32,
 }
 
-/// One bounded chunk of snapshot state (capture or install side).
+/// One bounded chunk of an image being installed.
 #[derive(Clone, Copy, Debug)]
 pub struct SnapshotChunk<'a> {
     pub offset: u64,
@@ -215,16 +218,6 @@ pub trait KvStateStore {
     /// Clustor). Deterministic: outcome depends only on prior state and
     /// the batch bytes.
     fn apply(&mut self, batch: &[u8]) -> Result<ApplyResult, StoreError>;
-
-    /// Capture a snapshot chunk for `request`, resuming from `cursor`.
-    /// The provider must present a stable view at the request's applied
-    /// index across the whole (multi-step) capture.
-    fn snapshot(
-        &mut self,
-        request: SnapshotRequest,
-        cursor: u64,
-        out: &mut [u8],
-    ) -> Result<(usize, Progress), StoreError>;
 
     /// Install one chunk of an authorized snapshot. Providers validate
     /// identity/generation before the first chunk and fail closed with

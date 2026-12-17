@@ -30,14 +30,20 @@ pub mod redis_codec;
 #[path = "kv_large.rs"]
 pub mod kv_large;
 
+// The keys' pattern matching.
+#[path = "glob.rs"]
+mod glob;
+
 // `redis_client`'s RESP framing and reply classification, verbatim.
 include!("resp_core.rs");
 include!("redis_core.rs");
 
 use redis_codec::{
-    build_op_body, enc_array_header, enc_bulk, enc_error, enc_line_text, enc_raw, enc_simple_str,
-    eq_ascii_ci, parse_one, Built, ParseStep,
+    build_op_body, enc_array_header, enc_bulk, enc_error, enc_integer, enc_line_text, enc_raw,
+    enc_simple_str, encode_reply_as, eq_ascii_ci, filter_scan, parse_one, scan_pattern, Argv,
+    Built, ParseStep, ReplyShape,
 };
+use types::{KV_OP_EXISTS, KV_OP_SCAN, KV_RESULT_INTEGER, KV_RESULT_SCAN_CURSOR, REQ_SERIALIZABLE};
 
 /// Longest structured command one request carries (`redis_client`'s).
 pub const COMMAND_MAX: usize = 4096;
@@ -52,6 +58,9 @@ pub const OP_BODY_MAX: usize = COMMAND_MAX + 256;
 /// Room a RESP reply is rendered into before it is judged against
 /// [`REPLY_MAX`]: a store answer at its bound, every element framed.
 pub const REPLY_RENDER_MAX: usize = 2 * REPLY_MAX + 64;
+/// Room for the keys a `KEYS` or `SCAN … MATCH` keeps, each a RESP bulk
+/// string: a reply less the headers before them.
+const KEYS_MAX: usize = REPLY_RENDER_MAX - 64;
 
 /// Whether `name` is a command whose meaning is a connection's state. A
 /// chain of comparisons, not a table: a table of slices is a table of
@@ -88,15 +97,171 @@ pub enum Plan {
     Forward { op: u8, consistency: u8, len: usize },
 }
 
-/// Plan the structured command `cmd`. `resp` takes its RESP form (the
-/// argument views point into it), `body` the operation body, `reply` an
-/// answer given without the store.
+/// How a command's answer is made of the store's.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    /// One operation's answer, rendered.
+    One,
+    /// An EXISTS over several keys: one operation each, since each key may
+    /// be another range's, the counts added up.
+    Exists,
+    /// A `KEYS`: every page, its matching keys kept.
+    Keys,
+    /// A `SCAN … MATCH`: one page, its matching keys kept.
+    Scan,
+}
+
+/// The command being performed, from [`plan`]'s `Forward` to the reply
+/// [`Command::next`] makes of its answers.
+pub struct Command {
+    /// Its RESP form: the argument views point into it.
+    resp: [u8; RESP_COMMAND_MAX],
+    argv: Argv,
+    kind: Kind,
+    shape: ReplyShape,
+    /// EXISTS: the argument asked about. KEYS and SCAN: the keys kept.
+    at: usize,
+    /// EXISTS: the count so far.
+    sum: i64,
+    kept_len: usize,
+    kept: [u8; KEYS_MAX],
+}
+
+/// What [`Command::next`] makes of an answer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Next {
+    /// The command's RESP reply, `reply[..len]`.
+    Reply(usize),
+    /// A further operation `op` over `body[..len]`, a serializable read.
+    Forward { op: u8, len: usize },
+}
+
+impl Command {
+    pub const fn new() -> Self {
+        Self {
+            resp: [0; RESP_COMMAND_MAX],
+            argv: Argv::new(),
+            kind: Kind::One,
+            shape: ReplyShape::Plain,
+            at: 0,
+            sum: 0,
+            kept_len: 0,
+            kept: [0; KEYS_MAX],
+        }
+    }
+
+    /// Take the store's answer (`result`, `answer`) to the operation last
+    /// forwarded: the reply lattice's Redis connector sends for it, or the
+    /// operation the command asks next.
+    pub fn next(
+        &mut self,
+        result: u8,
+        answer: &[u8],
+        body: &mut [u8; OP_BODY_MAX],
+        reply: &mut [u8; REPLY_RENDER_MAX],
+    ) -> Next {
+        let mut len = 0usize;
+        if self.kind == Kind::Exists && result == KV_RESULT_INTEGER && answer.len() >= 8 {
+            let mut n = [0u8; 8];
+            n.copy_from_slice(&answer[..8]);
+            self.sum += i64::from_le_bytes(n);
+            self.at += 1;
+            if self.at < self.argv.count as usize {
+                return Next::Forward {
+                    op: KV_OP_EXISTS,
+                    len: self.ask_exists(body),
+                };
+            }
+            let _ = enc_integer(reply, &mut len, self.sum);
+            return Next::Reply(len);
+        }
+        if matches!(self.kind, Kind::Keys | Kind::Scan) && result == KV_RESULT_SCAN_CURSOR {
+            return self.take_page(answer, body, reply);
+        }
+        encode_reply_as(self.shape, reply, &mut len, result, answer);
+        Next::Reply(len)
+    }
+
+    fn begin(&mut self, kind: Kind, shape: ReplyShape, argv: Argv) {
+        self.argv = argv;
+        self.kind = kind;
+        self.shape = shape;
+        self.at = 0;
+        self.sum = 0;
+        self.kept_len = 0;
+    }
+
+    /// The body asking whether the key at argument `at` exists: its length.
+    fn ask_exists(&self, body: &mut [u8; OP_BODY_MAX]) -> usize {
+        let key = self.argv.arg(&self.resp, self.at);
+        // A key is within a command, which the body has room for.
+        body[..2].copy_from_slice(&(key.len() as u16).to_le_bytes());
+        body[2..2 + key.len()].copy_from_slice(key);
+        2 + key.len()
+    }
+
+    /// Keep a page's matching keys: the reply, or a KEYS's next page.
+    fn take_page(
+        &mut self,
+        page: &[u8],
+        body: &mut [u8; OP_BODY_MAX],
+        reply: &mut [u8; REPLY_RENDER_MAX],
+    ) -> Next {
+        let mut len = 0usize;
+        let name = self.argv.arg(&self.resp, 0);
+        let pattern = scan_pattern(&self.resp, name, &self.argv).unwrap_or(b"*");
+        let taken = filter_scan(
+            page,
+            |key| glob::glob_match(pattern, key),
+            &mut self.kept,
+            &mut self.kept_len,
+        );
+        let Some((cursor, kept)) = taken else {
+            let _ = enc_error(
+                reply,
+                &mut len,
+                b"ERR the keys do not fit one reply: use SCAN with MATCH",
+            );
+            return Next::Reply(len);
+        };
+        self.at += kept;
+        if self.kind == Kind::Keys && cursor != 0 {
+            // [cursor:8][limit:2]
+            body[..8].copy_from_slice(&cursor.to_le_bytes());
+            body[8..10].copy_from_slice(&u16::MAX.to_le_bytes());
+            return Next::Forward {
+                op: KV_OP_SCAN,
+                len: 10,
+            };
+        }
+        if self.kind == Kind::Scan {
+            let mut digits = [0u8; 24];
+            let n = redis_codec::itoa(cursor as i64, &mut digits);
+            let _ = enc_array_header(reply, &mut len, 2);
+            let _ = enc_bulk(reply, &mut len, &digits[..n]);
+        }
+        let _ = enc_array_header(reply, &mut len, self.at as i64);
+        let _ = enc_raw(reply, &mut len, &self.kept[..self.kept_len]);
+        Next::Reply(len)
+    }
+}
+
+impl Default for Command {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Plan the structured command `cmd`. `command` holds it while it is
+/// performed, `body` takes the operation body, `reply` an answer given
+/// without the store.
 pub fn plan(
     cmd: &[u8],
-    resp: &mut [u8; RESP_COMMAND_MAX],
+    command: &mut Command,
     body: &mut [u8; OP_BODY_MAX],
     reply: &mut [u8; REPLY_RENDER_MAX],
 ) -> Plan {
+    let Command { resp, .. } = command;
     if cmd.first().copied().unwrap_or(0) == 0 || structured_len(cmd) != Some(cmd.len()) {
         return Plan::BadRequest;
     }
@@ -145,16 +310,38 @@ pub fn plan(
         );
         return Plan::Reply(len);
     }
+    let kind = if eq_ascii_ci(name, b"EXISTS") && argv.count > 2 {
+        Kind::Exists
+    } else if eq_ascii_ci(name, b"KEYS") {
+        Kind::Keys
+    } else if scan_pattern(resp, name, &argv).is_some() {
+        Kind::Scan
+    } else {
+        Kind::One
+    };
+    let shape = ReplyShape::of(resp, name, &argv);
+    if kind == Kind::Exists {
+        command.begin(kind, shape, argv);
+        command.at = 1;
+        return Plan::Forward {
+            op: KV_OP_EXISTS,
+            consistency: REQ_SERIALIZABLE,
+            len: command.ask_exists(body),
+        };
+    }
     match build_op_body(resp, name, &argv, body) {
         Built::Ok {
             op,
             consistency,
             body_len,
-        } => Plan::Forward {
-            op,
-            consistency,
-            len: body_len,
-        },
+        } => {
+            command.begin(kind, shape, argv);
+            Plan::Forward {
+                op,
+                consistency,
+                len: body_len,
+            }
+        }
         Built::BadArgs(msg) => {
             let _ = enc_error(reply, &mut len, msg);
             Plan::Reply(len)
@@ -166,14 +353,6 @@ pub fn plan(
             Plan::Reply(len)
         }
     }
-}
-
-/// Render the store's answer (`result`, `body`) as the RESP reply lattice's
-/// Redis connector sends for it: its length in `reply`.
-pub fn render(result: u8, body: &[u8], reply: &mut [u8; REPLY_RENDER_MAX]) -> usize {
-    let mut len = 0usize;
-    redis_codec::encode_kv_reply(reply, &mut len, result, body);
-    len
 }
 
 /// How a RESP reply answers, by `redis_client`'s mapping.

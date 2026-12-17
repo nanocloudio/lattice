@@ -60,8 +60,11 @@ name = "route_plan"
 direction = "input"
 content_type = "OctetStream"
 
+# Wire from `consensus.leader_state` (and each hosted partition's): the
+# group's durability mode, which is what lets a replicated write's reply
+# claim `ReplicatedDurable`. Unwired, replies claim `ReplicatedVolatile`.
 [[ports]]
-name = "cp_proof"
+name = "leader_state"
 direction = "input"
 content_type = "OctetStream"
 
@@ -77,22 +80,10 @@ direction = "output"
 content_type = "OctetStream"
 buffer_size = 16384
 
-# Routed control out to watch_registry / lease_manager.
-[[ports]]
-name = "watch_ctrl"
-direction = "output"
-content_type = "OctetStream"
-buffer_size = 16384
-
-[[ports]]
-name = "lease_ctrl"
-direction = "output"
-content_type = "OctetStream"
-buffer_size = 16384
-
 # Responses back to each anchor.
 [[ports]]
 name = "etcd_out"
+index = 3
 direction = "output"
 content_type = "OctetStream"
 buffer_size = 16384
@@ -121,17 +112,13 @@ name = "kv_in"
 direction = "input"
 content_type = "OctetStream"
 
-[[ports]]
-name = "metrics"
-direction = "output"
-content_type = "OctetStream"
-
 # Consensus bridge: write KV_COMMANDs get mirrored here as
 # MSG_CLIENT_PROPOSAL envelopes shaped for clustor's `gateway.client_requests`
 # input (`[conn_id:u8][kv_command_payload]`). Leaving this port unwired
 # falls back to the direct router→worker path.
 [[ports]]
 name = "proposal_out"
+index = 8
 direction = "output"
 content_type = "OctetStream"
 buffer_size = 16384
@@ -141,7 +128,8 @@ buffer_size = 16384
 # param `lin_reads: 1` for benches) are stashed router-side and a
 # MSG_CLIENT_READ_REQUEST [corr_id] fence is submitted here → wire to
 # `consensus.read`. Unwired = every read stays on the direct
-# snapshot path.
+# snapshot path, which is linearizable only with one voter. A read that
+# finds every fence slot taken waits on its ingress.
 [[ports]]
 name = "lin_read_out"
 direction = "output"
@@ -163,7 +151,7 @@ content_type = "OctetStream"
 # advancing the router's hash-slot map at runtime. Unknown versions and
 # malformed frames drop fail-closed (counted + one-shot log). Unwired =
 # the static single-partition default map stands (like the other
-# optional control inputs: route_plan / cp_proof / quota_decision).
+# optional control inputs: route_plan / quota_decision).
 [[ports]]
 name = "map_update"
 direction = "input"

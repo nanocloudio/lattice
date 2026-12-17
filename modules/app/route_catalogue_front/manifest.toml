@@ -60,12 +60,6 @@ direction    = "output"
 content_type = "OctetStream"
 buffer_size  = 8192
 
-[[ports]]
-name         = "metrics"
-index        = 2
-direction    = "output"
-content_type = "OctetStream"
-
 # ── Observability ────────────────────────────────────────────────────
 # Module-scope counters emitted on `metrics` at a ~1 s wall-clock cadence.
 # Declaration order IS the id contract (id N = the Nth name). APPEND ONLY.

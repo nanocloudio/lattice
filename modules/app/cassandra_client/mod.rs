@@ -29,6 +29,8 @@ use fluxor_rt::*;
 
 include!("../../common/cql_core.rs");
 
+#[path = "../../common/conn_close.rs"]
+pub mod conn_close;
 #[path = "../../common/envelope.rs"]
 pub mod envelope;
 use envelope::{read_envelope, Inbox};
@@ -38,12 +40,14 @@ pub mod authority;
 use authority::{Authority, PORT_CASSANDRA};
 
 use abi::contracts::net::net_proto::{
-    conn_id, connected_parts, error_parts, RequesterTag, CMD_CLOSE as NET_CMD_CLOSE,
-    CMD_CONNECT_TO as NET_CMD_CONNECT_TO, CMD_SEND as NET_CMD_SEND, CONNECT_TO_MAX, CONN_ID_LEN,
-    MSG_CLOSED as NET_MSG_CLOSED, MSG_CONNECTED as NET_MSG_CONNECTED, MSG_DATA as NET_MSG_DATA,
-    MSG_ERROR as NET_MSG_ERROR, REQUESTER_TAG_NONE,
+    conn_id, connected_parts, error_parts, RequesterTag, CMD_CONNECT_TO as NET_CMD_CONNECT_TO,
+    CMD_SEND as NET_CMD_SEND, CONNECT_TO_MAX, CONN_ID_LEN, MSG_CLOSED as NET_MSG_CLOSED,
+    MSG_CONNECTED as NET_MSG_CONNECTED, MSG_DATA as NET_MSG_DATA, MSG_ERROR as NET_MSG_ERROR,
+    REQUESTER_TAG_NONE,
 };
 
+/// `conn_id` while there is no connection: 0 is one the transport gives out.
+const NO_CONN: u16 = u16::MAX;
 const NET_BUF: usize = 2048;
 const REQ_BUF: usize = 512;
 const ACC_BUF: usize = 8192;
@@ -57,6 +61,8 @@ struct CqlState {
     net_in: i32,
     /// The transport input's envelope reading (`common/envelope.rs`).
     net_inbox: Inbox,
+    /// The close the network channel has not taken.
+    owed_close: conn_close::OwedClose,
     net_out: i32,
     status_out: i32,
 
@@ -145,13 +151,14 @@ pub extern "C" fn module_new(
         s.syscalls = sys;
         s.net_in = in_chan;
         s.net_inbox = Inbox::new();
+        s.owed_close = conn_close::OwedClose::new();
         s.net_out = out_chan;
         s.status_out = dev_channel_port(sys, 1, 1);
         s.authority.clear();
         s.user_len = 0;
         s.pass_len = 0;
         s.phase = CPhase::Disconnected;
-        s.conn_id = 0;
+        s.conn_id = NO_CONN;
         s.tag = dev_requester_tag(sys);
         s.started_ms = 0;
         s.draining = 0;
@@ -226,19 +233,10 @@ unsafe fn feed(s: &mut CqlState, sys: &SyscallTable, ev: CEv, now: u64) {
             }
         }
         CAct::Fail => {
-            if s.conn_id != 0 {
-                let close = abi::contracts::net::net_proto::close(s.conn_id, false);
-                net_write_frame(
-                    sys,
-                    s.net_out,
-                    NET_CMD_CLOSE,
-                    close.as_ptr(),
-                    close.len(),
-                    s.nbuf.as_mut_ptr(),
-                    NET_BUF,
-                );
+            if s.conn_id != NO_CONN {
+                s.owed_close.close(sys, s.net_out, s.conn_id);
             }
-            s.conn_id = 0;
+            s.conn_id = NO_CONN;
             s.acc_len = 0;
             s.req_len = 0;
             s.req_sent = 0;
@@ -268,6 +266,11 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
 
         if s.net_in >= 0 {
             loop {
+                // Nothing more is read while a close is owed: the channel that
+                // has no room for it would have none for the next.
+                if !s.owed_close.settled(sys, s.net_out) {
+                    break;
+                }
                 let poll = (sys.channel_poll)(s.net_in, 0x01);
                 if poll <= 0 || (poll as u32 & 0x01) == 0 {
                     break;
@@ -355,7 +358,7 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
             }
         }
 
-        if s.conn_id != 0 && s.req_sent < s.req_len {
+        if s.conn_id != NO_CONN && s.req_sent < s.req_len {
             let max_chunk = NET_BUF - NET_FRAME_HDR - CONN_ID_LEN;
             while s.req_sent < s.req_len {
                 let poll = (sys.channel_poll)(s.net_out, 0x02);
@@ -396,20 +399,13 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
         }
 
         if s.draining == 1 && matches!(s.phase, CPhase::Disconnected | CPhase::Ready) {
-            if s.conn_id != 0 {
-                let close = abi::contracts::net::net_proto::close(s.conn_id, false);
-                net_write_frame(
-                    sys,
-                    s.net_out,
-                    NET_CMD_CLOSE,
-                    close.as_ptr(),
-                    close.len(),
-                    s.nbuf.as_mut_ptr(),
-                    NET_BUF,
-                );
-                s.conn_id = 0;
+            if s.conn_id != NO_CONN {
+                s.owed_close.close(sys, s.net_out, s.conn_id);
+                s.conn_id = NO_CONN;
             }
-            return StepReturn::Done;
+            if s.owed_close.settled(sys, s.net_out) {
+                return StepReturn::Done;
+            }
         }
         StepReturn::Continue
     }

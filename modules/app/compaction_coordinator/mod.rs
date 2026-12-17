@@ -1,34 +1,33 @@
-//! compaction_coordinator — retention claims and the MVCC GC floor.
+//! compaction_coordinator — retention floors and the MVCC GC floor.
 //!
-//! Two jobs, deliberately kept apart because they carry different
-//! authority (see `modules/common/compaction_floor.rs` module docs):
+//! Two jobs, kept apart because they carry different authority (see
+//! `modules/common/compaction_floor.rs`):
 //!
-//! 1. **Advisory floor aggregation** (pre-existing). Consumes
-//!    `MSG_RETENTION_FLOOR` from multiple sources, keeps the per-kpg
-//!    minimum, and emits `MSG_COMPACTION_FLOOR` on change. A hint for
-//!    the substrate; nothing irreversible hangs off it.
+//! 1. **Floors for `durability`**. Keeps, per kpg, the lowest of the floors
+//!    its sources declared (`MSG_RETENTION_FLOOR`) and of its committed GC
+//!    floor, and emits it as `MSG_COMPACTION_FLOOR`: when it moves, again
+//!    within every republish period, and as `u64::MAX` once nothing holds
+//!    the kpg any more.
 //!
-//! 2. **The MVCC GC floor**. Collects
-//!    fenced `MSG_RETENTION_CLAIM` records, computes a candidate floor
-//!    clamped to the timestamp allocator's COMMITTED high water, and
-//!    **proposes** it (`MSG_GC_FLOOR_PROPOSE`). It never advances the
-//!    floor locally. Only a `MSG_GC_FLOOR_COMMITTED` record coming back
-//!    through consensus moves `committed_floor`, and only that value is
-//!    republished as the authoritative `MSG_COMPACTION_FLOOR` that
-//!    `kv_state_worker` is allowed to compact behind.
+//! 2. **The MVCC GC floor**. Collects fenced `MSG_RETENTION_CLAIM` records,
+//!    computes a candidate floor and **proposes** it. It never advances the
+//!    floor locally: only a `MSG_GC_FLOOR_COMMITTED` record coming back
+//!    through consensus does, and `kv_state_worker` reclaims behind that
+//!    same record and nothing else. The worker sends the last one again
+//!    after a restart; a repeat changes nothing.
 //!
-//! The operator claim is synthesized locally from the
-//! `operator_retain_revisions` param rather than arriving as a message:
-//! it IS configuration. Its default retains everything, so a graph that
-//! has not opted into GC proposes nothing at all.
+//! The operator's claim is made here from `operator_retain_revisions`: it
+//! is configuration, counted back from the revision the active-read claim
+//! names. Its default retains everything, so a graph that has not opted
+//! into GC proposes nothing.
 //!
 //! Wire shapes (`modules/common/wire.rs`):
 //!   in  MSG_RETENTION_FLOOR   `[source:u8][kpg_id:u16 LE][floor:u64 LE]`
-//!   in  MSG_RETENTION_CLAIM   encoded `RetentionClaim` (40 B)
-//!   in  MSG_TS_LEASE          encoded `TimestampLease` (40 B)
-//!   in  MSG_GC_FLOOR_COMMITTED encoded `GcFloorRecord` (32 B)
+//!   in  MSG_RETENTION_CLAIM   encoded `RetentionClaim`
+//!   in  MSG_GC_FLOOR_COMMITTED encoded `GcFloorRecord`
 //!   out MSG_COMPACTION_FLOOR  `[kpg_id:u16 LE][floor_revision:u64 LE]`
-//!   out MSG_GC_FLOOR_PROPOSE  encoded `GcFloorRecord` (32 B)
+//!   out MSG_GC_FLOOR_PROPOSE  encoded `GcFloorRecord`, or the same record
+//!       as a gateway proposal (`propose_wrap`)
 
 #![no_std]
 #![allow(
@@ -51,23 +50,16 @@ pub mod types;
 pub mod wire;
 
 use wire::{
-    LATTICE_RECORD_TAG, MSG_CLIENT_PROPOSAL, MSG_COMPACTION_FLOOR, MSG_GC_FLOOR_COMMITTED,
-    MSG_GC_FLOOR_PROPOSE, MSG_RETENTION_CLAIM, MSG_RETENTION_FLOOR,
+    write_record_proposal, MSG_COMPACTION_FLOOR, MSG_GC_FLOOR_COMMITTED, MSG_GC_FLOOR_PROPOSE,
+    MSG_RETENTION_CLAIM, MSG_RETENTION_FLOOR, RECORD_PROPOSAL_HDR,
 };
 
 #[path = "../../common/compaction_floor.rs"]
 pub mod compaction_floor;
 use compaction_floor::{
-    apply, ClaimTable, CompactionTable, FloorBlocked, GcFloorRecord, RetentionClaim,
-    CLAIM_SOURCE_OPERATOR, DEFAULT_REQUIRED_SOURCES, GC_CLAIM_WIRE_LEN, GC_FLOOR_WIRE_LEN,
+    ClaimTable, FloorBlocked, FloorTable, GcFloorRecord, RetentionClaim, DEFAULT_REQUIRED_SOURCES,
+    GC_FLOOR_WIRE_LEN,
 };
-
-// Read-only mount: the allocator's committed record is what establishes
-// the high water this module clamps against. `mvcc.rs` is the authority
-// for that layout; decoding it anywhere else would fork the format.
-#[path = "../../common/mvcc.rs"]
-pub mod mvcc;
-use mvcc::{TimestampLease, LEASE_WIRE_LEN, MSG_TS_LEASE};
 
 #[path = "../../common/telemetry.rs"]
 pub mod telemetry;
@@ -76,10 +68,9 @@ pub mod telemetry;
 pub mod envelope;
 use envelope::{read_envelope, Inbox, ENVELOPE_HDR};
 
-/// Steps between GC-floor evaluations. The floor is a slow control
-/// loop — proposing on every step would put a consensus round trip in
-/// the way of every claim update for no benefit.
-const PROPOSE_INTERVAL_STEPS: u64 = 1000;
+/// How often the GC floor is evaluated. A proposal is a consensus round
+/// trip, so one per claim update would buy nothing.
+const EVALUATE_MS: u64 = 1_000;
 
 /// Scratch large enough for the biggest inbound payload.
 const SCRATCH: usize = 64;
@@ -87,12 +78,9 @@ const SCRATCH: usize = 64;
 fluxor_rt::define_params! {
     CompState;
 
-    // How many revisions below the allocator's committed high water the
-    // operator wants retained. The DEFAULT retains everything
-    // (`u32::MAX` below any realistic high water clamps the operator
-    // claim to 0), so GC is inert until a deployment opts in — the
-    // conservative direction, since over-retention only costs space
-    // while under-retention destroys history someone is owed.
+    // How many revisions below the active-read claim (the revision the
+    // state worker needs no history below) the operator wants kept. The
+    // default keeps everything, so GC is inert until a deployment opts in.
     1, operator_retain_revisions, u32, 0xFFFF_FFFF
         => |s, d, len| { s.operator_retain_revisions = p_u32(d, len, 0, 0xFFFF_FFFF); };
 
@@ -107,16 +95,10 @@ fluxor_rt::define_params! {
     3, required_sources, u8, 3
         => |s, d, len| { s.required_sources = p_u8(d, len, 0, 3); };
 
-    // 1 = wrap proposals for `gateway.client_requests` as
-    // `MSG_CLIENT_PROPOSAL [conn=0][LATTICE_RECORD_TAG]
-    // [MSG_GC_FLOOR_COMMITTED][GcFloorRecord]` — the timestamp
-    // allocator's propose_wrap pattern. The embedded record type is
-    // COMMITTED (not PROPOSE) by the wire contract's byte-identical
-    // rule: the committed entry demuxed at `lattice_apply_bridge`
-    // re-emits with that type on `records_out`, which is exactly what
-    // `kv_state_worker.durability` and this module's `gc_committed_in`
-    // consume. 0 = bare `MSG_GC_FLOOR_PROPOSE` envelopes (the
-    // contract-test surface).
+    // 1 = propose through `gateway.client_requests`
+    // (`wire::write_record_proposal`); the committed record comes back on
+    // `gc_committed` from `kv_state_worker.records_out`. 0 = bare
+    // `MSG_GC_FLOOR_PROPOSE` envelopes.
     4, propose_wrap, u32, 0
         => |s, d, len| { s.propose_wrap = p_u32(d, len, 0, 0); };
 }
@@ -137,13 +119,10 @@ struct CompState {
     lease_floor_inbox: Inbox,
     claims_inbox: Inbox,
     gc_committed_inbox: Inbox,
-    logged_hw: bool,
     logged_claim: bool,
     logged_prop: bool,
     logged_commit: bool,
-    // Dedicated `metrics` output port (output index 1), and the GC
-    // proposal port (output index 2).
-    metrics_out: i32,
+    // GC proposals (output index 1).
     gc_propose_out: i32,
 
     // Params.
@@ -161,7 +140,8 @@ struct CompState {
     m_commits: u64,
     m_blocked: u64,
     step_ctr: u64,
-    table: CompactionTable,
+    evaluate_at_ms: u64,
+    floors: FloorTable,
     claims: ClaimTable,
 }
 
@@ -179,11 +159,9 @@ impl CompState {
         self.lease_floor_inbox = Inbox::new();
         self.claims_inbox = Inbox::new();
         self.gc_committed_inbox = Inbox::new();
-        self.logged_hw = false;
         self.logged_claim = false;
         self.logged_prop = false;
         self.logged_commit = false;
-        self.metrics_out = -1;
         self.gc_propose_out = -1;
         self.operator_retain_revisions = u32::MAX;
         self.propose_wrap = 0;
@@ -197,7 +175,8 @@ impl CompState {
         self.m_commits = 0;
         self.m_blocked = 0;
         self.step_ctr = 0;
-        self.table.init();
+        self.evaluate_at_ms = 0;
+        self.floors = FloorTable::new();
         self.claims.init(DEFAULT_REQUIRED_SOURCES);
     }
 }
@@ -249,9 +228,7 @@ pub extern "C" fn module_new(
         s.lease_floor_in = dev_channel_port(sys, 0, 2);
         s.claims_in = dev_channel_port(sys, 0, 3);
         s.gc_committed_in = dev_channel_port(sys, 0, 4);
-        // Dedicated telemetry port (output index 1), GC proposals (2).
-        s.metrics_out = dev_channel_port(sys, 1, 1);
-        s.gc_propose_out = dev_channel_port(sys, 1, 2);
+        s.gc_propose_out = dev_channel_port(sys, 1, 1);
     }
     0
 }
@@ -260,61 +237,37 @@ pub extern "C" fn module_new(
 /// port, decides the meaning — a claim source and a floor declaration
 /// can share a channel without ambiguity.
 unsafe fn handle(s: &mut CompState, sys: &SyscallTable, mt: u8, body: &[u8]) {
-    match mt {
-        MSG_RETENTION_FLOOR if body.len() >= 11 => {
-            let source = body[0];
-            let kpg = u16::from_le_bytes([body[1], body[2]]);
-            let floor = u64::from_le_bytes([
-                body[3], body[4], body[5], body[6], body[7], body[8], body[9], body[10],
-            ]);
+    match (mt, body) {
+        (MSG_RETENTION_FLOOR, [source, k0, k1, f0, f1, f2, f3, f4, f5, f6, f7, ..]) => {
             s.m_updates += 1;
-            if let Some((kpg_id, agg)) = apply(&mut s.table, source, kpg, floor) {
-                s.m_floors_emitted += 1;
-                let mut out = [0u8; 10];
-                out[0..2].copy_from_slice(&kpg_id.to_le_bytes());
-                out[2..10].copy_from_slice(&agg.to_le_bytes());
-                let _ = write_envelope(sys, s.out_chan, MSG_COMPACTION_FLOOR, &out);
+            let kpg_id = u16::from_le_bytes([*k0, *k1]);
+            let floor = u64::from_le_bytes([*f0, *f1, *f2, *f3, *f4, *f5, *f6, *f7]);
+            if !s.floors.declare(*source, kpg_id, floor) {
+                log(sys, b"[coor] floor not kept");
             }
         }
-        MSG_RETENTION_CLAIM if body.len() == GC_CLAIM_WIRE_LEN => {
-            if let Some(claim) = RetentionClaim::decode(body) {
-                if s.claims.observe_claim(&claim) {
-                    s.m_claims += 1;
-                    if !s.logged_claim {
-                        s.logged_claim = true;
-                        dev_log(sys, 3, b"[coor] claim".as_ptr(), 12);
-                    }
+        (MSG_RETENTION_CLAIM, _) => {
+            if RetentionClaim::decode(body).is_some_and(|c| s.claims.observe_claim(&c)) {
+                s.m_claims += 1;
+                if !s.logged_claim {
+                    s.logged_claim = true;
+                    log(sys, b"[coor] claim");
                 }
             }
         }
-        // The allocator's committed record is the ONLY thing that
-        // establishes the clamp. An uncommitted grant would let a
-        // leader authorize reclaiming history it had not durably
-        // reserved (`mvcc.rs`, durability before issuance).
-        MSG_TS_LEASE if body.len() == LEASE_WIRE_LEN => {
-            if let Some(lease) = TimestampLease::decode(body) {
-                s.claims.observe_high_water(lease.high_water());
-                if !s.logged_hw {
-                    s.logged_hw = true;
-                    dev_log(sys, 3, b"[coor] hw est".as_ptr(), 13);
+        // The committed decision: the one path that advances anything.
+        (MSG_GC_FLOOR_COMMITTED, _) => {
+            let Some(rec) = GcFloorRecord::decode(body) else {
+                return;
+            };
+            if let Some(floor) = s.claims.observe_committed_floor(&rec) {
+                s.m_commits += 1;
+                if !s.logged_commit {
+                    s.logged_commit = true;
+                    log(sys, b"[coor] committed");
                 }
-            }
-        }
-        // The committed decision. This is the one path that advances
-        // anything, and the floor it publishes downstream is the only
-        // floor a provider may reclaim behind.
-        MSG_GC_FLOOR_COMMITTED if body.len() == GC_FLOOR_WIRE_LEN => {
-            if let Some(rec) = GcFloorRecord::decode(body) {
-                if let Some(floor) = s.claims.observe_committed_floor(&rec) {
-                    s.m_commits += 1;
-                    if !s.logged_commit {
-                        s.logged_commit = true;
-                        dev_log(sys, 3, b"[coor] committed".as_ptr(), 16);
-                    }
-                    let mut out = [0u8; 10];
-                    out[0..2].copy_from_slice(&rec.kpg_id.to_le_bytes());
-                    out[2..10].copy_from_slice(&floor.to_le_bytes());
-                    let _ = write_envelope(sys, s.out_chan, MSG_COMPACTION_FLOOR, &out);
+                if !s.floors.commit(rec.kpg_id, floor) {
+                    log(sys, b"[coor] floor not kept");
                 }
             }
         }
@@ -322,65 +275,47 @@ unsafe fn handle(s: &mut CompState, sys: &SyscallTable, mt: u8, body: &[u8]) {
     }
 }
 
-/// Write one GC floor proposal on `gc_propose_out` — bare
-/// (`MSG_GC_FLOOR_PROPOSE`, the contract-test surface) or, with
-/// `propose_wrap`, wrapped for clustor's gateway as
-/// `MSG_CLIENT_PROPOSAL [conn_id:u16=0][LATTICE_RECORD_TAG]
-/// [MSG_GC_FLOOR_COMMITTED][record…]` so the committed entry demuxes
-/// at `lattice_apply_bridge.records_out` with exactly the envelope
-/// the worker and this module's committed input consume.
-unsafe fn write_gc_proposal(s: &mut CompState, sys: &SyscallTable, record: &[u8]) -> bool {
+fn log(sys: &SyscallTable, what: &[u8]) {
+    // SAFETY: `sys` is the runtime's table; the line is this module's.
+    unsafe { dev_log(sys, 3, what.as_ptr(), what.len()) };
+}
+
+/// Tell `durability` the next floor that moved or is due. One the channel
+/// refuses stays due.
+unsafe fn tell_floor(s: &mut CompState, sys: &SyscallTable, now_ms: u64) {
+    let Some((kpg_id, floor)) = s.floors.due(now_ms) else {
+        return;
+    };
+    let mut out = [0u8; 10];
+    out[0..2].copy_from_slice(&kpg_id.to_le_bytes());
+    out[2..10].copy_from_slice(&floor.to_le_bytes());
+    if write_envelope(sys, s.out_chan, MSG_COMPACTION_FLOOR, &out) {
+        s.floors.told(kpg_id, floor, now_ms);
+        s.m_floors_emitted += 1;
+    }
+}
+
+/// Write one GC floor proposal on `gc_propose_out`, bare or as a gateway
+/// proposal (`propose_wrap`). The wrapped record's type is the committed
+/// one: what the log hands back is what was proposed, byte for byte.
+unsafe fn write_gc_proposal(s: &CompState, sys: &SyscallTable, record: &[u8]) -> bool {
     if s.propose_wrap == 0 {
         return write_envelope(sys, s.gc_propose_out, MSG_GC_FLOOR_PROPOSE, record);
     }
-    let payload_len = 4 + record.len();
-    let total = 3 + payload_len;
-    let mut buf = [0u8; 3 + 4 + GC_FLOOR_WIRE_LEN];
-    if total > buf.len() {
-        return false;
-    }
-    buf[0] = MSG_CLIENT_PROPOSAL;
-    buf[1] = (payload_len & 0xFF) as u8;
-    buf[2] = ((payload_len >> 8) & 0xFF) as u8;
-    // conn_id u16 = 0: coordinator-originated, no client connection.
-    buf[3] = 0;
-    buf[4] = 0;
-    buf[5] = LATTICE_RECORD_TAG;
-    buf[6] = MSG_GC_FLOOR_COMMITTED;
-    buf[7..7 + record.len()].copy_from_slice(record);
-    (sys.channel_write)(s.gc_propose_out, buf.as_mut_ptr(), total) == total as i32
+    let mut buf = [0u8; RECORD_PROPOSAL_HDR + GC_FLOOR_WIRE_LEN];
+    s.gc_propose_out >= 0
+        && write_record_proposal(&mut buf, MSG_GC_FLOOR_COMMITTED, record)
+            .is_some_and(|n| (sys.channel_write)(s.gc_propose_out, buf.as_mut_ptr(), n) == n as i32)
 }
 
-/// Re-publish the locally configured operator claim, then try to
-/// propose a floor for every kpg we hold claims for.
-///
-/// The operator claim never expires (it is configuration, not a live
-/// holder) and is derived from the COMMITTED high water, so it moves
-/// only when the allocator's durable position moves.
+/// Restate the operator's claim, then try to propose a floor for every kpg
+/// we hold claims for.
 unsafe fn evaluate(s: &mut CompState, sys: &SyscallTable, now_ms: u64) {
-    if !s.claims.high_water_established {
-        return;
-    }
-    let operator_floor = s
-        .claims
-        .committed_high_water
-        .saturating_sub(u64::from(s.operator_retain_revisions));
-    let len = s.claims.len as usize;
-    let mut i = 0usize;
-    while i < len {
-        let kpg_id = s.claims.entries[i].kpg_id;
-        // The sequence advances once per evaluation so republishing the
-        // same configured floor is not rejected as non-monotone.
-        let claim = RetentionClaim {
-            kpg_id,
-            source: CLAIM_SOURCE_OPERATOR,
-            claim_id: u64::from(s.proposer_id),
-            floor_revision: operator_floor,
-            expiry_unix_ms: 0,
-            seq: (s.step_ctr / PROPOSE_INTERVAL_STEPS) as u32,
+    s.claims.claim_operator(s.operator_retain_revisions);
+    for i in 0..usize::from(s.claims.len) {
+        let Some(kpg_id) = s.claims.entries.get(i).map(|e| e.kpg_id) else {
+            return;
         };
-        let _ = s.claims.observe_claim(&claim);
-
         match s.claims.plan_propose(kpg_id, now_ms, s.proposer_id) {
             Ok(rec) => {
                 let mut buf = [0u8; GC_FLOOR_WIRE_LEN];
@@ -388,20 +323,15 @@ unsafe fn evaluate(s: &mut CompState, sys: &SyscallTable, now_ms: u64) {
                     s.m_proposals += 1;
                     if !s.logged_prop {
                         s.logged_prop = true;
-                        dev_log(sys, 3, b"[coor] proposed".as_ptr(), 15);
+                        log(sys, b"[coor] proposed");
                     }
                 } else {
-                    // The proposal never left; do not sit in
-                    // `AwaitingCommit` waiting for a confirmation that
-                    // can never arrive.
-                    s.claims.entries[i].awaiting_commit = false;
-                    s.claims.entries[i].proposed_floor = 0;
+                    s.claims.unpropose(kpg_id);
                 }
             }
             Err(FloorBlocked::NoAdvance { .. }) | Err(FloorBlocked::ProposalOutstanding) => {}
             Err(_) => s.m_blocked += 1,
         }
-        i += 1;
     }
 }
 
@@ -435,17 +365,17 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
         }
 
         s.step_ctr = s.step_ctr.wrapping_add(1);
-        if s.step_ctr.is_multiple_of(PROPOSE_INTERVAL_STEPS) {
-            let now_ms = dev_millis(sysr);
+        let now_ms = dev_millis(sysr);
+        tell_floor(s, sysr, now_ms);
+        if now_ms >= s.evaluate_at_ms {
+            s.evaluate_at_ms = now_ms.saturating_add(EVALUATE_MS);
             evaluate(s, sysr, now_ms);
         }
 
-        // Emit module-scope counters on the metrics port at a
-        // coarse cadence (no-op until wired). ids follow manifest order.
+        // Counters, at a coarse cadence. Ids follow manifest order.
         if s.step_ctr.is_multiple_of(5000) {
             telemetry::emit_counters(
                 sysr,
-                s.metrics_out,
                 &[
                     s.m_updates,
                     s.m_floors_emitted,

@@ -40,6 +40,7 @@ pub mod sql_exec;
 pub use sql_exec::relational;
 
 use relational::{LogicalType, Value};
+use sql_exec::sql_core::float_text;
 
 // ── Packet framing ────────────────────────────────────────────────────
 
@@ -545,8 +546,8 @@ pub fn render_value(ty: LogicalType, v: Value<'_>, out: &mut [u8]) -> Option<usi
         Value::SmallInt(x) => itoa(i64::from(x), out),
         Value::Int(x) => itoa(i64::from(x), out),
         Value::BigInt(x) => itoa(x, out),
-        Value::Float(x) => render_f64(f64::from(x), out),
-        Value::Double(x) => render_f64(x, out),
+        Value::Float(x) => render_float(f64::from(x), float_text::f32_text(x, out), out),
+        Value::Double(x) => render_float(x, float_text::f64_text(x, out), out),
         Value::Text(b) | Value::Bytes(b) => {
             if out.len() < b.len() {
                 return None;
@@ -605,42 +606,18 @@ fn render_decimal(unscaled: i128, scale: u8, out: &mut [u8]) -> Option<usize> {
     Some(at)
 }
 
-fn render_f64(x: f64, out: &mut [u8]) -> Option<usize> {
+/// A float as the shortest decimal that reads back as it: `text` is
+/// `None` for the values no decimal names.
+fn render_float(x: f64, text: Option<usize>, out: &mut [u8]) -> Option<usize> {
     if x.is_nan() {
-        return write_str(b"NaN", out);
+        write_str(b"NaN", out)
+    } else if x == f64::INFINITY {
+        write_str(b"inf", out)
+    } else if x == f64::NEG_INFINITY {
+        write_str(b"-inf", out)
+    } else {
+        text
     }
-    if x == f64::INFINITY {
-        return write_str(b"inf", out);
-    }
-    if x == f64::NEG_INFINITY {
-        return write_str(b"-inf", out);
-    }
-    let neg = x < 0.0;
-    let a = if neg { -x } else { x };
-    let int_part = a as u64;
-    let mut frac = a - int_part as f64;
-    let mut at = 0usize;
-    if neg {
-        *out.get_mut(0)? = b'-';
-        at = 1;
-    }
-    at += itoa(int_part as i64, out.get_mut(at..)?)?;
-    if frac == 0.0 {
-        return Some(at);
-    }
-    *out.get_mut(at)? = b'.';
-    at += 1;
-    for _ in 0..6 {
-        frac *= 10.0;
-        let d = frac as u64;
-        *out.get_mut(at)? = b'0' + (d % 10) as u8;
-        at += 1;
-        frac -= d as f64;
-        if frac == 0.0 {
-            break;
-        }
-    }
-    Some(at)
 }
 
 fn write_str(s: &[u8], out: &mut [u8]) -> Option<usize> {
@@ -681,6 +658,8 @@ pub fn error_number(code: u8) -> u16 {
         x::ERR_CORRUPT => 1194,        // ER_CRASHED_ON_USAGE
         x::ERR_STORE => 1053,          // ER_SERVER_SHUTDOWN
         x::ERR_TIMEOUT => 1969,        // ER_STATEMENT_TIMEOUT
+        x::ERR_SERIALIZATION => 1213,  // ER_LOCK_DEADLOCK
+        x::ERR_OUTCOME_UNKNOWN => 1180, // ER_ERROR_DURING_COMMIT
         _ => 1105,                     // ER_UNKNOWN_ERROR
     }
 }
@@ -705,6 +684,7 @@ pub fn sqlstate(code: u8) -> &'static [u8] {
         x::ERR_ARITY_MISMATCH => b"21S01",
         x::ERR_UNSUPPORTED => b"0A000",
         x::ERR_BUSY => b"08004",
+        x::ERR_SERIALIZATION => b"40001",
         x::ERR_TIMEOUT => b"70100", // ER_QUERY_INTERRUPTED
         _ => b"HY000",
     }

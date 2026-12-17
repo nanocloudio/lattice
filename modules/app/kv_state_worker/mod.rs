@@ -57,8 +57,19 @@
 //!
 //! ## Scope
 //!
-//! The same op coverage documented in `kv_store.rs`. Real Raft
-//! integration arrives via `lattice_apply_bridge` feeding `commands`.
+//! The same op coverage documented in `kv_store.rs`.
+//!
+//! ## Two command sources
+//!
+//! - `committed`: consensus's committed entries, in log order, judged by
+//!   clustor's `committed_core`. Every replicated write arrives here, and so
+//!   do the control records the state machine must consume at their log
+//!   position: the cluster clock, the commit-timestamp lease, the GC floor.
+//!   Every record is also forwarded on `records_out`. An entry leaves the
+//!   channel only once it is applied, and the applied position moves with it.
+//! - `commands`: what nothing has to order. Local reads in a replicated
+//!   graph; every command, and the clock and lease records, in a graph
+//!   without consensus.
 
 #![no_std]
 #![allow(
@@ -88,8 +99,28 @@ use fluxor_rt::*;
 #[path = "../../common/types.rs"]
 pub mod types;
 
+/// Lattice's own frames. `wire` is clustor's, under the name its shared
+/// files reach it by.
 #[path = "../../common/wire.rs"]
+pub mod lwire;
+
+// Clustor's shared sources, staged by `fluxor sync`: the committed stream
+// and the snapshot channel are read as clustor's own consumers read them.
+#[path = "../../../target/fluxor/clustor-common/chan_seam.rs"]
+pub mod chan_seam;
+#[path = "../../../target/fluxor/clustor-common/committed_core.rs"]
+pub mod committed_core;
+#[path = "../../../target/fluxor/clustor-common/replica_facade.rs"]
+pub mod replica_facade;
+#[allow(
+    unfulfilled_lint_expectations,
+    reason = "the committed stream's codec is clustor's file: its `type_complexity` expectation is for clustor's own clippy.toml"
+)]
+#[path = "../../../target/fluxor/clustor-common/wire.rs"]
 pub mod wire;
+#[path = "../../../target/fluxor/clustor-common/wire_channels.rs"]
+pub mod wire_channels;
+use committed_core::{Capture, CommittedCore, Install, Next};
 
 #[path = "../../common/kv_store.rs"]
 pub mod kv_store;
@@ -143,13 +174,15 @@ use fs_run_storage::FsRunStorage;
 use kv_store::disk_store::state_store::{
     KvStateStore, Progress, SnapshotChunk, SnapshotRequest, StoreError,
 };
-use kv_store::disk_store::{
-    DiskState, DiskStore, SNAP_FLAG_DISK_RESIDENT, SNAP_FORMAT_VERSION, SNAP_HDR_CLOCK_OFF,
-    SNAP_HDR_LEN, SNAP_MAGIC,
-};
+use kv_store::disk_store::{AppliedMeta, DiskState, DiskStore};
 use kv_store::{
-    DiskMaterializer, EventJournal, KvStore, Materializer, MAX_KEYS, MAX_KEY_LEN,
-    SNAPSHOT_FLAG_SPAN_MORE,
+    DiskMaterializer, EventJournal, ImageEncoder, ImageInstaller, KvStore, Materializer, MAX_KEYS,
+};
+use lwire::{
+    MSG_APP_APPLIED_POS, MSG_GC_FLOOR_COMMITTED, MSG_KV_APPLIED, MSG_KV_COMMAND, MSG_KV_WORKING,
+    MSG_LEASE_TICK, MSG_PLACEMENT_EPOCH_EVENT, MSG_RETENTION_CLAIM, MSG_TS_LEASE_GRANT,
+    MSG_TS_LEASE_REQUEST, MSG_TTL_CLOCK_RESUME, MSG_TTL_REGISTER, MSG_WATCH_EVENT,
+    TS_LEASE_GRANT_WIRE_LEN,
 };
 use types::{
     KV_OP_APPEND, KV_OP_CAS, KV_OP_DECR, KV_OP_DELETE, KV_OP_DELETE_META, KV_OP_EXISTS,
@@ -160,14 +193,13 @@ use types::{
 };
 use types::{KV_OP_COMPACT, KV_OP_ETCD_TXN, KV_OP_LEASE_REVOKE, KV_RESULT_ETCD_TXN};
 use wire::{
-    APP_SNAPSHOT_HDR, MSG_APP_APPLIED_POS, MSG_APP_SNAPSHOT_CHUNK, MSG_APP_SNAPSHOT_DURABLE,
-    MSG_APP_SNAPSHOT_EXPORT_CHUNK, MSG_APP_SNAPSHOT_EXPORT_REQUEST, MSG_APP_SNAPSHOT_INSTALLED,
-    MSG_APP_SNAPSHOT_REQUEST, MSG_APP_SNAPSHOT_RESET, MSG_APP_SNAPSHOT_SPAN_REQUEST,
-    MSG_GC_FLOOR_COMMITTED, MSG_KV_APPLIED, MSG_KV_COMMAND, MSG_KV_WORKING, MSG_LEASE_TICK,
-    MSG_PLACEMENT_EPOCH_EVENT, MSG_RETENTION_CLAIM, MSG_TS_LEASE_GRANT, MSG_TS_LEASE_REQUEST,
-    MSG_TTL_CLOCK_RESUME, MSG_TTL_REGISTER, MSG_WATCH_EVENT, TS_LEASE_GRANT_WIRE_LEN,
-    XFER_CHUNK_BODY,
+    APP_SNAPSHOT_CHUNK_BODY, APP_SNAPSHOT_FRAME_MAX, MSG_APP_SNAPSHOT_CHUNK,
+    MSG_APP_SNAPSHOT_INSTALLED, MSG_APP_SNAPSHOT_RESET, PARTITIONED_HDR, XFER_CHUNK_BODY,
 };
+
+#[path = "../../common/mvcc.rs"]
+pub mod mvcc;
+use mvcc::{TimestampLease, LEASE_WIRE_LEN, MSG_TS_LEASE};
 
 #[path = "../../common/compaction_floor.rs"]
 pub mod compaction_floor;
@@ -188,11 +220,12 @@ const HELD_FRAME_MAX: usize = 1024;
 // ── MVCC commit-timestamp assignment ────────────────────
 
 /// Does this op consume one commit timestamp from the worker lease?
-/// The mutating command set, minus the cross-range transaction ops:
-/// resolve stamps its versions from the transaction's own commit
-/// timestamp (carried in the resolve record), and prepare/record write
-/// only staged intents / txn records, which are not user-visible
-/// versions. One timestamp per COMMAND — a multi-key MSET or a TXN's
+/// Every op that writes user-visible versions, and a cross-range
+/// transaction's two: a prepare's is the lowest its transaction may commit
+/// at, and a resolve's bounds an intent no prepare here bounded (its
+/// versions otherwise carry the transaction's own timestamp); and a step of
+/// a range move, whose last at the source is above all it ever stamped. A
+/// record write makes no version. One timestamp per COMMAND — a multi-key MSET or a TXN's
 /// sub-writes share it. FLUSH is included: it deletes every key as
 /// versioned tombstones, so it produces user-visible versions and
 /// consumes a timestamp like any multi-key mutation.
@@ -214,6 +247,12 @@ const fn op_consumes_timestamp(op: u8) -> bool {
             | KV_OP_TXN
             | KV_OP_FLUSH
             | KV_OP_IDEMPOTENT
+            | KV_OP_ETCD_TXN
+            | KV_OP_DELETE_META
+            | KV_OP_LEASE_REVOKE
+            | KV_OP_TXN_PREPARE
+            | KV_OP_TXN_RESOLVE
+            | types::KV_OP_SPAN_GATE
     )
 }
 
@@ -243,15 +282,6 @@ const DISK_PHASE_QUARANTINED: u8 = 2;
 /// `recover()` failing hard still quarantines immediately, because
 /// there the fault means the on-disk state did not validate.
 const DISK_HARD_FAULT_BUDGET: u32 = 64;
-
-/// Run count at which the SERVING phase arms a space-driven background
-/// merge (same merge a full run set forces, same floor — pure run-count
-/// hygiene). Bounds the READ side: a version scan walks every run's
-/// blocks in one step, so per-scan cost scales with run count and an
-/// unmerged store eventually crosses the module step deadline (measured
-/// on the pi5 rig: terminated worker, "storage unavailable"). Three
-/// keeps steady-state scans at one-or-two runs plus the memtable.
-const RUN_MERGE_THRESHOLD: usize = 3;
 
 /// Consecutive steps an exclusion fence may hold off the write path
 /// **without any storage progress** before the worker force-releases it.
@@ -333,17 +363,10 @@ fluxor_rt::define_params! {
     // claim — the oldest revision it still needs retained.
     //
     // 0 = `pin` (DEFAULT): claim revision 0, i.e. "retain everything".
-    //     GC then never advances for this range. This is the correct
-    //     default until the substrate can tell us which application
-    //     snapshot is DURABLE: WAL replay after a restart re-runs the
-    //     committed stream from the newest durable snapshot and the
-    //     disk provider serves those replayed commands as-of reads
-    //     (see `kv_store::DiskMaterializer`), so a floor above the
-    //     replay start would make replay itself read `Compacted`. Over-
-    //     retention costs disk; under-retention costs recovery.
-    // 1 = `snapshot`: claim the engine revision at the last snapshot
-    //     this worker exported. Tighter, and safe only in a composition
-    //     where an exported snapshot is known to be retained.
+    //     GC then never advances for this range.
+    // 1 = `snapshot`: claim the revision the published manifest stands at
+    //     (the memory store: its current one). A restart applies the log
+    //     from there, so nothing this worker does reads below it.
     3, gc_claim_mode, u8, 0, enum { pin=0, snapshot=1 }
         => |s, d, len| { s.gc_claim_mode = p_u8(d, len, 0, 0); };
 
@@ -372,7 +395,7 @@ fluxor_rt::define_params! {
     // ordering its commands come through: 0 = a bare `MSG_KV_COMMAND`
     // (a single-node graph wires `sweep_out` to `commands`); 1 = a
     // `MSG_CLIENT_PROPOSAL` record for consensus, which commits it back
-    // through `lattice_apply_bridge`.
+    // on `committed`.
     7, sweep_wrap, u8, 0, enum { command=0, proposal=1 }
         => |s, d, len| { s.sweep_wrap = p_u8(d, len, 0, 0); };
 
@@ -578,19 +601,47 @@ const GC_CLAIM_TTL_MS: u64 = 30_000;
 const GC_CLAIM_MODE_PIN: u8 = 0;
 const GC_CLAIM_MODE_SNAPSHOT: u8 = 1;
 
-/// Max body bytes per emitted snapshot chunk. Matches clustor's
-/// `durability::MAX_CHUNK_BODY` so a chunk always fits the
-/// engine's staging buffer.
-const SNAPSHOT_CHUNK_MAX: usize = 4096;
+/// Snapshot-control frames one step takes at most.
+const SNAPSHOT_FRAMES_PER_STEP: usize = 8;
+/// Image frames one step sends at most (the channel's room bounds it
+/// sooner).
+const CAPTURE_FRAMES_PER_STEP: usize = 8;
+/// Merged records one step of a disk copy visits.
+const CAPTURE_STEP_RECORDS: u32 = 64;
+/// How long a copy may go without the channel taking a byte before it is
+/// abandoned: what it holds (compaction on disk, every write in memory)
+/// must not outlive the peer it was for.
+const CAPTURE_IDLE_MS: u64 = 30_000;
+const CAPTURE_IDLE_MEMORY_MS: u64 = 5_000;
+/// Steps between two asks for how far the committed GC floor may be
+/// enforced here, while something holds it back.
+const FLOOR_ASK_STEPS: u64 = 1000;
+
+/// A copy of the state on its way out on `snapshot_export`.
+#[derive(Clone, Copy)]
+struct CaptureJob {
+    what: Capture,
+    /// The copy is being read: it is as of `(term, index)`.
+    begun: bool,
+    /// The store has produced its last byte.
+    ended: bool,
+    term: u64,
+    index: u64,
+    /// `capture_buf[pos..len]` waits for the channel, at stream offset
+    /// `offset`.
+    offset: u64,
+    len: usize,
+    pos: usize,
+    since_ms: u64,
+}
 
 #[repr(C)]
 struct WorkerState {
     syscalls: *const SyscallTable,
 
     commands_in: i32,
-    read_permit_in: i32,
-    durability_in: i32,
-    lease_revoke_in: i32,
+    /// Consensus's committed entries (index 1); -1 without consensus.
+    committed_in: i32,
     expire_in: i32,
     epoch_events_in: i32,
     snapshot_import_in: i32,
@@ -598,7 +649,6 @@ struct WorkerState {
     mutations_out: i32,
     compaction_floor_out: i32,
     snapshot_export_out: i32,
-    metrics_out: i32,
     expiry_out: i32,
     /// Install-complete ack (index 7); -1 unless wired.
     install_ack_out: i32,
@@ -611,6 +661,9 @@ struct WorkerState {
     /// Writes a replicated store provider proposes (index 9); -1 unless
     /// wired.
     prov_out: i32,
+    /// Committed control records, forwarded in log order (index 10); -1
+    /// unless wired.
+    records_out: i32,
     /// Params `replica_id`, `group_epoch`, `group_quorum`, `group_durable`.
     replica_id: u16,
     group_epoch: u32,
@@ -683,15 +736,6 @@ struct WorkerState {
     /// Disk provider: engine revision mirror (seeded from
     /// `DiskState::highest_revision` after recover/install).
     disk_revision: u64,
-    /// Disk provider: recovered high-water revision. During WAL
-    /// replay the engine re-runs every committed command in full but
-    /// the provider suppresses physical writes already reflected in
-    /// the recovered materialization and serves reads as-of the
-    /// replay position — see `kv_store::DiskMaterializer` (replay
-    /// idempotence). NOTE the engine revision counter is
-    /// reset to 0 before replay so the re-run recomputes it
-    /// deterministically over the command stream.
-    disk_replay_floor: u64,
     /// Disk provider: advisory flush request from the last apply;
     /// serviced by `disk_maintenance` at a step boundary.
     disk_flush_wanted: bool,
@@ -702,12 +746,10 @@ struct WorkerState {
     /// failure) regardless of the watermark, because a run file is
     /// already open.
     disk_flush_active: bool,
-    /// Disk provider: a snapshot capture is owed once the flush now
-    /// wanted publishes. A capture request that found the manifest
-    /// behind the applied position asked for that flush rather than
-    /// answering with a stale (or no) position — see
-    /// `drain_snapshot_ctl`.
-    disk_capture_after_flush: bool,
+    /// A capture request the disk store answers with a marker, once its
+    /// manifest stands at `marker_at` or past it.
+    marker_wanted: Option<u32>,
+    marker_at: u64,
     /// The FS answer at the last refusal `log_disk_answer` reported
     /// (telemetry `qe=`).
     disk_quarantine_answer: i32,
@@ -773,17 +815,6 @@ struct WorkerState {
     gc_floor_commits: u64,
     /// Retention claims published (manifest id 16).
     gc_claims_published: u64,
-    /// Engine revision certified DURABLE by the last acknowledged snapshot
-    /// — the tighter active-read claim under `gc_claim_mode = snapshot`.
-    /// Advanced only on `MSG_APP_SNAPSHOT_DURABLE`, never on local export.
-    gc_snapshot_revision: u64,
-    /// The raft index a complete-but-not-yet-acknowledged export labeled,
-    /// and the engine revision it represents. Promoted into
-    /// `gc_snapshot_revision` when a durable ack at or past this index
-    /// arrives; a superseding export overwrites the pair. Zero index means
-    /// nothing awaits acknowledgement.
-    gc_snapshot_pending_index: u64,
-    gc_snapshot_pending_revision: u64,
     gc_claim_seq: u32,
     gc_claim_mode: u8,
     gc_claim_kpg: u16,
@@ -805,11 +836,18 @@ struct WorkerState {
     ts_request_step: u64,
     /// Free-running step counter (drives the retry cadence).
     step_ctr_ts: u64,
-    /// The range's commit-timestamp frontier: highest
-    /// commit timestamp bound to any applied write, monotone by
-    /// construction with in-band lease assignment. Reported on every
-    /// `MSG_KV_APPLIED` head; derived from the log, never persisted.
+    /// The highest commit timestamp bound to any applied write. Every
+    /// later write is stamped above it ([`next_timestamp`]), except a
+    /// staged one, whose transaction's floor says how far below it may be
+    /// ([`closed_timestamp`]). Derived from the log, and part of what a
+    /// manifest or an image says of it.
     ts_frontier: u64,
+    /// The lowest of those floors (`kv_store::txn_floor`), as last read:
+    /// 0 is not read since it may have changed.
+    txn_floor: u64,
+    /// The revision a paused version scan answers as of, and the timestamp
+    /// closed at it.
+    scan_closed: (u64, u64),
     /// Write commands stamped with a real timestamp (manifest id 20).
     m_ts_stamped: u64,
     /// Write commands applied with no timestamp available — lease
@@ -862,13 +900,22 @@ struct WorkerState {
     /// zeroed form is a valid empty state.
     disk_state: DiskState,
 
-    /// The raft position whose effects are fully folded into `store`,
-    /// as published in-band by `lattice_apply_bridge`. Snapshot bodies
-    /// are labelled with this — see `wire::MSG_APP_SNAPSHOT_BODY`.
-    /// Zero means "nothing replicated applied yet", in which case no
-    /// snapshot body is offered.
+    /// The committed stream's cursor and any snapshot install under way.
+    core: CommittedCore<1>,
+    /// Which command source the next drain tries first: they alternate, so
+    /// neither a stream of local reads nor a replay starves the other.
+    prefer_committed: bool,
+    /// The raft position whose effects are fully folded into `store`
+    /// ([`stand_at`] moves it). Snapshot images are labelled with it. Zero:
+    /// nothing replicated has applied yet.
     applied_term: u64,
     applied_index: u64,
+    /// Committed entries applied; control records among them; entries of
+    /// another application; entries the stream broke its order on.
+    m_committed: u64,
+    m_records: u64,
+    m_foreign: u64,
+    m_commit_faults: u64,
     /// Origin entries the log committed that this store skipped as stale
     /// or out of order (telemetry; `Duplicate` re-offers are not counted).
     m_origin_skipped: u64,
@@ -897,69 +944,46 @@ struct WorkerState {
     /// went backwards would validate a stale mapping.
     catalog_generation: u64,
 
-    /// Inbound snapshot chunk accumulator, plus whether an install is
-    /// in progress. `importing` is set by RESET and cleared on `done`
-    /// or on any gap/overflow.
+    /// An image is being installed, from `import_index` on: nothing is
+    /// served. `import_off` bytes of it are in the store, and
+    /// `import_buf[..import_len]` is the chunk the store has not taken yet
+    /// (`import_pending`), the image's last when `import_last`.
     importing: bool,
+    import_pending: bool,
+    import_last: bool,
+    import_index: u64,
+    import_off: u64,
     import_len: usize,
-    /// A PORTABLE install (another replica's export) streams chunk by
-    /// chunk into the disk store's REPLACE install rather than
-    /// accumulating in `import_buf`, which then holds only a chunk the
-    /// store has not taken yet (`import_pend_len` bytes at
-    /// `import_pend_off`, the last when `import_pend_done`).
-    import_stream: bool,
+    /// An image failed and took the state with it: nothing is served, and
+    /// no image below this index will do (0: none is needed).
+    need_image: u64,
+    /// The index an install acknowledgement is owed for (0: none).
+    ack_owed: u64,
     /// Each input's envelope reading (`common/envelope.rs`).
     commands_inbox: Inbox,
+    committed_inbox: Inbox,
     expire_inbox: Inbox,
-    durability_inbox: Inbox,
     epoch_events_inbox: Inbox,
-    snapshot_import_inbox: Inbox,
-    /// An install at or below the applied position (nonzero: its index):
-    /// the store already holds that state and the entries after it, so
-    /// the stream is read and dropped, and acknowledged at its end.
-    import_covered: u64,
-    import_pend_len: usize,
-    import_pend_off: u64,
-    import_pend_done: bool,
-    /// The store revision the last applied-position marker left: where a
-    /// log entry's writes end. An export is read as of it, and begins only
-    /// while nothing past that marker is applied.
-    rev_at_applied: u64,
-    /// A portable export for another replica (`MSG_APP_SNAPSHOT_EXPORT_
-    /// REQUEST`), streamed a step at a time: `xfer_buf[xfer_pos..
-    /// xfer_len]` is what the store produced and the channel has not taken
-    /// yet; `xfer_off` the stream offset of `xfer_pos`.
-    xfer_active: bool,
-    xfer_begun: bool,
-    xfer_done: bool,
-    xfer_id: u32,
-    xfer_term: u64,
-    xfer_index: u64,
-    xfer_off: u64,
-    xfer_len: usize,
-    xfer_pos: usize,
-    xfer_since_ms: u64,
-    /// A span copy for an elastic split (`MSG_APP_SNAPSHOT_SPAN_REQUEST`),
-    /// streamed a batch at a time: a RESET, then one span body per batch
-    /// until the one without `SNAPSHOT_FLAG_SPAN_MORE`.
-    /// `span_buf[..span_len]` is the batch in flight (`span_len == 0`:
-    /// none yet), `span_sent` bytes of it taken by the channel; the next
-    /// batch starts at `span_cursor` and the span ends before `span_end`.
-    span_active: bool,
-    span_reset_sent: bool,
-    span_more: bool,
-    span_len: usize,
-    span_sent: usize,
-    span_since_ms: u64,
-    span_cursor_len: usize,
-    span_end_len: usize,
-    /// The span install under way has taken a batch with more to follow:
-    /// the next batch's body is merged into the store, not a replacement.
-    import_span_merge: bool,
+    /// The copy under way, and one of each kind asked for meanwhile.
+    capture: Option<CaptureJob>,
+    local_wanted: Option<u32>,
+    portable_wanted: Option<u32>,
+    /// The memory store's cursors over an image going out and coming in.
+    image_encoder: ImageEncoder,
+    image_installer: ImageInstaller,
+    /// The timestamp allocator's last committed reservation, and whether it
+    /// and the GC floor are owed to `records_out`: their own records are
+    /// not replayed to a worker that resumed past them.
+    ts_alloc: [u8; LEASE_WIRE_LEN],
+    ts_alloc_owed: bool,
+    gc_floor_owed: bool,
+    /// The step the enforceable floor was last asked for, and what for.
+    floor_asked_step: u64,
+    floor_asked: u64,
     m_xfer_exports: u64,
     m_xfer_installs: u64,
 
-    // Telemetry. Monotonic counters emitted on `metrics_out` at
+    // Telemetry. Monotonic counters emitted on the telemetry ring at
     // a coarse step cadence; ids follow the manifest `[observability]
     // metrics` order (0=applied, 1=reads, 2=snapshot_chunks).
     m_applied: u64,
@@ -971,23 +995,21 @@ struct WorkerState {
     /// is the accounted capacity denial that makes the refusal visible
     /// (durability's side sees only a capture timeout).
     m_snapshot_refusals: u64,
-    snap_refusal_logged: bool,
     step_ctr: u64,
 
-    import_buf: [u8; SNAPSHOT_BODY_MAX],
-    xfer_buf: [u8; SNAPSHOT_BODY_MAX],
-    span_buf: [u8; SNAPSHOT_BODY_MAX],
-    span_cursor: [u8; MAX_KEY_LEN],
-    span_end: [u8; SPAN_BOUND_MAX],
+    import_buf: [u8; APP_SNAPSHOT_CHUNK_BODY],
+    capture_buf: [u8; kv_store::IMAGE_STEP_MIN],
 
     held_frame: [u8; HELD_FRAME_MAX],
 
     scratch: [u8; SCRATCH_BUF_SIZE],
-    /// A reply `responses` had no room for (`reply_stash_len` bytes):
-    /// written before anything else, and no command is taken while it
-    /// waits — a command applied must not lose its answer, and answers
-    /// keep their order.
-    reply_stash: [u8; SCRATCH_BUF_SIZE],
+    /// Answers `responses` had no room for, or that wait for the command
+    /// log ([`close_batch`]): whole envelopes, in order,
+    /// `reply_stash[reply_stash_at..reply_stash_len]`. Written before
+    /// anything else: a command applied must not lose its answer, and
+    /// answers keep their order.
+    reply_stash: [u8; REPLY_STASH_BYTES],
+    reply_stash_at: usize,
     reply_stash_len: usize,
     /// The disk provider's watch-event journal for the command in flight
     /// (the memory provider keeps its own, `store.events`).
@@ -1038,8 +1060,12 @@ struct WorkerState {
     clog_phase: u8,
     clog: command_log::CommandLog,
     clog_replay: command_log::Replay,
-    /// The durable revision the log was last reclaimed at.
+    /// The index the runs held at boot: what replay passes over.
+    clog_durable: u64,
+    /// The durable index the log holds no file below, and whether a
+    /// refused reclaim has been said.
     clog_reclaimed: u64,
+    clog_reclaim_said: bool,
     clog_appends: u64,
     /// `history_revisions` param, and the revision last compacted to.
     history_revisions: u32,
@@ -1067,21 +1093,23 @@ struct WorkerState {
     scope_revision: u64,
     scope_catalog: u64,
     scope_lease_next: u64,
+    scope_ts_frontier: u64,
     scope_stamped: u64,
     scope_unstamped: u64,
-    /// A channel command applied whose command-log record is pending: its
-    /// reply waits in `reply_stash` and its frame at the channel's head
-    /// until the log settles ([`finish_logged_command`]); then its
-    /// mutations are published (`clog_hold_publish`), the reply sent and
-    /// the frame taken.
-    clog_hold: bool,
-    clog_hold_publish: bool,
-    clog_hold_op: u8,
-    clog_hold_result: u8,
-    clog_hold_kpg: u16,
-    clog_hold_revision: u64,
-    clog_hold_answer_at: usize,
-    clog_hold_answer_len: usize,
+    /// Commands of the `commands` channel have been applied whose log
+    /// records are not yet durable: their answers and events (and those of
+    /// every command after them) wait in `reply_stash` and `ev_out` for one
+    /// sync of the log ([`close_batch`]).
+    batch_open: bool,
+    /// The op being applied is a channel command: its record may wait for
+    /// the batch's sync.
+    batching: bool,
+    /// Who the router is told is still being worked on while it waits.
+    batch_kpg: u16,
+    batch_corr: u64,
+    /// The command under way is to be refused with this result, not asked
+    /// again, once it has been undone ([`scope_end`]); 0 for none.
+    scope_refused: u8,
     /// Commands undone and asked again because the device made them wait,
     /// and maintenance actions that waited on the device (each asked again
     /// where it stood).
@@ -1109,7 +1137,12 @@ struct WorkerState {
     m_ev_second: u64,
 
     /// One `MSG_WATCH_EVENT` envelope as the journal frames it.
-    event_buf: [u8; 3 + wire::WATCH_EVENT_MAX],
+    event_buf: [u8; 3 + lwire::WATCH_EVENT_MAX],
+    /// Watch events `mutations_out` had no room for: whole envelopes,
+    /// `ev_out[ev_out_at..ev_out_len]`.
+    ev_out: [u8; EVENTS_OUT_BYTES],
+    ev_out_at: usize,
+    ev_out_len: usize,
 
     /// The store contracts this worker serves (`kv_state_worker_store`).
     #[cfg(feature = "store_provider")]
@@ -1120,47 +1153,55 @@ impl WorkerState {
     fn init(&mut self, syscalls: *const SyscallTable) {
         self.syscalls = syscalls;
         self.commands_in = -1;
-        self.read_permit_in = -1;
-        self.durability_in = -1;
-        self.lease_revoke_in = -1;
+        self.committed_in = -1;
+        self.records_out = -1;
+        self.core = CommittedCore::new();
+        self.prefer_committed = false;
+        self.m_committed = 0;
+        self.m_records = 0;
+        self.m_foreign = 0;
+        self.m_commit_faults = 0;
         self.expire_in = -1;
         self.epoch_events_in = -1;
         self.snapshot_import_in = -1;
         self.responses_out = -1;
         self.mutations_out = -1;
+        self.ev_out_at = 0;
+        self.ev_out_len = 0;
         self.compaction_floor_out = -1;
         self.snapshot_export_out = -1;
-        self.metrics_out = -1;
         self.expiry_out = -1;
         self.install_ack_out = -1;
-        self.import_stream = false;
-        self.import_covered = 0;
+        self.import_pending = false;
+        self.import_last = false;
+        self.import_index = 0;
+        self.import_off = 0;
+        self.need_image = 0;
+        self.ack_owed = 0;
+        self.capture = None;
+        self.local_wanted = None;
+        self.portable_wanted = None;
+        self.marker_wanted = None;
+        self.marker_at = 0;
+        self.image_encoder = ImageEncoder::new();
+        self.image_installer = ImageInstaller::new();
+        self.ts_alloc = [0; LEASE_WIRE_LEN];
+        self.ts_alloc_owed = false;
+        self.gc_floor_owed = false;
+        self.floor_asked_step = 0;
+        self.floor_asked = 0;
         self.commands_inbox = Inbox::new();
         self.expire_inbox = Inbox::new();
-        self.durability_inbox = Inbox::new();
+        self.committed_inbox = Inbox::new();
         self.epoch_events_inbox = Inbox::new();
-        self.snapshot_import_inbox = Inbox::new();
-        self.import_pend_len = 0;
-        self.import_pend_off = 0;
-        self.import_pend_done = false;
-        self.rev_at_applied = 0;
-        self.xfer_active = false;
-        self.xfer_begun = false;
-        self.xfer_done = false;
-        self.xfer_len = 0;
-        self.xfer_pos = 0;
-        self.span_active = false;
-        self.span_reset_sent = false;
-        self.span_more = false;
-        self.span_len = 0;
-        self.span_sent = 0;
-        self.span_cursor_len = 0;
-        self.span_end_len = 0;
-        self.import_span_merge = false;
         self.m_xfer_exports = 0;
         self.m_xfer_installs = 0;
         self.sweep_out = -1;
+        self.reply_stash_at = 0;
         self.reply_stash_len = 0;
+        self.batch_open = false;
+        self.batching = false;
+        self.scope_refused = 0;
         self.sweep_wrap = 0;
         self.sweep_grace_ms = 300_000;
         self.prov_out = -1;
@@ -1200,7 +1241,6 @@ impl WorkerState {
         self.m_reads = 0;
         self.m_snapshot_chunks = 0;
         self.m_snapshot_refusals = 0;
-        self.snap_refusal_logged = false;
         self.step_ctr = 0;
         self.state_store = STATE_STORE_MEMORY;
         self.root_path = 0;
@@ -1208,10 +1248,8 @@ impl WorkerState {
         self.partition_id = 0;
         self.disk_phase = DISK_PHASE_RECOVERING;
         self.disk_revision = 0;
-        self.disk_replay_floor = 0;
         self.disk_flush_wanted = false;
         self.disk_flush_active = false;
-        self.disk_capture_after_flush = false;
         self.disk_quarantine_answer = 0;
         self.disk_quarantine_fault = 0;
         self.m_cap_req = 0;
@@ -1234,9 +1272,6 @@ impl WorkerState {
         self.gc_committed_floor = 0;
         self.gc_floor_commits = 0;
         self.gc_claims_published = 0;
-        self.gc_snapshot_revision = 0;
-        self.gc_snapshot_pending_index = 0;
-        self.gc_snapshot_pending_revision = 0;
         self.gc_claim_seq = 0;
         self.gc_claim_mode = GC_CLAIM_MODE_PIN;
         self.gc_claim_kpg = 0;
@@ -1258,6 +1293,8 @@ impl WorkerState {
         self.ts_request_step = 0;
         self.step_ctr_ts = 0;
         self.ts_frontier = 0;
+        self.txn_floor = 0;
+        self.scan_closed = (0, 0);
         self.m_ts_stamped = 0;
         self.m_ts_unstamped = 0;
         self.store.init();
@@ -1280,17 +1317,23 @@ fn store_serving(worker: &WorkerState) -> bool {
         // queued so backpressure propagates upstream.
         return false;
     }
-    if worker.importing {
-        // A snapshot install (boot restore or leader catch-up) is mid-
-        // stream: the ctl channel drains ONE frame per step, so the
-        // WAL-tail commands that follow the snapshot may already be
-        // queued here. Hold them (backpressure) until the install
-        // completes — applying a tail command before the adoption
-        // re-seeds the revision clock would materialize it below the
-        // store's high-water.
+    if worker.importing || worker.need_image != 0 || worker.core.holding(worker.partition_id) {
+        // An image is replacing the state, or one failed and took it: what
+        // the store holds is no position of the log.
+        return false;
+    }
+    if copying_memory(worker) {
+        // The memory store's image is read from the store as it stands, so
+        // it stands still until the last byte is out.
         return false;
     }
     true
+}
+
+/// Whether the memory store is being copied out (the disk store's copy is
+/// read as of a revision, and writes go on).
+fn copying_memory(worker: &WorkerState) -> bool {
+    worker.state_store != STATE_STORE_DISK && worker.capture.is_some_and(|c| c.begun)
 }
 
 // ── The command log (`common/command_log.rs`) ─────────────────────────
@@ -1325,6 +1368,7 @@ const fn op_only_reads(op: u8) -> bool {
             | types::KV_OP_LEASE_KEYS
             | types::KV_OP_HASH_KV
             | types::KV_OP_GET_CHUNK
+            | types::KV_OP_SPAN_READ
     )
 }
 
@@ -1347,13 +1391,11 @@ unsafe fn drive_command_log(worker: &mut WorkerState) {
     }
     match worker.clog_phase {
         CLOG_OFF => {
-            let high = worker.disk_state.highest_revision;
-            match worker.clog.recover(&mut worker.fs_storage, high) {
-                Ok(start) => {
-                    // No log: the runs are the whole store (a new one, or
-                    // one every op of which a flush holds).
-                    worker.disk_revision = start.unwrap_or(high);
-                    worker.clog_replay = command_log::Replay::new();
+            let durable = worker.disk_state.durable.index;
+            match worker.clog.recover(&mut worker.fs_storage, durable) {
+                Ok(at) => {
+                    worker.clog_durable = durable;
+                    worker.clog_replay = at;
                     worker.clog_phase = CLOG_REPLAYING;
                 }
                 // The device deferred the listing or a header read: asked
@@ -1395,12 +1437,14 @@ unsafe fn drive_command_log(worker: &mut WorkerState) {
                     worker.disk_io_waits = worker.disk_io_waits.wrapping_add(1);
                     return;
                 }
-                let rec = match next {
+                let (index, rec) = match next {
+                    // The runs hold it.
+                    Ok(Some((index, _))) if index <= worker.clog_durable => continue,
                     Ok(Some(r)) => r,
                     Ok(None) => {
                         worker.clog.replayed(&worker.clog_replay);
                         worker.clog_phase = CLOG_LIVE;
-                        worker.clog_reclaimed = worker.disk_state.durable_highest_revision;
+                        logged_through(worker, worker.clog.last_index());
                         let mut buf = [0u8; 80];
                         let mut n = write_prefix(&mut buf, 0, b"[kvw] command log replayed n=");
                         n = write_dec(&mut buf, n, worker.clog_replayed);
@@ -1442,6 +1486,7 @@ unsafe fn drive_command_log(worker: &mut WorkerState) {
                     return;
                 }
                 worker.clog_replayed = worker.clog_replayed.wrapping_add(1);
+                logged_through(worker, index);
             }
         }
         _ => {
@@ -1453,14 +1498,32 @@ unsafe fn drive_command_log(worker: &mut WorkerState) {
                 return;
             }
             retain_history(worker);
-            let durable = worker.disk_state.durable_highest_revision;
-            if durable > worker.clog_reclaimed
-                && worker.clog.reclaim(&mut worker.fs_storage, durable).is_ok()
-            {
-                worker.clog_reclaimed = durable;
+            if worker.clog.wants_flush() && worker.disk_state.flush_due() {
+                worker.disk_flush_wanted = true;
+            }
+            // One file a step, behind every published flush. A refusal
+            // costs room, never a record: it is asked again.
+            let durable = worker.disk_state.durable.index;
+            if durable > worker.clog_reclaimed {
+                match worker.clog.reclaim(&mut worker.fs_storage, durable) {
+                    Ok(true) => worker.clog_reclaimed = durable,
+                    Ok(false) => {}
+                    Err(_) if worker.clog_reclaim_said => {}
+                    Err(_) => {
+                        worker.clog_reclaim_said = true;
+                        log_disk_answer(worker, b"[kvw] command log reclaim refused answer=");
+                    }
+                }
             }
         }
     }
+}
+
+/// The store holds every record of the command log through `index`: the
+/// position the next flush's manifest states, and replay resumes after.
+fn logged_through(worker: &mut WorkerState, index: u64) {
+    worker.applied_index = index;
+    stamp_applied(worker);
 }
 
 /// Keep `history_revisions` of history: a Compact through the worker's own
@@ -1543,6 +1606,12 @@ unsafe fn admit(worker: &mut WorkerState, op: u8, body: &[u8]) -> bool {
     if s.apply_excluded() {
         return false;
     }
+    if refuses_when_full(worker) {
+        // What has room is applied; what has none is refused, rather than
+        // hold every command behind it until the device has room.
+        return true;
+    }
+    let s = &worker.disk_state;
     let full = kv_store::disk_store::MEMTABLE_MAX_ENTRIES;
     let room = full.saturating_sub(s.mem_count as usize);
     match write_bound(op, body).filter(|b| *b <= full) {
@@ -1552,6 +1621,23 @@ unsafe fn admit(worker: &mut WorkerState, op: u8, body: &[u8]) -> bool {
             false
         }
         None => !s.flush_active(),
+    }
+}
+
+/// Take the next command or committed entry, the two sources in turn while
+/// both have one.
+unsafe fn drain_next(worker: &mut WorkerState) -> bool {
+    // An open batch holds its events until its sync; any other must be out
+    // before the store changes again.
+    if !(worker.batch_open || flush_events(worker)) {
+        return false;
+    }
+    let first = worker.prefer_committed;
+    worker.prefer_committed = !first;
+    if first {
+        drain_committed(worker) || drain_commands(worker)
+    } else {
+        drain_commands(worker) || drain_committed(worker)
     }
 }
 
@@ -1590,19 +1676,19 @@ unsafe fn drain_commands(worker: &mut WorkerState) -> bool {
         // overlap.
         return adopt_retry(worker, &frame[ENVELOPE_HDR..total]);
     }
-    if slow_write_waits(worker, &frame[..total]) || !frame_admitted(worker, &frame[..total]) {
-        worker.m_head_blocked = worker.m_head_blocked.wrapping_add(1);
-        return false;
-    }
-    if frame[0] == MSG_KV_COMMAND && len >= wire::KvCommandHead::LEN {
+    if frame[0] == MSG_KV_COMMAND && len >= lwire::KvCommandHead::LEN {
+        let cmd = &frame[ENVELOPE_HDR..total];
+        if slow_write_waits(worker, cmd) || !command_admitted(worker, cmd) {
+            worker.m_head_blocked = worker.m_head_blocked.wrapping_add(1);
+            return false;
+        }
         // A command is applied from the peeked copy and taken off the
         // channel only once it has been: one the device made wait (undone
-        // whole) stays at the head and is applied again next step, and so
-        // does one whose reply waits for the command log — nothing behind
-        // either passes it.
+        // whole) stays at the head and is applied again next step, and
+        // nothing behind it passes it.
         let outcome = apply_command_frame(worker, &frame[ENVELOPE_HDR..total]);
         match outcome {
-            CmdOutcome::Waited | CmdOutcome::Logged => return false,
+            CmdOutcome::Waited => return false,
             CmdOutcome::Paused => hold_command(worker, &frame[ENVELOPE_HDR..total]),
             CmdOutcome::Answered(_) | CmdOutcome::Refused => {}
         }
@@ -1627,207 +1713,449 @@ unsafe fn drain_commands(worker: &mut WorkerState) -> bool {
     let kind = frame[0];
     let payload = &frame[ENVELOPE_HDR..total];
     worker.last_msg = kind;
-    if kind == MSG_APP_APPLIED_POS {
-        // In-band applied-position marker from lattice_apply_bridge.
-        // Arriving here means every command ahead of it on this
-        // channel has already been applied to `store`.
-        if payload.len() != 16 {
-            return true;
-        }
-        let term = le_u64(&payload[..8]);
-        let index = le_u64(&payload[8..16]);
-        // Monotonic — a stale marker after a restore must not rewind us.
-        if index > worker.applied_index {
-            worker.applied_term = term;
-            worker.applied_index = index;
-            worker.rev_at_applied = if worker.state_store == STATE_STORE_DISK {
-                worker.disk_revision
-            } else {
-                worker.store.revision
-            };
-            if worker.state_store == STATE_STORE_DISK {
-                // Stamp the store's pending applied position: every
-                // command ahead of this marker is in the memtable, so
-                // the NEXT flush's frozen prefix covers exactly this
-                // position and the manifest publish records it.
-                worker.disk_state.pending_applied_index = index;
-                worker.disk_state.pending_applied_term = term;
-            }
-            // Every write the store provider proposed that has applied by
-            // here is decided at this position.
-            #[cfg(feature = "store_provider")]
-            if worker.prov.provides {
-                store_provider::origin_position(&mut *worker.prov.state, term, index);
-            }
-        }
-        return true;
+    // The clock and the commit-timestamp lease of a graph without
+    // consensus, ordered by this channel as a log would order them.
+    // Anything else — a command frame too short for its head among it — is
+    // taken and passed over. (A whole command is applied above, before it
+    // is taken.)
+    if adopt_record(worker, kind, payload) {
+        stamp_applied(worker);
     }
-    if kind == MSG_TS_LEASE_GRANT {
-        // In-band replicated worker lease, forwarded by
-        // lattice_apply_bridge in committed-log order:
-        // `[corr_id:u64 = 0][TimestampLease:40]`. Arriving HERE, on the
-        // commands channel, is the contract — the lease takes effect
-        // exactly between the commands it was committed between, so
-        // per-write timestamp assignment below is a pure function of
-        // the log on every replica and every replay.
-        if payload.len() != TS_LEASE_GRANT_WIRE_LEN {
-            return true;
-        }
-        // TimestampLease wire (mvcc.rs): version:u16 @0, payload_len:u16
-        // @2, interval_start:u64 @12, interval_end:u64 @20 — offsets
-        // within the 40-byte lease, which begins at byte 8 of the frame.
-        let lease = &payload[8..];
-        let version = u16::from_le_bytes([lease[0], lease[1]]);
-        let start = le_u64(&lease[12..20]);
-        let end = le_u64(&lease[20..28]);
-        // Adopt only forward: a well-formed successor lease always
-        // starts at or above the previous one's end (allocator
-        // succession), so anything else is a duplicate or corruption
-        // and is dropped rather than rewound — a timestamp domain must
-        // never move backwards.
-        if version == 1 && start < end && start >= worker.ts_lease_end {
-            // Timestamp 0 is the "no timestamp" sentinel; a lease that
-            // covers it starts issuing at 1.
-            worker.ts_lease_next = start.max(1);
-            worker.ts_lease_end = end;
-        }
-        return true;
-    }
-    if kind == MSG_LEASE_TICK {
-        // The authoritative clock, arriving on the SAME channel as the
-        // commands it orders against: `[tick_ms:u64]`, proposed by
-        // `ttl_scheduler` and delivered here only after it committed.
-        // Reading it anywhere else — a local timer, a side channel —
-        // would give each replica its own notion of now, which is the
-        // one thing a replicated TTL cannot have.
-        if payload.len() != 8 {
-            return true;
-        }
-        let tick_ms = le_u64(payload);
-        if tick_ms > worker.committed_now_ms {
-            worker.committed_now_ms = tick_ms;
-        }
-        // The disk provider persists the frontier with its manifest, so
-        // a store recovered from runs alone resumes at the clock its
-        // records' deadlines were written against.
-        worker.disk_state.committed_clock_ms = worker.committed_now_ms;
-        return true;
-    }
-    // MSG_KV_COMMAND head layout owned by wire::KvCommandHead — kpg +
-    // the canonical identity the store is scoped to.
-    // Anything else — a command frame too short for its head among it —
-    // is taken and passed over, as it always was. (A whole command is
-    // applied above, before it is taken.)
-    let _ = payload;
     true
 }
 
-/// Keep the reply in `scratch[..total]` until `responses` has room.
+/// Adopt a control record the state machine consumes at its place in the
+/// order: the cluster clock, the commit-timestamp lease, the
+/// allocator's reservation or the GC floor. `false` for a record that is none of these (a consumer of `records_out`
+/// wants it) or is malformed.
+unsafe fn adopt_record(worker: &mut WorkerState, kind: u8, payload: &[u8]) -> bool {
+    match kind {
+        MSG_LEASE_TICK => {
+            // `[tick_ms:u64]`, proposed by `ttl_scheduler`. Reading time
+            // anywhere else — a local timer, a side channel — would give
+            // each replica its own notion of now, which is the one thing a
+            // replicated TTL cannot have.
+            let Ok(b) = <[u8; 8]>::try_from(payload) else {
+                return false;
+            };
+            worker.committed_now_ms = worker.committed_now_ms.max(u64::from_le_bytes(b));
+            true
+        }
+        MSG_TS_LEASE_GRANT => {
+            // `[corr_id:u64 = 0][TimestampLease:40]`. The lease takes effect
+            // exactly between the commands it was ordered between, so
+            // per-write timestamp assignment is a pure function of the log
+            // on every replica and every replay.
+            if payload.len() != TS_LEASE_GRANT_WIRE_LEN {
+                return false;
+            }
+            let Some(lease) = TimestampLease::decode(&payload[8..]) else {
+                return false;
+            };
+            // Adopt only forward: a well-formed successor lease always
+            // starts at or above the previous one's end (allocator
+            // succession), so anything else is a duplicate or corruption
+            // and is dropped rather than rewound — a timestamp domain must
+            // never move backwards.
+            if lease.is_well_formed() && lease.interval_start >= worker.ts_lease_end {
+                // Timestamp 0 is the "no timestamp" sentinel; a lease that
+                // covers it starts issuing at 1.
+                worker.ts_lease_next = lease.interval_start.max(1);
+                worker.ts_lease_end = lease.interval_end;
+            }
+            true
+        }
+        MSG_TS_LEASE => {
+            // The allocator's reservation: kept so that a restart, which
+            // does not replay it, can hand it back ([`tell_records`]).
+            let (Ok(rec), held) = (
+                <[u8; LEASE_WIRE_LEN]>::try_from(payload),
+                TimestampLease::decode(&worker.ts_alloc),
+            ) else {
+                return false;
+            };
+            let Some(lease) = TimestampLease::decode(&rec).filter(TimestampLease::is_well_formed)
+            else {
+                return false;
+            };
+            if held.is_none_or(|h| lease.high_water() > h.high_water()) {
+                worker.ts_alloc = rec;
+            }
+            true
+        }
+        // Only a COMMITTED floor authorizes physical reclamation: the one on
+        // `commands`, which nothing ordered, is not one.
+        MSG_GC_FLOOR_COMMITTED if worker.committed_in >= 0 => adopt_gc_floor(worker, payload),
+        _ => false,
+    }
+}
+
+/// Adopt a committed GC floor as the authorized reclamation floor.
+///
+/// **This (and an etcd Compact, itself a committed command) is the only
+/// writer of `gc_committed_floor`, and `gc_committed_floor` is the only
+/// thing that lets compaction advance.** Everything else in the retention
+/// path — claims, candidates, operator config, the coordinator's proposal —
+/// produces inputs to a decision. This is the decision.
+///
+/// Monotone: a floor at or below the one held is ignored, because a floor
+/// that retreated would suggest history came back, and it never does.
+fn adopt_gc_floor(worker: &mut WorkerState, payload: &[u8]) -> bool {
+    if payload.len() != GC_FLOOR_WIRE_LEN {
+        return false;
+    }
+    let Some(rec) = GcFloorRecord::decode(payload) else {
+        return false;
+    };
+    if rec.floor_revision > worker.gc_committed_floor {
+        worker.gc_committed_floor = rec.floor_revision;
+        worker.gc_floor_commits = worker.gc_floor_commits.wrapping_add(1);
+    }
+    true
+}
+
+/// Apply the next committed entry. `true` when one was taken (applied,
+/// foreign, or a duplicate), `false` when there is none or the one at the
+/// head must wait — where it is, so nothing behind it passes it.
+///
+/// Entries are taken even while an install runs or the store waits for an
+/// image: the core says which of them the image covers, and those are
+/// discarded, or the producer (one log for several partitions) would stall
+/// behind this one's install.
+unsafe fn drain_committed(worker: &mut WorkerState) -> bool {
+    let sys_ptr = worker.syscalls;
+    if sys_ptr.is_null() || worker.committed_in < 0 {
+        return false;
+    }
+    if worker.state_store == STATE_STORE_DISK && worker.disk_phase != DISK_PHASE_SERVING {
+        // The cursor is the recovered store's: until it is known, no entry
+        // can be judged. A quarantined store judges none again.
+        return false;
+    }
+    let sys = &*sys_ptr;
+    let handle = worker.committed_in;
+    let mut frame = [0u8; ENVELOPE_HDR + SCRATCH_BUF_SIZE];
+    let Some((kind, len)) = worker
+        .committed_inbox
+        .peek(&mut Chan { sys, handle }, &mut frame)
+    else {
+        return false;
+    };
+    worker.last_msg = kind;
+    if kind == wire::MSG_COMMITTED_ENTRY {
+        match worker.core.next(&frame[ENVELOPE_HDR..ENVELOPE_HDR + len]) {
+            Ok(Next::Apply(entry)) => {
+                if entry.partition_id != worker.partition_id {
+                    // This worker's partition is the only one it can hold.
+                    commit_fault(worker, b"partition", entry.partition_id.into(), entry.index);
+                    return false;
+                }
+                if !store_serving(worker) || !apply_entry(worker, entry.command) {
+                    worker.m_head_blocked = worker.m_head_blocked.wrapping_add(1);
+                    return false;
+                }
+                if worker.core.applied(&entry).is_err() {
+                    commit_fault(worker, b"cursor", worker.applied_index, entry.index);
+                    return false;
+                }
+                worker.m_committed = worker.m_committed.wrapping_add(1);
+                stand_at(worker, entry.term, entry.index);
+            }
+            Ok(Next::Duplicate { .. }) => {}
+            // The image that covers the gap may still be on its way. One
+            // that never comes is a follower its log was trimmed past, or a
+            // store whose image failed: said, and left for that image.
+            Ok(Next::Gap { expected, got, .. }) => {
+                commit_fault(worker, b"gap", expected, got);
+                return false;
+            }
+            Ok(Next::Hold { .. }) => return false,
+            Err(committed_core::CoreError::Malformed { .. }) => {
+                commit_fault(worker, b"malformed", len as u64, 0);
+            }
+            Err(committed_core::CoreError::TooManyPartitions { partition_id, .. }) => {
+                commit_fault(worker, b"partition", partition_id.into(), 0);
+                return false;
+            }
+            Err(committed_core::CoreError::TermRegressed { index, term, .. }) => {
+                commit_fault(worker, b"term", term, index);
+                return false;
+            }
+            Err(committed_core::CoreError::NotNext { index, .. }) => {
+                commit_fault(worker, b"cursor", worker.applied_index, index);
+                return false;
+            }
+        }
+    }
+    worker
+        .committed_inbox
+        .take(&mut Chan { sys, handle }, len, &mut frame)
+}
+
+/// The committed stream did something its contract rules out: counted, and
+/// said ever more rarely (a fault that leaves the entry where it is repeats
+/// every step).
+unsafe fn commit_fault(worker: &mut WorkerState, what: &[u8], a: u64, b: u64) {
+    worker.m_commit_faults = worker.m_commit_faults.wrapping_add(1);
+    if !worker.m_commit_faults.is_power_of_two() {
+        return;
+    }
+    let mut buf = [0u8; 112];
+    let mut n = write_prefix(&mut buf, 0, b"[kvw] committed stream ");
+    n = write_prefix(&mut buf, n, what);
+    n = write_prefix(&mut buf, n, b" a=");
+    n = write_dec(&mut buf, n, a);
+    n = write_prefix(&mut buf, n, b" b=");
+    n = write_dec(&mut buf, n, b);
+    n = write_prefix(&mut buf, n, b" count=");
+    n = write_dec(&mut buf, n, worker.m_commit_faults);
+    log_line(worker, &buf, n);
+}
+
+/// Apply one committed entry's body. `false` when it must be applied again
+/// later, with nothing of it done.
+unsafe fn apply_entry(worker: &mut WorkerState, body: &[u8]) -> bool {
+    match lwire::strip_entry(body) {
+        // Another application's entry, or clustor's own: the position still
+        // moves past it. "Applied through N" is a claim about the log, and
+        // the linearizable-read fence compares it with a commit index that
+        // counts these.
+        lwire::Entry::Foreign => {
+            worker.m_foreign = worker.m_foreign.wrapping_add(1);
+            true
+        }
+        lwire::Entry::Record(kind, record) => {
+            // Forwarded first: a record its other consumer could not take
+            // is adopted here on no step either, so the scheduler and this
+            // worker never end up on different clocks.
+            if !forward_record(worker, kind, record) {
+                return false;
+            }
+            adopt_record(worker, kind, record);
+            worker.m_records = worker.m_records.wrapping_add(1);
+            true
+        }
+        lwire::Entry::Command(cmd) => {
+            if slow_write_waits(worker, cmd) || !command_admitted(worker, cmd) {
+                return false;
+            }
+            !matches!(
+                apply_command_frame(worker, cmd),
+                CmdOutcome::Waited | CmdOutcome::Paused
+            )
+        }
+    }
+}
+
+/// Write a committed record to `records_out` as its own envelope. `false`
+/// when the channel has no room for it now.
+unsafe fn forward_record(worker: &mut WorkerState, kind: u8, record: &[u8]) -> bool {
+    tell_records(worker) && write_record(worker, kind, record)
+}
+
+/// One envelope on `records_out`; nothing where nobody listens.
+unsafe fn write_record(worker: &mut WorkerState, kind: u8, record: &[u8]) -> bool {
+    if worker.records_out < 0 {
+        return true;
+    }
+    let total = ENVELOPE_HDR + record.len();
+    let Some(out) = worker.scratch.get_mut(..total) else {
+        return true;
+    };
+    out[0] = kind;
+    out[1..3].copy_from_slice(&(record.len() as u16).to_le_bytes());
+    out[ENVELOPE_HDR..].copy_from_slice(record);
+    let sys = &*worker.syscalls;
+    (sys.channel_write)(worker.records_out, worker.scratch.as_ptr(), total) == total as i32
+}
+
+/// The store holds every entry through `index`: move the applied position
+/// there and stamp it into what the next flush will publish.
+unsafe fn stand_at(worker: &mut WorkerState, term: u64, index: u64) {
+    worker.applied_term = term;
+    worker.applied_index = index;
+    stamp_applied(worker);
+    // Every write the store provider proposed that has applied by here is
+    // decided at this position.
+    #[cfg(feature = "store_provider")]
+    if worker.prov.provides {
+        store_provider::origin_position(&mut *worker.prov.state, term, index);
+    }
+}
+
+/// What the memtable now holds, as the disk store's manifest records it
+/// with the flush that freezes it: the log position, and everything this
+/// state machine derives from the log that the records themselves do not
+/// say. A restart resumes from it exactly.
+fn stamp_applied(worker: &mut WorkerState) {
+    if worker.state_store != STATE_STORE_DISK {
+        return;
+    }
+    worker.disk_state.pending = applied_meta(worker);
+}
+
+/// The state machine's position and log-derived state.
+fn applied_meta(worker: &WorkerState) -> AppliedMeta {
+    AppliedMeta {
+        index: worker.applied_index,
+        term: worker.applied_term,
+        revision: store_revision(worker),
+        clock_ms: worker.committed_now_ms,
+        ts_lease_next: worker.ts_lease_next,
+        ts_lease_end: worker.ts_lease_end,
+        ts_frontier: worker.ts_frontier,
+        catalog_generation: worker.catalog_generation,
+        gc_floor: worker.gc_committed_floor,
+        ts_alloc: worker.ts_alloc,
+    }
+}
+
+/// Resume from `meta`: a recovered store's, or an installed image's.
+fn resume_from(worker: &mut WorkerState, meta: &AppliedMeta) {
+    worker.applied_index = meta.index;
+    worker.applied_term = meta.term;
+    worker.committed_now_ms = worker.committed_now_ms.max(meta.clock_ms);
+    worker.ts_lease_next = meta.ts_lease_next;
+    worker.ts_lease_end = meta.ts_lease_end;
+    worker.ts_frontier = meta.ts_frontier;
+    worker.txn_floor = 0;
+    worker.scan_closed = (0, 0);
+    worker.catalog_generation = meta.catalog_generation;
+    worker.gc_committed_floor = worker.gc_committed_floor.max(meta.gc_floor);
+    worker.ts_alloc = meta.ts_alloc;
+    worker.ts_alloc_owed = TimestampLease::decode(&meta.ts_alloc).is_some();
+    worker.gc_floor_owed = meta.gc_floor != 0;
+}
+
+/// Tell the consumers of `records_out` what the records they will not see
+/// said: a worker that resumed past them, or took an image that covers
+/// them, replays none. Before any later record ([`forward_record`]).
+/// `true` once nothing is owed.
+unsafe fn tell_records(worker: &mut WorkerState) -> bool {
+    if worker.ts_alloc_owed {
+        let rec = worker.ts_alloc;
+        if !write_record(worker, MSG_TS_LEASE, &rec) {
+            return false;
+        }
+        worker.ts_alloc_owed = false;
+    }
+    if worker.gc_floor_owed {
+        let rec = GcFloorRecord {
+            kpg_id: worker.gc_claim_kpg,
+            floor_revision: worker.gc_committed_floor,
+            proposer_id: 0,
+            claim_generation: 0,
+        };
+        let mut b = [0u8; GC_FLOOR_WIRE_LEN];
+        if rec.encode(&mut b).is_some() && !write_record(worker, MSG_GC_FLOOR_COMMITTED, &b) {
+            return false;
+        }
+        worker.gc_floor_owed = false;
+    }
+    true
+}
+
+/// Keep the reply in `scratch[..total]` behind those already waiting.
 fn stash_reply(worker: &mut WorkerState, total: usize) -> bool {
     let WorkerState {
         reply_stash,
+        reply_stash_len: len,
         scratch,
         ..
     } = &mut *worker;
-    match (reply_stash.get_mut(..total), scratch.get(..total)) {
+    match (
+        reply_stash.get_mut(*len..*len + total),
+        scratch.get(..total),
+    ) {
         (Some(d), Some(src)) => {
             d.copy_from_slice(src);
-            worker.reply_stash_len = total;
+            *len += total;
             true
         }
         _ => false,
     }
 }
 
-/// Write a waiting reply: whether none waits now.
+/// Write the waiting answers: whether none waits now.
 unsafe fn flush_reply(worker: &mut WorkerState) -> bool {
-    if !finish_logged_command(worker) {
+    if !close_batch(worker) {
         return false;
     }
-    let len = worker.reply_stash_len;
-    if len == 0 {
+    while worker.reply_stash_at < worker.reply_stash_len {
+        if worker.syscalls.is_null() || worker.responses_out < 0 {
+            return false;
+        }
+        let sys = &*worker.syscalls;
+        let left = &worker.reply_stash[worker.reply_stash_at..worker.reply_stash_len];
+        let envelope = first_envelope(left);
+        if (sys.channel_write)(worker.responses_out, envelope.as_ptr(), envelope.len())
+            != envelope.len() as i32
+        {
+            return false;
+        }
+        worker.reply_stash_at += envelope.len();
+    }
+    worker.reply_stash_at = 0;
+    worker.reply_stash_len = 0;
+    true
+}
+
+/// The first whole envelope of a run of them.
+fn first_envelope(run: &[u8]) -> &[u8] {
+    let total = match run {
+        [_, a, b, ..] => ENVELOPE_HDR + usize::from(u16::from_le_bytes([*a, *b])),
+        _ => run.len(),
+    };
+    run.get(..total).unwrap_or(run)
+}
+
+/// Make the open batch durable: one sync of the command log covers every
+/// record its commands appended, and only then may their answers and events
+/// go. `false` while the device has not finished it (asked again each
+/// step; no command is taken meanwhile). A log that cannot take it stops
+/// the store, and what waited is never sent.
+unsafe fn close_batch(worker: &mut WorkerState) -> bool {
+    if !worker.batch_open {
         return true;
     }
-    if worker.syscalls.is_null() || worker.responses_out < 0 {
-        return false;
+    if worker.disk_phase != DISK_PHASE_QUARANTINED {
+        match worker.clog.sync(&mut worker.fs_storage) {
+            Ok(()) => {
+                worker.batch_open = false;
+                return true;
+            }
+            Err(e) if log_waits(e) => return false,
+            Err(_) => {
+                log_disk_answer(worker, b"[kvw] command log sync failed, QUARANTINE answer=");
+                worker.disk_phase = DISK_PHASE_QUARANTINED;
+            }
+        }
     }
-    let sys = &*worker.syscalls;
-    if (sys.channel_write)(worker.responses_out, worker.reply_stash.as_mut_ptr(), len) == len as i32
-    {
-        worker.reply_stash_len = 0;
-        return true;
-    }
+    worker.batch_open = false;
+    worker.reply_stash_at = 0;
+    worker.reply_stash_len = 0;
+    worker.ev_out_at = 0;
+    worker.ev_out_len = 0;
     false
 }
 
-/// Finish a channel command whose reply waits for the command log
-/// ([`CmdOutcome::Logged`]): once the log holds its record where it was
-/// asked to (written, and durable), its mutations are published and its
-/// frame taken off the channel; the stashed reply then goes as any stashed
-/// reply does. `false` while it waits. A log that cannot take the record
-/// stops the store, and the reply is never sent.
-unsafe fn finish_logged_command(worker: &mut WorkerState) -> bool {
-    if !worker.clog_hold {
-        return true;
-    }
-    if !settle_log(worker) {
-        if worker.disk_phase == DISK_PHASE_QUARANTINED {
-            worker.reply_stash_len = 0;
-            worker.clog_hold = false;
-        }
-        return false;
-    }
-    let sys_ptr = worker.syscalls;
-    if sys_ptr.is_null() || worker.commands_in < 0 {
-        return false;
-    }
-    let sys = &*sys_ptr;
-    let handle = worker.commands_in;
-    let mut frame = [0u8; ENVELOPE_HDR + SCRATCH_BUF_SIZE];
-    let Some((_, len)) = worker
-        .commands_inbox
-        .peek(&mut Chan { sys, handle }, &mut frame)
-    else {
-        return false;
-    };
-    let total = ENVELOPE_HDR + len;
-    if worker.clog_hold_publish {
-        worker.clog_hold_publish = false;
-        let payload = frame.get(ENVELOPE_HDR..total).unwrap_or(&[]);
-        if let Some(head) = wire::KvCommandHead::decode(payload) {
-            let body_at = wire::KvCommandHead::LEN;
-            let body = payload
-                .get(body_at..body_at + head.body_len as usize)
-                .unwrap_or(&[]);
-            let mut answer = [0u8; SCRATCH_BUF_SIZE];
-            let at = worker.clog_hold_answer_at;
-            let n = worker.clog_hold_answer_len.min(SCRATCH_BUF_SIZE);
-            for (d, b) in answer
-                .iter_mut()
-                .zip(worker.reply_stash.iter().skip(at))
-                .take(n)
-            {
-                *d = *b;
-            }
-            publish_mutations(
-                worker,
-                worker.clog_hold_op,
-                worker.clog_hold_kpg,
-                worker.clog_hold_result,
-                worker.clog_hold_revision,
-                body,
-                answer.get(..n).unwrap_or(&[]),
-            );
-        }
-    }
-    if !worker
-        .commands_inbox
-        .take(&mut Chan { sys, handle }, len, &mut frame)
-    {
-        return false;
-    }
-    worker.clog_hold = false;
-    true
+/// Whether the open batch takes another command: one whose answer and
+/// events, however large, still have room to wait.
+fn batch_has_room(worker: &WorkerState) -> bool {
+    worker.reply_stash_len <= REPLY_STASH_BYTES - SCRATCH_BUF_SIZE
+        && worker.ev_out_len <= EVENTS_OUT_BYTES - EVENTS_OF_ONE_COMMAND
+}
+
+/// The log holds the record and has not finished with it: the device is
+/// slow, or has no room yet.
+fn log_waits(e: command_log::LogError) -> bool {
+    matches!(
+        e,
+        command_log::LogError::Pending
+            | command_log::LogError::Storage(
+                kv_store::disk_store::run_storage::StorageError::NoSpace
+            )
+    )
 }
 
 /// The revision the store has reached.
@@ -1940,7 +2268,7 @@ unsafe fn propose(worker: &mut WorkerState, op: u8, body: &[u8]) -> bool {
     if body.len() > kv_store::SWEEP_BODY_LEN || worker.sweep_out < 0 || worker.syscalls.is_null() {
         return false;
     }
-    let head = wire::KvCommandHead {
+    let head = lwire::KvCommandHead {
         corr_id: 0,
         kpg_id: worker.gc_claim_kpg,
         conn_id: 0,
@@ -1954,14 +2282,14 @@ unsafe fn propose(worker: &mut WorkerState, op: u8, body: &[u8]) -> bool {
     };
     // [type][len:u16] + (proposal: [conn:u16=0][LATTICE_ENTRY_TAG]) +
     // head + body.
-    let cmd_len = wire::KvCommandHead::LEN + body.len();
-    let mut frame = [0u8; 3 + 3 + wire::KvCommandHead::LEN + kv_store::SWEEP_BODY_LEN];
+    let cmd_len = lwire::KvCommandHead::LEN + body.len();
+    let mut frame = [0u8; 3 + 3 + lwire::KvCommandHead::LEN + kv_store::SWEEP_BODY_LEN];
     let pre = if worker.sweep_wrap == 0 {
         frame[0] = MSG_KV_COMMAND;
         3
     } else {
-        frame[0] = wire::MSG_CLIENT_PROPOSAL;
-        frame[5] = wire::LATTICE_ENTRY_TAG;
+        frame[0] = lwire::MSG_CLIENT_PROPOSAL;
+        frame[5] = lwire::LATTICE_ENTRY_TAG;
         6
     };
     let payload_len = pre - 3 + cmd_len;
@@ -1969,7 +2297,7 @@ unsafe fn propose(worker: &mut WorkerState, op: u8, body: &[u8]) -> bool {
     if !head.encode(&mut frame[pre..]) {
         return false;
     }
-    frame[pre + wire::KvCommandHead::LEN..pre + cmd_len].copy_from_slice(body);
+    frame[pre + lwire::KvCommandHead::LEN..pre + cmd_len].copy_from_slice(body);
     let total = pre + cmd_len;
     let sys = &*worker.syscalls;
     (sys.channel_write)(worker.sweep_out, frame.as_mut_ptr(), total) == total as i32
@@ -1989,13 +2317,9 @@ enum CmdOutcome {
     /// was answered. The frame stays where it is (at the channel's head)
     /// and is applied again on a later step; nothing behind it passes it.
     Waited,
-    /// Applied, and its reply stashed until the command log has its
-    /// record where it was asked to be ([`finish_logged_command`]). The
-    /// frame stays at the channel's head meanwhile.
-    Logged,
 }
 
-/// Apply one `MSG_KV_COMMAND` frame (`wire::KvCommandHead` + op body)
+/// Apply one `MSG_KV_COMMAND` frame (`lwire::KvCommandHead` + op body)
 /// to the store and write its `MSG_KV_APPLIED` reply. Called from the
 /// channel drain for a fresh frame and from [`drive_held_command`] for
 /// a paused one — the same bytes either way, which is what lets the
@@ -2003,7 +2327,7 @@ enum CmdOutcome {
 unsafe fn apply_command_frame(worker: &mut WorkerState, cmd: &[u8]) -> CmdOutcome {
     let sys = &*worker.syscalls;
     let payload_len = cmd.len();
-    let Some(head) = wire::KvCommandHead::decode(cmd) else {
+    let Some(head) = lwire::KvCommandHead::decode(cmd) else {
         return CmdOutcome::Refused;
     };
     let corr_id = head.corr_id;
@@ -2016,7 +2340,7 @@ unsafe fn apply_command_frame(worker: &mut WorkerState, cmd: &[u8]) -> CmdOutcom
     let id_database = head.database;
     let id_keyspace = head.keyspace;
     let body_len = head.body_len as usize;
-    let body_off = wire::KvCommandHead::LEN;
+    let body_off = lwire::KvCommandHead::LEN;
     if body_off + body_len > payload_len {
         return CmdOutcome::Refused;
     }
@@ -2042,11 +2366,11 @@ unsafe fn apply_command_frame(worker: &mut WorkerState, cmd: &[u8]) -> CmdOutcom
     // `MSG_KV_RESPONSE` re-heading of it, whose head and fence tail are
     // longer. An answer past either could not be sent on, and the command
     // would go unanswered.
-    const APPLIED_BODY_MAX: usize = SCRATCH_BUF_SIZE - 3 - wire::KvAppliedHead::LEN - 8;
-    const RESULT_BODY_MAX: usize = if APPLIED_BODY_MAX < wire::KV_RESPONSE_BODY_MAX {
+    const APPLIED_BODY_MAX: usize = SCRATCH_BUF_SIZE - 3 - lwire::KvAppliedHead::LEN - 8;
+    const RESULT_BODY_MAX: usize = if APPLIED_BODY_MAX < lwire::KV_RESPONSE_BODY_MAX {
         APPLIED_BODY_MAX
     } else {
-        wire::KV_RESPONSE_BODY_MAX
+        lwire::KV_RESPONSE_BODY_MAX
     };
     let mut result_body = [0u8; RESULT_BODY_MAX];
     let now_ms = worker.committed_now_ms;
@@ -2058,14 +2382,13 @@ unsafe fn apply_command_frame(worker: &mut WorkerState, cmd: &[u8]) -> CmdOutcom
             len: 0,
             revision: store_revision(worker),
             paused: false,
-            #[cfg(feature = "store_provider")]
-            busy: false,
             changed: false,
             waited: false,
             logging: false,
         }
     } else {
-        apply_to_store(
+        worker.batching = worker.clog_phase == CLOG_LIVE;
+        let applied = apply_to_store(
             worker,
             op,
             (id_tenant, id_database, id_keyspace),
@@ -2073,7 +2396,9 @@ unsafe fn apply_command_frame(worker: &mut WorkerState, cmd: &[u8]) -> CmdOutcom
             head.commit_ts,
             body,
             &mut result_body,
-        )
+        );
+        worker.batching = false;
+        applied
     };
     if applied.paused {
         return CmdOutcome::Paused;
@@ -2102,7 +2427,7 @@ unsafe fn apply_command_frame(worker: &mut WorkerState, cmd: &[u8]) -> CmdOutcom
     if applied.changed {
         worker.sweep_armed = true;
     }
-    if op == KV_OP_PUT && result == KV_RESULT_OK {
+    if applied.changed && matches!(op, KV_OP_PUT | types::KV_OP_PUT_MANIFEST) {
         publish_expiry_registration(
             worker,
             body,
@@ -2110,18 +2435,16 @@ unsafe fn apply_command_frame(worker: &mut WorkerState, cmd: &[u8]) -> CmdOutcom
             &kv_store::ident_bytes(id_tenant, id_database, id_keyspace),
         );
     }
-    // Temporary: did the cross-range transaction ops reach the apply
-    // chokepoint at all, and what did they answer? "the entry
-    // committed" and "the worker applied it" are different claims.
-    if (0x16..=0x18).contains(&op) {
-        let mut m = *b"[kvw] txnop op=000 res=000";
-        m[15] = b'0' + (op / 100) % 10;
-        m[16] = b'0' + (op / 10) % 10;
-        m[17] = b'0' + op % 10;
-        m[23] = b'0' + (result / 100) % 10;
-        m[24] = b'0' + (result / 10) % 10;
-        m[25] = b'0' + result % 10;
-        unsafe { dev_log(&*worker.syscalls, 2, m.as_ptr(), m.len()) };
+    // These place records whose deadlines are not in one known field of
+    // the body: the memory store's are found by walking it again.
+    if applied.changed
+        && worker.state_store != STATE_STORE_DISK
+        && matches!(
+            op,
+            KV_OP_TXN | types::KV_OP_RESTORE | types::KV_OP_SPAN_WRITE | types::KV_OP_PART
+        )
+    {
+        worker.ttl_resume_cursor = 0;
     }
     if matches!(
         op,
@@ -2138,13 +2461,20 @@ unsafe fn apply_command_frame(worker: &mut WorkerState, cmd: &[u8]) -> CmdOutcom
     }
 
     // Build MSG_KV_APPLIED. The head layout is owned by
-    // wire::KvAppliedHead; the body follows, then [catalog_generation:u64
+    // lwire::KvAppliedHead; the body follows, then [catalog_generation:u64
     // LE]. The generation goes AFTER the body for the same reason the
     // fence tail does on MSG_KV_RESPONSE: the router reads body_len at a
     // fixed offset and slices, so appending is invisible to it until it
     // is taught to look.
     const APP_TAIL: usize = 8;
-    let resp_payload_len = wire::KvAppliedHead::LEN + result_body_len + APP_TAIL;
+    let bounded =
+        op == KV_OP_SCAN_VERSIONS && kv_store::versions_window_bounded(body, result_revision);
+    let commit_frontier = closed_at(worker, result_revision, bounded);
+    if op == KV_OP_SCAN_VERSIONS {
+        // That walk is over.
+        worker.scan_closed = (0, 0);
+    }
+    let resp_payload_len = lwire::KvAppliedHead::LEN + result_body_len + APP_TAIL;
     if resp_payload_len > u16::MAX as usize {
         return CmdOutcome::Refused;
     }
@@ -2156,17 +2486,17 @@ unsafe fn apply_command_frame(worker: &mut WorkerState, cmd: &[u8]) -> CmdOutcom
     scratch[0] = MSG_KV_APPLIED;
     scratch[1] = (resp_payload_len & 0xFF) as u8;
     scratch[2] = ((resp_payload_len >> 8) & 0xFF) as u8;
-    wire::KvAppliedHead {
+    lwire::KvAppliedHead {
         corr_id,
         kpg_id,
         conn_id,
         result,
         revision: result_revision,
-        commit_frontier: worker.ts_frontier,
+        commit_frontier,
         body_len: result_body_len as u16,
     }
     .encode(&mut scratch[3..]);
-    let mut p = 3 + wire::KvAppliedHead::LEN;
+    let mut p = 3 + lwire::KvAppliedHead::LEN;
     scratch[p..p + result_body_len].copy_from_slice(&result_body[..result_body_len]);
     p += result_body_len;
     scratch[p..p + 8].copy_from_slice(&worker.catalog_generation.to_le_bytes());
@@ -2174,26 +2504,18 @@ unsafe fn apply_command_frame(worker: &mut WorkerState, cmd: &[u8]) -> CmdOutcom
     if worker.responses_out < 0 {
         return CmdOutcome::Refused;
     }
-    if applied.logging {
-        // The op stands but its log record is not yet where it must be
-        // before anyone is answered: the reply waits in the stash, its
-        // mutations wait to be published, and the frame waits at the
-        // channel's head, until the log settles.
-        if !stash_reply(worker, total) {
-            return CmdOutcome::Refused;
-        }
-        worker.clog_hold = true;
-        worker.clog_hold_publish = id_database == 0 && id_keyspace == 0;
-        worker.clog_hold_op = op;
-        worker.clog_hold_kpg = kpg_id;
-        worker.clog_hold_result = result;
-        worker.clog_hold_revision = result_revision;
-        worker.clog_hold_answer_at = 3 + wire::KvAppliedHead::LEN;
-        worker.clog_hold_answer_len = result_body_len;
-        return CmdOutcome::Logged;
-    }
-    let n = (sys.channel_write)(worker.responses_out, worker.scratch.as_mut_ptr(), total);
-    let ok = n == total as i32 || stash_reply(worker, total);
+    // With a batch open the answer waits for its sync, a read's too: it may
+    // say what a command of the batch wrote.
+    let ok = if worker.batch_open {
+        worker.batch_kpg = kpg_id;
+        worker.batch_corr = corr_id;
+        stash_reply(worker, total)
+    } else {
+        (worker.reply_stash_len == 0
+            && (sys.channel_write)(worker.responses_out, worker.scratch.as_ptr(), total)
+                == total as i32)
+            || stash_reply(worker, total)
+    };
 
     // After the response lands, fan a `MSG_WATCH_EVENT` envelope out to
     // watch_registry for any successful PUT / DELETE. This is the
@@ -2282,7 +2604,7 @@ impl origin::Store for OriginStore<'_> {
 /// no longer follow the log faithfully.
 unsafe fn apply_origin_entry(
     worker: &mut WorkerState,
-    head: &wire::KvCommandHead,
+    head: &lwire::KvCommandHead,
     body: &[u8],
 ) -> bool {
     let mut answer = [0u8; ORIGIN_ANSWER_ROOM];
@@ -2448,20 +2770,24 @@ struct Applied {
     /// The engine paused a walk on its step budget: apply the same op
     /// again to continue it.
     paused: bool,
-    /// The op was refused for now: a write refused part-way by a full
-    /// memtable, or an op undone for a device wait. Only the store
-    /// provider reads it (`store_provider::Backend::busy`).
-    #[cfg(feature = "store_provider")]
-    busy: bool,
     /// The store's revision moved (a write may have queued chunk work).
     changed: bool,
     /// The device made the op wait (a storage read or write answered
-    /// `Again`): it was undone whole — nothing of it stands — and is to be
+    /// `Again`), or the memtable had no room for all of it: it was undone
+    /// whole — nothing of it stands — and is to be
     /// applied again, unchanged, on a later step. Nothing is answered.
     waited: bool,
     /// Applied, and its command-log record is the log's but not yet where
     /// it was asked to be (written, and durable): the answer waits for
-    /// `CommandLog::settle`.
+    /// `CommandLog::settle`. A channel command's answer waits for its
+    /// batch instead.
+    #[cfg_attr(
+        not(feature = "store_provider"),
+        expect(
+            dead_code,
+            reason = "only the provider's calls are answered one by one"
+        )
+    )]
     logging: bool,
 }
 
@@ -2473,8 +2799,6 @@ impl Applied {
             len: 0,
             revision,
             paused: false,
-            #[cfg(feature = "store_provider")]
-            busy: true,
             changed: false,
             waited: true,
             logging: false,
@@ -2527,8 +2851,6 @@ unsafe fn apply_to_store(
             len: 0,
             revision: store_revision(worker),
             paused: false,
-            #[cfg(feature = "store_provider")]
-            busy: false,
             changed: false,
             waited: false,
             logging: false,
@@ -2555,6 +2877,10 @@ unsafe fn apply_to_store(
     worker.scope_depth = worker.scope_depth.saturating_sub(1);
     if outer {
         let a = scope_end(worker, a);
+        if worker.committed_in < 0 && !a.waited && !a.paused {
+            // Nothing else orders the op: it is an entry of its own.
+            stamp_applied(worker);
+        }
         #[cfg(feature = "store_provider")]
         provider_take(worker);
         return a;
@@ -2575,22 +2901,35 @@ unsafe fn provider_take(worker: &mut WorkerState) {
     store_provider::take(pv, &mut WorkerBackend { worker });
 }
 
+/// The device is full and an op that finds no room may say so. Only where
+/// this worker decides each op once: an entry of a raft group's log, or a
+/// record of its own, must come to what it came to on every other replica,
+/// or the first time, so it waits for room.
+fn refuses_when_full(worker: &WorkerState) -> bool {
+    worker.disk_state.device_full()
+        && worker.committed_in < 0
+        && worker.clog_phase != CLOG_REPLAYING
+}
+
 /// Open a command scope: mark where the store and the worker fields an
 /// undo restores stand.
 unsafe fn scope_begin(worker: &mut WorkerState) {
     worker.scope_waited = false;
+    worker.scope_refused = 0;
     worker.scope_keylog_len = worker.keylog.len;
     worker.scope_keylog_overflow = worker.keylog.overflow;
     worker.scope_mark = worker.disk_state.apply_mark();
     worker.scope_revision = worker.disk_revision;
     worker.scope_catalog = worker.catalog_generation;
     worker.scope_lease_next = worker.ts_lease_next;
+    worker.scope_ts_frontier = worker.ts_frontier;
     worker.scope_stamped = worker.m_ts_stamped;
     worker.scope_unstamped = worker.m_ts_unstamped;
 }
 
 /// Close a command scope: a command the device made wait is undone to
-/// the mark and answered `waited`. One that cannot be undone (a record
+/// the mark and answered `waited`, or refused where it must not wait
+/// ([`refuses_when_full`]). One that cannot be undone (a record
 /// overwritten in place, or a flushed prefix released, since the mark) is
 /// not half kept and answered: the store fails closed, as an op the log
 /// could not take does.
@@ -2605,13 +2944,23 @@ unsafe fn scope_end(worker: &mut WorkerState, a: Applied) -> Applied {
         worker.disk_revision = worker.scope_revision;
         worker.catalog_generation = worker.scope_catalog;
         worker.ts_lease_next = worker.scope_lease_next;
+        worker.ts_frontier = worker.scope_ts_frontier;
+        worker.txn_floor = 0;
         worker.m_ts_stamped = worker.scope_stamped;
         worker.m_ts_unstamped = worker.scope_unstamped;
         worker.events.clear();
         // Its keys go with it: the command never happened.
         worker.keylog.len = worker.scope_keylog_len;
         worker.keylog.overflow = worker.scope_keylog_overflow;
-        return Applied::waited(worker.disk_revision);
+        let undone = Applied::waited(worker.disk_revision);
+        return match core::mem::take(&mut worker.scope_refused) {
+            0 => undone,
+            result => Applied {
+                result,
+                waited: false,
+                ..undone
+            },
+        };
     }
     log_disk_answer(
         worker,
@@ -2623,8 +2972,6 @@ unsafe fn scope_end(worker: &mut WorkerState, a: Applied) -> Applied {
         len: 0,
         revision: worker.disk_revision,
         paused: false,
-        #[cfg(feature = "store_provider")]
-        busy: false,
         changed: false,
         waited: false,
         logging: false,
@@ -2646,7 +2993,7 @@ unsafe fn settle_log(worker: &mut WorkerState) -> bool {
     }
     match worker.clog.settle(&mut worker.fs_storage) {
         Ok(()) => true,
-        Err(command_log::LogError::Pending) => false,
+        Err(e) if log_waits(e) => false,
         Err(_) => {
             log_disk_answer(
                 worker,
@@ -2655,6 +3002,64 @@ unsafe fn settle_log(worker: &mut WorkerState) -> bool {
             worker.disk_phase = DISK_PHASE_QUARANTINED;
             false
         }
+    }
+}
+
+/// The commit timestamp of the next write, 0 while no lease has ever come.
+/// Above every one before it, whatever the lease says: a transaction that
+/// committed here may have taken this range past its lease, and a feed takes
+/// later revisions for later timestamps. Past the lease (it ran out, and the
+/// next has not come) the timestamps go on one by one; they may then meet
+/// another range's, which orders nothing between the two.
+fn next_timestamp(worker: &mut WorkerState) -> u64 {
+    let after = worker.ts_frontier + 1;
+    let leased = worker.ts_lease_next.max(after);
+    if worker.ts_lease_next != 0 && leased < worker.ts_lease_end {
+        worker.ts_lease_next = leased + 1;
+        return leased;
+    }
+    // Spent, so that the next one is asked for.
+    worker.ts_lease_next = worker.ts_lease_end;
+    if worker.ts_frontier == 0 {
+        0
+    } else {
+        after
+    }
+}
+
+/// The timestamp at or below which this store has every version it will ever
+/// have, as it stands now; 0 when that cannot be said. What is not staged is
+/// stamped past the frontier, and a staged write at its transaction's floor
+/// or above it.
+unsafe fn closed_timestamp(worker: &mut WorkerState) -> u64 {
+    if worker.ts_frontier == 0 {
+        return 0;
+    }
+    if worker.txn_floor == 0 {
+        let floor = if worker.state_store == STATE_STORE_DISK {
+            let store = DiskStore::new(&mut worker.disk_state, &mut worker.fs_storage);
+            kv_store::txn_floor(&mut DiskMaterializer::new(store, worker.disk_revision))
+        } else {
+            kv_store::txn_floor(&mut worker.store)
+        };
+        worker.txn_floor = floor.unwrap_or(0);
+    }
+    worker.ts_frontier.min(worker.txn_floor.saturating_sub(1))
+}
+
+/// [`closed_timestamp`] as of `revision`, the one an answer speaks for: a
+/// version the reader has yet to see may be at any later revision. A paged
+/// scan answers for the revision it opened at, which the store may have left.
+/// A scan whose reader named the upper bound (`bounded`) is told what is
+/// closed now: the reader knows its window ends where it asked, and one that
+/// only ever asks about the past would otherwise never learn of any.
+unsafe fn closed_at(worker: &mut WorkerState, revision: u64, bounded: bool) -> u64 {
+    if revision != 0 && revision == worker.scan_closed.0 {
+        worker.scan_closed.1
+    } else if bounded || revision == store_revision(worker) {
+        closed_timestamp(worker)
+    } else {
+        0
     }
 }
 
@@ -2699,43 +3104,31 @@ unsafe fn apply_to_store_once(
     };
     // MVCC commit-timestamp assignment. Precedence:
     // a non-zero head timestamp (stamped into the committed bytes by
-    // the proposer) wins; otherwise mutating commands consume the next
-    // timestamp from the in-band worker lease, in log order. The
-    // cross-range resolve path is deliberately NOT in the consuming
-    // set: its versions carry the transaction's own commit timestamp
-    // from the resolve record (`apply_txn_resolve` re-binds it), and
-    // prepare's staged intents are not user-visible versions.
+    // the proposer) wins, raised past the frontier; otherwise mutating
+    // commands consume the next timestamp from the in-band worker lease,
+    // in log order.
     let commit_ts = if worker.clog_phase == CLOG_REPLAYING {
         // A logged op replays with exactly the timestamp it ran under.
         head_commit_ts
     } else if head_commit_ts != 0 {
-        head_commit_ts
+        head_commit_ts.max(worker.ts_frontier + 1)
     } else if op_consumes_timestamp(op) {
-        if worker.ts_lease_next != 0 && worker.ts_lease_next < worker.ts_lease_end {
-            let ts = worker.ts_lease_next;
-            worker.ts_lease_next += 1;
+        let ts = next_timestamp(worker);
+        if ts != 0 {
             worker.m_ts_stamped = worker.m_ts_stamped.wrapping_add(1);
-            ts
         } else {
             worker.m_ts_unstamped = worker.m_ts_unstamped.wrapping_add(1);
-            0
         }
-    } else if op == KV_OP_TXN_RESOLVE && body.len() >= 45 {
-        // The resolve record carries the transaction's own commit
-        // timestamp at body[37..45]; the engine re-binds it per staged
-        // op (`apply_txn_resolve`). Peeked here only so the frontier
-        // accounts for it.
-        u64::from_le_bytes([
-            body[37], body[38], body[39], body[40], body[41], body[42], body[43], body[44],
-        ])
+        ts
     } else {
         0
     };
-    if commit_ts > worker.ts_frontier {
-        worker.ts_frontier = commit_ts;
+    worker.ts_frontier = worker.ts_frontier.max(commit_ts);
+    if matches!(op, KV_OP_TXN_PREPARE | KV_OP_TXN_RESOLVE | KV_OP_IDEMPOTENT) {
+        // It may stage an intent, or be the end of one.
+        worker.txn_floor = 0;
     }
     let revision_before = store_revision(worker);
-    let mut busy = false;
     let mut logging = false;
     // ONE semantic engine (`kv_store::apply_mat_ctx`), provider selected
     // at graph construction: the interpreter is identical on both arms —
@@ -2753,7 +3146,7 @@ unsafe fn apply_to_store_once(
     } else if worker.state_store == STATE_STORE_DISK {
         let agains0 = worker.fs_storage.agains();
         let store = DiskStore::new(&mut worker.disk_state, &mut worker.fs_storage);
-        let mut mat = DiskMaterializer::new(store, worker.disk_revision, worker.disk_replay_floor);
+        let mut mat = DiskMaterializer::new(store, worker.disk_revision);
         mat.flush_wanted = worker.disk_flush_wanted;
         mat.set_key_identity(id_tenant, id_database, id_keyspace);
         mat.set_commit_ts(commit_ts);
@@ -2775,30 +3168,40 @@ unsafe fn apply_to_store_once(
         let mat_backpressure = mat.backpressure;
         let mat_fault = mat.fault;
         let mat_reply_revision = mat.reply_revision;
+        // A transaction it wrote for may have committed later than the
+        // command's own timestamp.
+        worker.ts_frontier = worker.ts_frontier.max(mat.commit_ts());
         if r == KV_RESULT_PAUSED {
+            if mat_reply_revision == worker.disk_revision {
+                worker.scan_closed = (mat_reply_revision, closed_timestamp(worker));
+            }
             return Applied {
                 result: r,
                 len: 0,
                 revision: worker.disk_revision,
                 paused: true,
-                #[cfg(feature = "store_provider")]
-                busy: false,
                 changed: false,
                 waited: false,
                 logging: false,
             };
         }
-        if (mat_fault || mat_backpressure) && worker.fs_storage.agains() != agains0 {
-            // The device made the op wait: not a fault, and not a write
-            // refused part-way. The scope undoes it whole (`scope_end`)
-            // and the caller applies it again later.
+        if mat_backpressure || (mat_fault && worker.fs_storage.agains() != agains0) {
+            // The device, or a memtable without room for all the op adds,
+            // makes it wait: nothing of it stands. The scope undoes what
+            // the command did around it (`scope_end`) and the caller
+            // applies it again later.
+            if mat_backpressure {
+                worker.disk_flush_wanted = true;
+                if refuses_when_full(worker) {
+                    worker.scope_refused = types::KV_RESULT_QUOTA;
+                }
+            }
             worker.scope_waited = true;
             return Applied::waited(worker.disk_revision);
         }
-        busy = mat_backpressure;
-        // An op wrote more versions than its bound said it could: the
-        // bound is wrong, and admission could let that op meet a full
-        // memtable part-way. Said, and counted, every time.
+        // An op wrote more versions than its bound said it could:
+        // admission lets such an op meet a full memtable, be undone and
+        // wait. Said, and counted, every time.
         if let Some(bound) = kv_store::write_bound(op, body) {
             let wrote = mem_after.saturating_sub(mem_before);
             if mem_after >= mem_before && wrote > bound {
@@ -2812,26 +3215,6 @@ unsafe fn apply_to_store_once(
                 n = write_dec(&mut buf, n, bound as u64);
                 log_line(worker, &buf, n);
             }
-        }
-        if mat_backpressure {
-            // A write refused part-way. Every write is admitted only with
-            // room for all it adds, so this is an admission bound broken:
-            // the versions before the refusal are applied and the rest are
-            // not — an op half done. The store stops rather than answer,
-            // log or retry a half-applied op (a retry would see its own
-            // partial writes as done).
-            worker.disk_flush_backpressure = worker.disk_flush_backpressure.wrapping_add(1);
-            let mut buf = [0u8; 96];
-            let mut n = write_prefix(
-                &mut buf,
-                0,
-                b"[kvw] write refused part-way after admission, QUARANTINE op=",
-            );
-            n = write_dec(&mut buf, n, u64::from(op));
-            n = write_prefix(&mut buf, n, b" mem=");
-            n = write_dec(&mut buf, n, u64::from(worker.disk_state.mem_count));
-            log_line(worker, &buf, n);
-            worker.disk_phase = DISK_PHASE_QUARANTINED;
         }
         if mat_fault {
             // In-command storage fault, from `DiskMaterializer::
@@ -2848,7 +3231,7 @@ unsafe fn apply_to_store_once(
             // transient is patience, hard faults spend the budget,
             // and either way it is counted.
             worker.disk_cmd_flush_faults = worker.disk_cmd_flush_faults.wrapping_add(1);
-            worker.disk_degraded_steps = worker.disk_degraded_steps.saturating_add(1);
+            degraded(worker);
             if !worker.fs_storage.last_was_transient() {
                 worker.disk_hard_faults = worker.disk_hard_faults.saturating_add(1);
                 if worker.disk_hard_faults >= DISK_HARD_FAULT_BUDGET {
@@ -2873,12 +3256,13 @@ unsafe fn apply_to_store_once(
         worker.store.events.clear();
         worker.store.journaling = worker.mutations_out >= 0;
         let (r, n) = kv_store::apply_mat_ctx(&mut worker.store, op, body, out, now_ms, policy);
+        worker.ts_frontier = worker.ts_frontier.max(worker.store.commit_ts());
         (r, n, worker.store.revision)
     };
     // The worker's own log, when nothing orders it: the op is durable
     // before anyone is answered. A log that cannot take it stops the
     // store — an answer the log does not hold would be undone by a crash.
-    if worker.clog_phase == CLOG_LIVE && !request_only_reads(op, body) && !busy {
+    if worker.clog_phase == CLOG_LIVE && !request_only_reads(op, body) {
         let rec = command_log::Record {
             commit_ts,
             now_ms,
@@ -2888,46 +3272,32 @@ unsafe fn apply_to_store_once(
             room: out.len() as u32,
             body,
         };
+        let durable_now = !worker.clog_defer && !worker.batching;
         let frozen = worker.disk_state.last_freeze();
-        let mut appended = worker.clog.append(
-            &mut worker.fs_storage,
-            &rec,
-            revision_before,
-            frozen,
-            !worker.clog_defer,
-        );
-        // Every segment is taken: reclaim those the runs already hold (as
-        // the step's maintenance would) and try once more. A writer that
-        // keeps the store busy for many flushes inside one step reaches
-        // this before any step runs maintenance. `Full` is answered before
-        // a byte is written, so the retry appends the record once.
-        if appended == Err(command_log::LogError::Full) {
-            let durable = worker.disk_state.durable_highest_revision;
-            if durable > worker.clog_reclaimed
-                && worker.clog.reclaim(&mut worker.fs_storage, durable).is_ok()
-            {
-                worker.clog_reclaimed = durable;
-                appended = worker.clog.append(
-                    &mut worker.fs_storage,
-                    &rec,
-                    revision_before,
-                    frozen,
-                    !worker.clog_defer,
-                );
-            }
-        }
+        let appended = worker
+            .clog
+            .append(&mut worker.fs_storage, &rec, frozen, durable_now);
         match appended {
-            Ok(()) => worker.clog_appends = worker.clog_appends.wrapping_add(1),
-            // Taken: the log holds the record and finishes it on later
-            // steps. The op stands; its answer waits for the log.
-            Err(command_log::LogError::Pending) => {
+            // Taken. `Pending`: the log finishes it on later steps; the op
+            // stands, and its answer waits for the log.
+            Ok(()) | Err(command_log::LogError::Pending) => {
+                logging = appended.is_err();
                 worker.clog_appends = worker.clog_appends.wrapping_add(1);
-                logging = true;
+                worker.batch_open |= worker.batching;
+                logged_through(worker, worker.clog.last_index());
             }
-            // Another record still pending (the gate in `apply_to_store`
-            // makes this unreachable): the op is undone and asked again.
-            Err(command_log::LogError::Busy) => {
+            // Not taken, for now: undone and asked again. A flush is what
+            // frees a full log.
+            Err(command_log::LogError::Busy | command_log::LogError::Full) => {
+                worker.disk_flush_wanted |= worker.disk_state.flush_due();
                 worker.scope_waited = true;
+                return Applied::waited(worker.disk_revision);
+            }
+            Err(command_log::LogError::Storage(
+                kv_store::disk_store::run_storage::StorageError::NoSpace,
+            )) => {
+                worker.scope_waited = true;
+                worker.scope_refused = types::KV_RESULT_QUOTA;
                 return Applied::waited(worker.disk_revision);
             }
             Err(_) => {
@@ -2959,8 +3329,6 @@ unsafe fn apply_to_store_once(
         len,
         revision,
         paused: false,
-        #[cfg(feature = "store_provider")]
-        busy,
         changed: store_revision(worker) != revision_before,
         waited: false,
         logging,
@@ -2968,20 +3336,14 @@ unsafe fn apply_to_store_once(
 }
 
 /// TEST ONLY (`fault_slow_write_ms`): whether the write command at the
-/// channel head (`frame`, peeked whole) is one the slow device keeps
+/// channel head (`cmd`) is one the slow device keeps
 /// waiting now. Each write that reaches the head is counted once; one in
 /// `fault_slow_write_every` waits `fault_slow_write_ms` there, unapplied.
-unsafe fn slow_write_waits(worker: &mut WorkerState, frame: &[u8]) -> bool {
+unsafe fn slow_write_waits(worker: &mut WorkerState, cmd: &[u8]) -> bool {
     if worker.fault_slow_write_ms == 0 || worker.syscalls.is_null() {
         return false;
     }
-    if frame.first() != Some(&MSG_KV_COMMAND) {
-        return false;
-    }
-    let Some(head) = frame
-        .get(ENVELOPE_HDR..)
-        .and_then(wire::KvCommandHead::decode)
-    else {
+    let Some(head) = lwire::KvCommandHead::decode(cmd) else {
         return false;
     };
     if op_only_reads(head.op) {
@@ -3015,7 +3377,7 @@ unsafe fn slow_write_waits(worker: &mut WorkerState, frame: &[u8]) -> bool {
 /// it never serves again, and the commands at its head are no one's work.
 unsafe fn say_working(worker: &mut WorkerState) {
     let sys_ptr = worker.syscalls;
-    if sys_ptr.is_null() || worker.responses_out < 0 || worker.commands_in < 0 {
+    if sys_ptr.is_null() || worker.responses_out < 0 {
         return;
     }
     if worker.state_store == STATE_STORE_DISK && worker.disk_phase == DISK_PHASE_QUARANTINED {
@@ -3023,33 +3385,49 @@ unsafe fn say_working(worker: &mut WorkerState) {
     }
     let sys = &*sys_ptr;
     let now = dev_millis(sys);
-    if now.wrapping_sub(worker.working_said_ms) < wire::KV_WORKING_INTERVAL_MS {
+    if now.wrapping_sub(worker.working_said_ms) < lwire::KV_WORKING_INTERVAL_MS {
         return;
     }
     let mut frame = [0u8; ENVELOPE_HDR + SCRATCH_BUF_SIZE];
     let handle = worker.commands_in;
-    let head = match worker
+    let mut head = match worker
         .commands_inbox
         .peek(&mut Chan { sys, handle }, &mut frame)
     {
-        Some((MSG_KV_COMMAND, len)) => frame
-            .get(ENVELOPE_HDR..ENVELOPE_HDR + len)
-            .and_then(wire::KvCommandHead::decode),
+        Some((MSG_KV_COMMAND, len)) => {
+            lwire::KvCommandHead::decode(&frame[ENVELOPE_HDR..ENVELOPE_HDR + len])
+        }
         _ => None,
     };
+    if head.is_none() {
+        // Or the write a committed entry carries.
+        let handle = worker.committed_in;
+        if let Some((wire::MSG_COMMITTED_ENTRY, len)) = worker
+            .committed_inbox
+            .peek(&mut Chan { sys, handle }, &mut frame)
+        {
+            let entry =
+                replica_facade::CommittedEntry::decode(&frame[ENVELOPE_HDR..ENVELOPE_HDR + len]);
+            if let Some(lwire::Entry::Command(cmd)) = entry.map(|e| lwire::strip_entry(e.command)) {
+                head = lwire::KvCommandHead::decode(cmd);
+            }
+        }
+    }
     let held = if worker.held_active {
-        wire::KvCommandHead::decode(&worker.held_frame[..worker.held_len as usize])
+        lwire::KvCommandHead::decode(&worker.held_frame[..worker.held_len as usize])
     } else {
         None
     };
-    let Some(cmd) = head.or(held) else {
-        return;
+    let (kpg, corr) = match head.or(held) {
+        _ if worker.batch_open => (worker.batch_kpg, worker.batch_corr),
+        Some(cmd) => (cmd.kpg_id, cmd.corr_id),
+        None => return,
     };
-    let mut env = [0u8; ENVELOPE_HDR + wire::KV_WORKING_LEN];
+    let mut env = [0u8; ENVELOPE_HDR + lwire::KV_WORKING_LEN];
     env[0] = MSG_KV_WORKING;
-    env[1] = wire::KV_WORKING_LEN as u8;
-    env[3..5].copy_from_slice(&cmd.kpg_id.to_le_bytes());
-    env[5..13].copy_from_slice(&cmd.corr_id.to_le_bytes());
+    env[1] = lwire::KV_WORKING_LEN as u8;
+    env[3..5].copy_from_slice(&kpg.to_le_bytes());
+    env[5..13].copy_from_slice(&corr.to_le_bytes());
     if (sys.channel_write)(worker.responses_out, env.as_mut_ptr(), env.len()) == env.len() as i32 {
         worker.working_said_ms = now;
     }
@@ -3117,7 +3495,7 @@ unsafe fn drive_held_command(worker: &mut WorkerState) -> bool {
         // Still paging, or the device made this slice wait: held, and
         // re-driven next step.
         CmdOutcome::Paused | CmdOutcome::Waited => {}
-        CmdOutcome::Answered(_) | CmdOutcome::Refused | CmdOutcome::Logged => {
+        CmdOutcome::Answered(_) | CmdOutcome::Refused => {
             worker.held_active = false;
         }
     }
@@ -3132,30 +3510,23 @@ fn frame_is_pausable(frame: &[u8]) -> bool {
     frame.first() == Some(&MSG_KV_COMMAND)
         && frame
             .get(ENVELOPE_HDR..)
-            .and_then(wire::KvCommandHead::decode)
+            .and_then(lwire::KvCommandHead::decode)
             .is_some_and(|h| h.op == KV_OP_SCAN_VERSIONS)
 }
 
-/// Is `frame` (the whole frame at the head of `commands`, peeked) admitted
-/// ([`admit`])? Anything but a well-formed write passes: it is read and
-/// handled, or refused, as before.
-unsafe fn frame_admitted(worker: &mut WorkerState, frame: &[u8]) -> bool {
-    // The memory store admits everything.
-    if worker.state_store != STATE_STORE_DISK || frame.first() != Some(&MSG_KV_COMMAND) {
+/// Is `cmd`, a command at the head of its channel, admitted ([`admit`])?
+/// Anything but a well-formed write passes: it is read and handled, or
+/// refused, as before.
+unsafe fn command_admitted(worker: &mut WorkerState, cmd: &[u8]) -> bool {
+    // The memory store admits everything, and a read needs no room.
+    if worker.state_store != STATE_STORE_DISK {
         return true;
     }
-    let Some(head) = frame
-        .get(ENVELOPE_HDR..)
-        .and_then(wire::KvCommandHead::decode)
-    else {
+    let Some(head) = lwire::KvCommandHead::decode(cmd) else {
         return true;
     };
-    // A read needs no room.
-    if op_only_reads(head.op) {
-        return true;
-    }
-    let body_off = ENVELOPE_HDR + wire::KvCommandHead::LEN;
-    let body = frame
+    let body_off = lwire::KvCommandHead::LEN;
+    let body = cmd
         .get(body_off..body_off + head.body_len as usize)
         .unwrap_or(&[]);
     admit(worker, head.op, body)
@@ -3451,10 +3822,70 @@ unsafe fn emit_journal(worker: &mut WorkerState, kpg_id: u16, revision: u64, dis
             if b[c..c + 8] == [0; 8] && entry[0] == KV_OP_PUT {
                 b[c..c + 8].copy_from_slice(&revision.to_le_bytes());
             }
-            let _ = ((*sys).channel_write)(chan, scratch.as_mut_ptr(), total);
+            send_event(
+                &*sys,
+                chan,
+                (
+                    &mut worker.ev_out,
+                    &mut worker.ev_out_len,
+                    worker.batch_open,
+                ),
+                &scratch[..total],
+            );
         }
         at = end;
     }
+}
+
+/// What waits for room on `mutations_out`: every event one command can
+/// journal, framed (an entry is at least 30 bytes and its frame adds 13).
+const EVENTS_OF_ONE_COMMAND: usize = 2 * kv_store::JOURNAL_BYTES;
+const EVENTS_OUT_BYTES: usize = EVENTS_OF_ONE_COMMAND + kv_store::JOURNAL_BYTES;
+/// What waits for room on `responses`, or for a batch's sync.
+const REPLY_STASH_BYTES: usize = 3 * SCRATCH_BUF_SIZE;
+
+/// Send one event envelope, or keep it (`held`: its command's log record is
+/// not durable yet) behind those already kept ([`flush_events`]).
+unsafe fn send_event(
+    sys: &SyscallTable,
+    chan: i32,
+    (out, len, held): (&mut [u8; EVENTS_OUT_BYTES], &mut usize, bool),
+    envelope: &[u8],
+) {
+    if chan < 0
+        || (*len == 0
+            && !held
+            && (sys.channel_write)(chan, envelope.as_ptr(), envelope.len())
+                == envelope.len() as i32)
+    {
+        return;
+    }
+    if let Some(d) = out.get_mut(*len..*len + envelope.len()) {
+        d.copy_from_slice(envelope);
+        *len += envelope.len();
+    } else {
+        debug_assert!(false, "one command's events outgrew EVENTS_OUT_BYTES");
+    }
+}
+
+/// Send the events that wait. `false` while some still do: nothing that
+/// could change the store runs meanwhile, so a watcher misses none of them
+/// however slowly they are taken.
+unsafe fn flush_events(worker: &mut WorkerState) -> bool {
+    while worker.ev_out_at < worker.ev_out_len {
+        let sys = &*worker.syscalls;
+        let left = &worker.ev_out[worker.ev_out_at..worker.ev_out_len];
+        let envelope = first_envelope(left);
+        if (sys.channel_write)(worker.mutations_out, envelope.as_ptr(), envelope.len())
+            != envelope.len() as i32
+        {
+            return false;
+        }
+        worker.ev_out_at += envelope.len();
+    }
+    worker.ev_out_at = 0;
+    worker.ev_out_len = 0;
+    true
 }
 
 /// One `MSG_WATCH_EVENT` envelope on `mutations_out`.
@@ -3502,7 +3933,16 @@ unsafe fn emit_one_event(
     if sys.is_null() {
         return;
     }
-    let _ = ((*sys).channel_write)(worker.mutations_out, worker.scratch.as_mut_ptr(), total);
+    send_event(
+        &*sys,
+        worker.mutations_out,
+        (
+            &mut worker.ev_out,
+            &mut worker.ev_out_len,
+            worker.batch_open,
+        ),
+        &worker.scratch[..total],
+    );
 }
 
 /// The two relational CATALOG keyspaces.
@@ -3708,6 +4148,12 @@ impl store_provider::Backend for WorkerBackend<'_> {
             // merge driven on — and is applied once, whole ([`admit`]).
             let mut rounds = 0u32;
             let t0 = dev_micros(&*w.syscalls);
+            if !close_batch(w) || !flush_events(w) {
+                // Commands applied but not yet durable, which this call's
+                // answer could tell of, or events still on their way.
+                w.prov.busy = true;
+                return (types::KV_RESULT_INTERNAL, 0);
+            }
             while !admit(w, op, body) {
                 if rounds >= BUSY_ROUNDS
                     || w.disk_phase != DISK_PHASE_SERVING
@@ -3727,7 +4173,7 @@ impl store_provider::Backend for WorkerBackend<'_> {
                 }
             }
             let a = apply_to_store(w, op, (0, 0, 0), consistency, 0, body, out);
-            w.prov.busy = a.busy || a.waited;
+            w.prov.busy = a.waited;
             if a.paused {
                 return (KV_RESULT_PAUSED, 0);
             }
@@ -3877,7 +4323,7 @@ impl store_provider::Backend for WorkerBackend<'_> {
         // Mid-command (an origin entry's applies, a scope not yet closed),
         // or a command whose record the log has not yet made durable: its
         // keys are not the store's for good yet.
-        if w.scope_depth > 0 || w.clog_hold || (w.clog_phase == CLOG_LIVE && w.clog.pending()) {
+        if w.scope_depth > 0 || w.batch_open || (w.clog_phase == CLOG_LIVE && w.clog.pending()) {
             return None;
         }
         let rev = store_revision(w);
@@ -3952,7 +4398,7 @@ const RANDOM_FILL: u32 = abi::registry::kernel::RANDOM_FILL;
 #[cfg(feature = "store_provider")]
 const _: () = assert!(
     store_provider::ENTRY_BODY_MAX
-        == wire::CONSENSUS_PROPOSAL_BODY_MAX - 1 - wire::KvCommandHead::LEN
+        == lwire::CONSENSUS_PROPOSAL_BODY_MAX - 1 - lwire::KvCommandHead::LEN
 );
 
 /// Offer one origin entry to consensus on `prov_out`, whole or not at
@@ -3967,12 +4413,12 @@ unsafe fn propose_entry(worker: &mut WorkerState, op: u8, corr: u64, parts: &[&[
     if body_len > store_provider::ENTRY_BODY_MAX {
         return false;
     }
-    let mut frame = [0u8; 3 + wire::CONSENSUS_PROPOSAL_BODY_MAX];
-    let payload = 1 + wire::KvCommandHead::LEN + body_len;
-    frame[0] = wire::MSG_CLIENT_PROPOSAL;
+    let mut frame = [0u8; 3 + lwire::CONSENSUS_PROPOSAL_BODY_MAX];
+    let payload = 1 + lwire::KvCommandHead::LEN + body_len;
+    frame[0] = lwire::MSG_CLIENT_PROPOSAL;
     frame[1..3].copy_from_slice(&(payload as u16).to_le_bytes());
-    frame[3] = wire::LATTICE_ENTRY_TAG;
-    let head = wire::KvCommandHead {
+    frame[3] = lwire::LATTICE_ENTRY_TAG;
+    let head = lwire::KvCommandHead {
         corr_id: corr,
         kpg_id: worker.gc_claim_kpg,
         conn_id: 0,
@@ -3987,7 +4433,7 @@ unsafe fn propose_entry(worker: &mut WorkerState, op: u8, corr: u64, parts: &[&[
     if !head.encode(&mut frame[4..]) {
         return false;
     }
-    let mut at = 4 + wire::KvCommandHead::LEN;
+    let mut at = 4 + lwire::KvCommandHead::LEN;
     for p in parts {
         let Some(d) = frame.get_mut(at..at + p.len()) else {
             return false;
@@ -5018,26 +5464,24 @@ pub extern "C" fn module_new(
 
     unsafe {
         let sys = &*sys_ptr;
-        worker.read_permit_in = dev_channel_port(sys, 0, 1);
-        worker.durability_in = dev_channel_port(sys, 0, 2);
-        worker.lease_revoke_in = dev_channel_port(sys, 0, 3);
-        worker.expire_in = dev_channel_port(sys, 0, 4);
-        worker.epoch_events_in = dev_channel_port(sys, 0, 5);
-        worker.snapshot_import_in = dev_channel_port(sys, 0, 6);
+        worker.committed_in = dev_channel_port(sys, 0, 1);
+        worker.expire_in = dev_channel_port(sys, 0, 2);
+        worker.epoch_events_in = dev_channel_port(sys, 0, 3);
+        worker.snapshot_import_in = dev_channel_port(sys, 0, 4);
         worker.mutations_out = dev_channel_port(sys, 1, 1);
         worker.compaction_floor_out = dev_channel_port(sys, 1, 2);
         worker.snapshot_export_out = dev_channel_port(sys, 1, 3);
-        worker.metrics_out = dev_channel_port(sys, 1, 4);
         worker.lease_request_out = dev_channel_port(sys, 1, 5);
         worker.expiry_out = dev_channel_port(sys, 1, 6);
         worker.install_ack_out = dev_channel_port(sys, 1, 7);
         worker.sweep_out = dev_channel_port(sys, 1, 8);
         worker.prov_out = dev_channel_port(sys, 1, 9);
+        worker.records_out = dev_channel_port(sys, 1, 10);
     }
     // The store twin logs whenever it can provide: a store answers a
     // write in the call, and the log is what makes that answer hold.
     #[cfg(feature = "store_provider")]
-    if worker.state_store == STATE_STORE_DISK && worker.sweep_wrap == 0 {
+    if worker.state_store == STATE_STORE_DISK && worker.sweep_wrap == 0 && worker.committed_in < 0 {
         worker.command_log = 1;
     }
     if worker.command_log != 0 && !unsafe { command_log_new(worker) } {
@@ -5063,8 +5507,8 @@ unsafe fn command_log_new(worker: &mut WorkerState) -> bool {
         dev_log(sys, DISK_LOG_LEVEL, m.as_ptr(), m.len());
         return false;
     }
-    if worker.sweep_wrap != 0 {
-        let m = b"[kvw] command_log refused: consensus orders this worker (sweep_wrap=1)";
+    if worker.sweep_wrap != 0 || worker.committed_in >= 0 {
+        let m = b"[kvw] command_log refused: consensus orders this worker";
         dev_log(sys, DISK_LOG_LEVEL, m.as_ptr(), m.len());
         return false;
     }
@@ -5280,7 +5724,7 @@ unsafe fn drive_expiry_resume(worker: &mut WorkerState) {
 /// differ. The disk provider reclaims through compaction instead and is
 /// left alone here.
 unsafe fn drain_expire(worker: &mut WorkerState) {
-    if worker.syscalls.is_null() {
+    if worker.syscalls.is_null() || copying_memory(worker) {
         return;
     }
     let sys = &*worker.syscalls;
@@ -5427,9 +5871,9 @@ fn step(state: *mut u8) -> StepReturn {
         }
         drain_epoch_events(worker);
         drain_snapshot_ctl(worker);
-        export_step(worker);
-        span_export_step(worker);
-        drain_gc_floor(worker);
+        answer_marker(worker);
+        capture_step(worker);
+        tell_records(worker);
         drain_expire(worker);
         drive_expiry_resume(worker);
         publish_retention_claim(worker);
@@ -5467,14 +5911,27 @@ fn step(state: *mut u8) -> StepReturn {
             spilled = true;
             break;
         }
-        let made_progress = unsafe { drain_commands(worker) };
+        let made_progress = unsafe { drain_next(worker) };
         if !made_progress {
             break;
         }
         budget -= 1;
         drained += 1;
-        if worker.reply_stash_len != 0 {
+        let room = if worker.batch_open {
+            batch_has_room(worker)
+        } else {
+            worker.reply_stash_len == 0
+        };
+        if !room {
             break;
+        }
+    }
+    // What this step's commands logged is synced once, and answered.
+    if worker.batch_open {
+        unsafe {
+            if flush_reply(worker) {
+                flush_events(worker);
+            }
         }
     }
     unsafe { say_working(worker) };
@@ -5490,7 +5947,10 @@ fn step(state: *mut u8) -> StepReturn {
     // hold a linearizable read longer (and, past its deadline, fail it
     // closed); it can never release one early.
     unsafe {
-        if worker.applied_index > worker.published_applied_index && worker.responses_out >= 0 {
+        if worker.committed_in >= 0
+            && worker.applied_index > worker.published_applied_index
+            && worker.responses_out >= 0
+        {
             let sys = &*worker.syscalls;
             // Payload `[partition_id:u16][term:u64][index:u64]` (18 bytes).
             // The partition leads so the router fences per-partition.
@@ -5588,22 +6048,15 @@ fn step(state: *mut u8) -> StepReturn {
         {
             telemetry::emit_counters(
                 &*worker.syscalls,
-                worker.metrics_out,
                 &[worker.m_applied, worker.m_reads, worker.m_snapshot_chunks],
             );
             // App-snapshot refusal counter (id 22) — the memory store
             // is exactly where an over-budget body can refuse.
-            emit_counters_at(
-                &*worker.syscalls,
-                worker.metrics_out,
-                22,
-                &[worker.m_snapshot_refusals],
-            );
+            emit_counters_at(&*worker.syscalls, 22, &[worker.m_snapshot_refusals]);
             // Memory mode reports its effective config too — a scrape
             // must never have to infer the provider from an ABSENCE.
             emit_effective_config_gauges(
                 &*worker.syscalls,
-                worker.metrics_out,
                 worker.state_store,
                 worker.root_path,
                 worker.store_id,
@@ -5620,14 +6073,12 @@ fn step(state: *mut u8) -> StepReturn {
 /// away instead of an inference from missing metrics.
 unsafe fn emit_effective_config_gauges(
     sys: &SyscallTable,
-    chan: i32,
     state_store: u8,
     root_path: u8,
     store_id: u8,
 ) {
     telemetry::emit_gauges(
         sys,
-        chan,
         17,
         &[
             u64::from(state_store),
@@ -5699,31 +6150,26 @@ unsafe fn disk_maintenance(worker: &mut WorkerState) {
             }
             let recovered = matches!(outcome, Ok(Progress::Done));
             if recovered {
-                // Replay idempotence: seed the clock for a
-                // FULL replay — the WAL re-feeds the committed stream
-                // from the start, the revision counter restarts at 0
-                // and is recomputed deterministically over the
-                // replayed commands, and writes the materialization
-                // already reflects (ts at or below the recovered
-                // high-water, verified byte-for-byte) are suppressed.
-                // If the WAL was instead TRUNCATED behind a snapshot
-                // marker, durability installs that marker (RESET +
-                // chunk) before replaying the tail, and the adoption
-                // path re-seeds the clock at the high-water so the
-                // tail's commands recompute their original revisions.
-                worker.disk_replay_floor = worker.disk_state.highest_revision;
-                worker.disk_revision = 0;
+                // Resume at the position the manifest was published at:
+                // the log's next entry is the one after it. The runs may
+                // hold records past it (a flush that froze before its
+                // position was stamped): their entries apply again, and an
+                // op is never published in part, so each replaces its own.
+                let durable = worker.disk_state.durable;
+                worker.disk_state.pending = durable;
+                resume_from(worker, &durable);
+                worker.disk_revision = if worker.committed_in >= 0 || worker.command_log != 0 {
+                    durable.revision
+                } else {
+                    // Nothing will bring an entry again: the runs are the
+                    // store.
+                    worker.disk_state.highest_revision
+                };
+                // `claim` fails only for a second partition.
+                let _ = worker
+                    .core
+                    .reseed(worker.partition_id, durable.index, durable.term);
                 worker.disk_phase = DISK_PHASE_SERVING;
-                // Resume the committed clock the recovered runs were
-                // written against (the manifest carries it). A WAL
-                // replay on top only moves it forward, so this can
-                // never place the clock ahead of the log — but without
-                // it a store whose WAL was compacted past its last tick
-                // comes back at zero, and every record that had already
-                // expired is visible again.
-                if worker.disk_state.committed_clock_ms > worker.committed_now_ms {
-                    worker.committed_now_ms = worker.disk_state.committed_clock_ms;
-                }
                 resume_expiry_service(worker);
                 worker.disk_degraded_steps = 0;
                 worker.disk_hard_faults = 0;
@@ -5739,7 +6185,7 @@ unsafe fn disk_maintenance(worker: &mut WorkerState) {
                 // the periodic degraded line rather than looking like a
                 // silent idle module.
                 worker.disk_io_waits = worker.disk_io_waits.wrapping_add(1);
-                worker.disk_degraded_steps = worker.disk_degraded_steps.saturating_add(1);
+                degraded(worker);
             } else {
                 log_disk_answer(worker, b"[kvw] disk QUARANTINE recover answer=");
                 worker.disk_phase = DISK_PHASE_QUARANTINED;
@@ -5748,24 +6194,14 @@ unsafe fn disk_maintenance(worker: &mut WorkerState) {
         DISK_PHASE_SERVING => {
             // A COMMITTED GC floor above the provider's current one is
             // the only thing that starts a floor-ADVANCING compaction
-            // (the GC-floor contract). `gc_committed_floor` is written by
-            // exactly one function — `drain_gc_floor` — and only from a
-            // committed record, so there is no route from a claim or a
-            // proposal to this line.
-            // A chunked flush already holds an open run file. It must
-            // be driven to completion FIRST, and no compaction may
-            // start meanwhile: `compact` refuses with `Backpressure`
-            // while a flush is in flight, and this arm `return`s on
-            // that refusal — so entering it would starve the very
-            // flush that has to finish before compaction can proceed.
-            // Flush first, compact after, and the cycle cannot form.
-            if !worker.disk_flush_active
-                && !worker.disk_compact_active
-                && worker.gc_committed_floor > worker.disk_state.compaction_floor
-            {
-                worker.disk_compact_active = true;
-                worker.disk_compact_cursor = 0;
-                worker.disk_compact_floor = worker.gc_committed_floor;
+            // (the GC-floor contract). A flush in flight already holds an
+            // open run file and goes first: `compact` refuses while it runs.
+            if !worker.disk_flush_active && !worker.disk_compact_active {
+                if let Some(floor) = enforceable_floor(worker) {
+                    worker.disk_compact_active = true;
+                    worker.disk_compact_cursor = 0;
+                    worker.disk_compact_floor = floor;
+                }
             }
             // Space-driven BACKGROUND merge, armed well before the run set
             // fills. Without it runs only ever merge at MAX_RUNS (a refused
@@ -5773,12 +6209,12 @@ unsafe fn disk_maintenance(worker: &mut WorkerState) {
             // so on a steady write trickle the run count grows without bound
             // — and the READ side pays for it: every merged walk opens every
             // run, and a version scan visits every run's blocks in its span.
-            // Merging at 3 runs keeps the per-walk run count a constant.
-            // Same merge the MAX_RUNS branch runs: floor already in force,
-            // reclaims nothing, pure run-count hygiene.
+            // Only the newest runs of a size are merged, so the count stays
+            // bounded without rewriting the whole store each time. The
+            // floor stays the one in force: it reclaims nothing.
             if !worker.disk_flush_active
                 && !worker.disk_compact_active
-                && worker.disk_state.run_count as usize >= RUN_MERGE_THRESHOLD
+                && worker.disk_state.merge_due()
             {
                 worker.disk_compact_active = true;
                 worker.disk_compact_cursor = 0;
@@ -5815,7 +6251,11 @@ unsafe fn disk_maintenance(worker: &mut WorkerState) {
                 let step_t0 = now_us(worker);
                 let outcome = {
                     let mut store = DiskStore::new(&mut worker.disk_state, &mut worker.fs_storage);
-                    store.compact(floor, cursor)
+                    if floor > store.state.compaction_floor {
+                        store.compact(floor, cursor)
+                    } else {
+                        store.merge(floor, cursor)
+                    }
                 };
                 worker.disk_compact_steps = worker.disk_compact_steps.wrapping_add(1);
                 // Compaction is bounded per step like the flush, but it
@@ -5877,7 +6317,7 @@ unsafe fn disk_maintenance(worker: &mut WorkerState) {
                     Err(StoreError::Backpressure) => {
                         worker.disk_flush_backpressure =
                             worker.disk_flush_backpressure.wrapping_add(1);
-                        worker.disk_degraded_steps = worker.disk_degraded_steps.saturating_add(1);
+                        degraded(worker);
                     }
                     Err(_) => {
                         // Hard fault. Compaction is pure maintenance:
@@ -5885,7 +6325,7 @@ unsafe fn disk_maintenance(worker: &mut WorkerState) {
                         // published truth, so retry within budget
                         // rather than losing the store outright.
                         worker.disk_compact_active = false;
-                        worker.disk_degraded_steps = worker.disk_degraded_steps.saturating_add(1);
+                        degraded(worker);
                         worker.disk_hard_faults = worker.disk_hard_faults.saturating_add(1);
                         if worker.disk_hard_faults >= DISK_HARD_FAULT_BUDGET {
                             log_disk_answer(worker, b"[kvw] disk QUARANTINE compact answer=");
@@ -6005,14 +6445,6 @@ unsafe fn disk_maintenance(worker: &mut WorkerState) {
                         worker.disk_fence_steps = 0;
                         worker.disk_flush_completions =
                             worker.disk_flush_completions.wrapping_add(1);
-                        if worker.disk_capture_after_flush {
-                            // The capture that asked for this flush: the
-                            // manifest now names the applied position
-                            // the memtable held when it froze.
-                            worker.disk_capture_after_flush = false;
-                            worker.m_cap_emit = worker.m_cap_emit.wrapping_add(1);
-                            emit_snapshot_chunks(worker, &*worker.syscalls);
-                        }
                     }
                     Err(StoreError::Backpressure) => {
                         // Refused before any I/O: the run set is full,
@@ -6028,7 +6460,7 @@ unsafe fn disk_maintenance(worker: &mut WorkerState) {
                         // stall shows up on both channels.
                         worker.disk_flush_backpressure =
                             worker.disk_flush_backpressure.wrapping_add(1);
-                        worker.disk_degraded_steps = worker.disk_degraded_steps.saturating_add(1);
+                        degraded(worker);
                         if worker.disk_state.run_count as usize >= kv_store::disk_store::MAX_RUNS {
                             worker.disk_compact_active = true;
                             worker.disk_compact_cursor = 0;
@@ -6049,7 +6481,7 @@ unsafe fn disk_maintenance(worker: &mut WorkerState) {
                         // the first device hiccup is a permanent,
                         // unrecoverable loss of the store.
                         worker.disk_flush_failures = worker.disk_flush_failures.wrapping_add(1);
-                        worker.disk_degraded_steps = worker.disk_degraded_steps.saturating_add(1);
+                        degraded(worker);
                         worker.disk_hard_faults = worker.disk_hard_faults.saturating_add(1);
                         if worker.disk_hard_faults >= DISK_HARD_FAULT_BUDGET {
                             log_disk_answer(worker, b"[kvw] disk QUARANTINE flush answer=");
@@ -6061,6 +6493,37 @@ unsafe fn disk_maintenance(worker: &mut WorkerState) {
         }
         _ => {} // QUARANTINED: hold everything (fail closed)
     }
+}
+
+/// A step of storage work that got nowhere. A full device is not one: it is
+/// waited out, however long that takes.
+fn degraded(worker: &mut WorkerState) {
+    if !worker.disk_state.device_full() {
+        worker.disk_degraded_steps = worker.disk_degraded_steps.saturating_add(1);
+    }
+}
+
+/// The committed GC floor as far as this store may enforce it now
+/// (`kv_store::reclaim_floor`: a live hold, or what a restart would read
+/// again, keeps it back), or `None` while that is no higher than the floor
+/// in force. Asked once per floor, then on a slow cadence: a hold can last.
+unsafe fn enforceable_floor(worker: &mut WorkerState) -> Option<u64> {
+    let wanted = worker.gc_committed_floor;
+    let in_force = worker.disk_state.compaction_floor;
+    if wanted <= in_force
+        || (worker.floor_asked == wanted
+            && worker.step_ctr.wrapping_sub(worker.floor_asked_step) < FLOOR_ASK_STEPS)
+    {
+        return None;
+    }
+    let now_ms = worker.committed_now_ms;
+    let store = DiskStore::new(&mut worker.disk_state, &mut worker.fs_storage);
+    let mut mat = DiskMaterializer::new(store, worker.disk_revision);
+    // `None`: the device deferred the read of the holds. Next step.
+    let floor = kv_store::reclaim_floor(&mut mat, wanted, now_ms)?;
+    worker.floor_asked = wanted;
+    worker.floor_asked_step = worker.step_ctr;
+    (floor > in_force).then_some(floor)
 }
 
 /// Delete one queued retired run file now, whatever else is wanted: the
@@ -6084,10 +6547,12 @@ unsafe fn drain_retirements_now(worker: &mut WorkerState) {
 unsafe fn drain_retirements(worker: &mut WorkerState) {
     if worker.state_store != STATE_STORE_DISK
         || worker.disk_phase != DISK_PHASE_SERVING
-        || worker.disk_flush_active
-        || worker.disk_flush_wanted
-        || worker.disk_compact_active
         || worker.disk_state.retire_count == 0
+        // On a full device these give the room the others wait for.
+        || (!worker.disk_state.device_full()
+            && (worker.disk_flush_active
+                || worker.disk_flush_wanted
+                || worker.disk_compact_active))
     {
         return;
     }
@@ -6144,9 +6609,7 @@ unsafe fn disk_fence_watchdog(worker: &mut WorkerState) {
         if !store.any_fence_active() {
             0u8
         } else {
-            (u8::from(store.capture_active()))
-                | (u8::from(store.install_active()) << 1)
-                | (u8::from(store.compact_active()) << 2)
+            u8::from(store.install_active()) << 1 | u8::from(store.compact_active()) << 2
         }
     };
     if held == 0 {
@@ -6163,14 +6626,9 @@ unsafe fn disk_fence_watchdog(worker: &mut WorkerState) {
     }
     worker.disk_fence_steps = 0;
     worker.disk_fence_aborts = worker.disk_fence_aborts.wrapping_add(1);
-    // An aborted install leaves the store EMPTY by REPLACE semantics,
-    // so the position it was going to adopt must not be claimed and any
-    // half-accumulated chunk stream is dropped.
+    // An aborted install leaves the store EMPTY by REPLACE semantics.
     if held & 0b010 != 0 {
-        worker.importing = false;
-        worker.import_len = 0;
-        worker.applied_term = 0;
-        worker.applied_index = 0;
+        fail_install(worker, b"stalled");
     }
     // A compaction abandoned mid-flight must not be resumed: its cursor
     // refers to a fence that no longer exists.
@@ -6182,7 +6640,7 @@ unsafe fn disk_fence_watchdog(worker: &mut WorkerState) {
         let mut buf = [0u8; 96];
         let mut n = write_prefix(&mut buf, 0, b"[kvw] disk FENCE ABORT held=");
         n = write_dec(&mut buf, n, u64::from(held));
-        n = write_prefix(&mut buf, n, b" (1=capture 2=install 4=compact) steps=");
+        n = write_prefix(&mut buf, n, b" (2=install 4=compact) steps=");
         n = write_dec(&mut buf, n, u64::from(DISK_FENCE_STALL_BUDGET));
         dev_log(&*worker.syscalls, DISK_LOG_LEVEL, buf.as_ptr(), n);
     }
@@ -6193,8 +6651,7 @@ unsafe fn disk_fence_watchdog(worker: &mut WorkerState) {
 ///
 /// Two channels, because they fail differently:
 ///
-/// - **Metrics** (`metrics_out` → adapter_metrics → operations
-///   `/metrics`). The scrape survives a wedged request
+/// - **Metrics** (the telemetry ring → `fluxor-collect`). The scrape survives a wedged request
 ///   path, so this is the reliable channel. Ids follow the manifest's
 ///   `[observability] metrics` order: 0-2 the pre-existing counters,
 ///   9-13 the disk counters, 3-8 the disk gauges.
@@ -6216,12 +6673,10 @@ unsafe fn disk_observe(worker: &mut WorkerState) {
         worker.disk_observe_ms = now;
         telemetry::emit_counters(
             sys,
-            worker.metrics_out,
             &[worker.m_applied, worker.m_reads, worker.m_snapshot_chunks],
         );
         telemetry::emit_gauges(
             sys,
-            worker.metrics_out,
             3,
             &[
                 u64::from(worker.disk_phase),
@@ -6239,7 +6694,6 @@ unsafe fn disk_observe(worker: &mut WorkerState) {
         // Counters share the same declaration order, continuing at 9.
         emit_counters_at(
             sys,
-            worker.metrics_out,
             9,
             &[
                 worker.disk_flush_attempts,
@@ -6252,19 +6706,12 @@ unsafe fn disk_observe(worker: &mut WorkerState) {
                 worker.gc_claims_published,
             ],
         );
-        emit_effective_config_gauges(
-            sys,
-            worker.metrics_out,
-            worker.state_store,
-            worker.root_path,
-            worker.store_id,
-        );
+        emit_effective_config_gauges(sys, worker.state_store, worker.root_path, worker.store_id);
         // Commit-timestamp assignment counters (ids 20, 21), the
         // app-snapshot refusal counter (id 22) and the chunk sweeps
         // (ids 23, 24).
         emit_counters_at(
             sys,
-            worker.metrics_out,
             20,
             &[
                 worker.m_ts_stamped,
@@ -6338,9 +6785,7 @@ unsafe fn disk_observe(worker: &mut WorkerState) {
     // for how long — the direct readout of the starvation invariant.
     n = write_prefix(&mut buf, n, b" fence=");
     let store = DiskStore::new(&mut worker.disk_state, &mut worker.fs_storage);
-    let held = (u8::from(store.capture_active()))
-        | (u8::from(store.install_active()) << 1)
-        | (u8::from(store.compact_active()) << 2);
+    let held = u8::from(store.install_active()) << 1 | u8::from(store.compact_active()) << 2;
     n = write_dec(&mut buf, n, u64::from(held));
     n = write_prefix(&mut buf, n, b" fs=");
     n = write_dec(&mut buf, n, u64::from(worker.disk_fence_steps));
@@ -6456,10 +6901,7 @@ fn answer_magnitude(e: i32) -> u64 {
 /// `telemetry::emit_counters` with a manifest id offset, so one module
 /// can emit two disjoint counter ranges out of the same declaration
 /// order (ids 0-2 and 9-13 here).
-unsafe fn emit_counters_at(sys: &SyscallTable, chan: i32, base: u16, values: &[u64]) {
-    if chan < 0 {
-        return;
-    }
+unsafe fn emit_counters_at(sys: &SyscallTable, base: u16, values: &[u64]) {
     let me = dev_self_index(sys);
     if me < 0 {
         return;
@@ -6468,15 +6910,7 @@ unsafe fn emit_counters_at(sys: &SyscallTable, chan: i32, base: u16, values: &[u
     let counter = abi::contracts::telemetry::METRIC_COUNTER;
     let mut i: u16 = 0;
     while (i as usize) < values.len() {
-        dev_telemetry_metric(
-            sys,
-            chan,
-            me as u16,
-            t,
-            counter,
-            base + i,
-            values[i as usize],
-        );
+        dev_telemetry_metric(sys, -1, me as u16, t, counter, base + i, values[i as usize]);
         i += 1;
     }
 }
@@ -6578,46 +7012,6 @@ unsafe fn log_disk_answer(worker: &mut WorkerState, prefix: &[u8]) {
     dev_log(&*worker.syscalls, DISK_LOG_LEVEL, buf.as_ptr(), n);
 }
 
-/// Pull at most one `MSG_GC_FLOOR_COMMITTED` per tick off the
-/// `durability` port and adopt it as the authorized reclamation floor.
-///
-/// **This is the only writer of `gc_committed_floor`, and
-/// `gc_committed_floor` is the only thing that lets compaction advance
-/// (the reclamation gate).** Everything else in the retention path —
-/// claims, candidates, operator config, the coordinator's proposal —
-/// produces *inputs to a decision*. This produces the decision.
-///
-/// Monotone: a floor at-or-below the one we already hold is ignored,
-/// because a floor that retreated would suggest history came back, and
-/// it never does. Anything that does not decode as a well-formed
-/// record is dropped entirely rather than partially believed.
-unsafe fn drain_gc_floor(worker: &mut WorkerState) {
-    let sys_ptr = worker.syscalls;
-    if sys_ptr.is_null() || worker.durability_in < 0 {
-        return;
-    }
-    let sys = &*sys_ptr;
-    let mut buf = [0u8; ENVELOPE_HDR + 128];
-    let Some((kind, payload_len)) = read_envelope(
-        &mut worker.durability_inbox,
-        sys,
-        worker.durability_in,
-        &mut buf,
-    ) else {
-        return;
-    };
-    if kind != MSG_GC_FLOOR_COMMITTED || payload_len != GC_FLOOR_WIRE_LEN {
-        return; // other durability traffic, or a malformed record
-    }
-    let Some(rec) = GcFloorRecord::decode(&buf[..GC_FLOOR_WIRE_LEN]) else {
-        return;
-    };
-    if rec.floor_revision > worker.gc_committed_floor {
-        worker.gc_committed_floor = rec.floor_revision;
-        worker.gc_floor_commits = worker.gc_floor_commits.wrapping_add(1);
-    }
-}
-
 /// Publish this worker's ACTIVE-READ retention claim.
 ///
 /// Republished on a cadence rather than on change because the claim
@@ -6634,9 +7028,13 @@ unsafe fn publish_retention_claim(worker: &mut WorkerState) {
     }
     let sys = &*worker.syscalls;
     let floor = match worker.gc_claim_mode {
-        // Tighter claim: nothing below the last exported snapshot is
-        // needed to reconstruct this range.
-        GC_CLAIM_MODE_SNAPSHOT => worker.gc_snapshot_revision,
+        // Tighter claim: a restart applies the log from the position the
+        // manifest was published at, so nothing below its revision is read
+        // again. The memory store, rebuilt whole, keeps no history.
+        GC_CLAIM_MODE_SNAPSHOT if worker.state_store == STATE_STORE_DISK => {
+            worker.disk_state.durable.revision
+        }
+        GC_CLAIM_MODE_SNAPSHOT => worker.store.revision,
         // `pin` (default): retain everything. See the param docs.
         _ => 0,
     };
@@ -6736,1005 +7134,518 @@ unsafe fn drain_epoch_events(worker: &mut WorkerState) {
     }
 }
 
-/// Largest state body this worker can move. Clustor's `durability`
-/// caps a snapshot body at 16 KiB, but our own transfer buffer is the
-/// tighter constraint.
-const SNAPSHOT_BODY_MAX: usize = SCRATCH_BUF_SIZE - APP_SNAPSHOT_HDR;
-/// Longest span bound a span request may carry.
-const SPAN_BOUND_MAX: usize = 256;
-/// Span-copy chunk frames one step writes at most (the channel's room
-/// bounds it sooner).
-const SPAN_FRAMES_PER_STEP: usize = 8;
-
-/// Service one app-snapshot control message per tick.
+/// Service the snapshot-control channel: durability's capture requests, and
+/// the images it has this worker install (its own snapshot at boot, or a
+/// leader's). Every frame names its partition in clustor's partitioned
+/// envelope; what an image's frames mean is `committed_core`'s to say.
 ///
-/// Implements the app side of clustor's app-snapshot contract. All
-/// three inbound opcodes share `snapshot_import`:
-///   * `MSG_APP_SNAPSHOT_REQUEST` — encode current state and reply on
-///     `snapshot_export` as a `MSG_APP_SNAPSHOT_CHUNK` stream.
-///   * `MSG_APP_SNAPSHOT_RESET` — discard state; chunks follow.
-///   * `MSG_APP_SNAPSHOT_CHUNK` — accumulate, and on `done` install.
-///
-/// Both directions fail CLOSED. A state too large to encode produces
-/// no reply at all, which stalls compaction (log keeps growing — safe)
-/// rather than shipping a truncated body that would silently lose keys
-/// on the next restore. A malformed or short chunk stream leaves the
-/// store freshly initialised rather than half-applied; the node then
-/// catches up from the leader, which is the correct recovery.
+/// A frame is taken once it is placed. While the store has not taken a
+/// chunk, or an acknowledgement waits for room, the channel holds the rest.
 unsafe fn drain_snapshot_ctl(worker: &mut WorkerState) {
-    let sys_ptr = worker.syscalls;
-    if sys_ptr.is_null() || worker.snapshot_import_in < 0 {
+    if worker.syscalls.is_null() || worker.snapshot_import_in < 0 {
         return;
     }
     if worker.state_store == STATE_STORE_DISK && worker.disk_phase != DISK_PHASE_SERVING {
-        // Not safe to act on ANY snapshot-ctl message yet — and the
-        // boot-restore RESET from durability may already be queued.
-        // Leave the channel unread (backpressure) rather than draining
-        // and dropping: a consumed-then-ignored RESET would silently
-        // lose the whole boot restore.
+        // What the store holds is not known yet, so no image can be judged
+        // against it: the channel keeps the boot restore meanwhile.
         return;
     }
-    if worker.span_active {
-        // A span copy owns `snapshot_export` until its last batch is
-        // taken: an answer to anything read now would interleave with it.
-        // The channel holds what arrives meanwhile.
-        return;
-    }
-    let sys = &*sys_ptr;
-    // A portable chunk the store refused for now is retried before the
-    // next is read: the channel holds the rest of the stream meanwhile.
-    if worker.import_pend_len > 0 && !install_pending(worker, sys) {
-        return;
-    }
-    let mut env = [0u8; ENVELOPE_HDR + SCRATCH_BUF_SIZE];
-    let Some((kind, payload_len)) = read_envelope(
-        &mut worker.snapshot_import_inbox,
-        sys,
-        worker.snapshot_import_in,
-        &mut env,
-    ) else {
-        return;
-    };
-    if payload_len < 16 {
-        return;
-    }
-    worker.scratch[..payload_len].copy_from_slice(&env[..payload_len]);
-    let term = le_u64(&worker.scratch[0..8]);
-    let index = le_u64(&worker.scratch[8..16]);
-
-    match kind {
-        MSG_APP_SNAPSHOT_REQUEST => {
-            worker.m_cap_req = worker.m_cap_req.wrapping_add(1);
-            if worker.snapshot_export_out < 0 || worker.applied_index == 0 {
-                // Nothing replicated applied yet — there is no position
-                // we could honestly label a body with, so stay silent.
-                return;
-            }
-            // The disk store's marker is labelled at the MANIFEST's
-            // applied position, which only a flush publish moves. An
-            // idle control plane writes too little to reach the flush
-            // watermark, so without this the manifest stays at 0 (or
-            // far behind), the marker is withheld (or stale), no
-            // snapshot ever lands, and the log is replayed whole at
-            // every boot. Ask for the flush now and answer when it
-            // publishes; an empty memtable has nothing to publish, so
-            // the marker stands at what the manifest already says.
-            if worker.state_store == STATE_STORE_DISK
-                && worker.disk_state.durable_applied_index < worker.applied_index
-                && worker.disk_state.mem_count > 0
-            {
-                worker.disk_flush_wanted = true;
-                worker.disk_capture_after_flush = true;
-                worker.m_cap_ask = worker.m_cap_ask.wrapping_add(1);
-                return;
-            }
-            worker.m_cap_emit = worker.m_cap_emit.wrapping_add(1);
-            emit_snapshot_chunks(worker, sys);
+    let sys = &*worker.syscalls;
+    let mut frame = [0u8; APP_SNAPSHOT_FRAME_MAX];
+    for _ in 0..SNAPSHOT_FRAMES_PER_STEP {
+        if !send_install_ack(worker) || (worker.import_pending && !install_chunk(worker)) {
+            return;
         }
-        MSG_APP_SNAPSHOT_SPAN_REQUEST => {
-            // Elastic split: ship ONLY the requested span to a
-            // demand-provisioned partition. Body after [term:8][index:8]:
-            // [start_len:u16][start][end_len:u16][end]. Bounds are copied
-            // out first because the emit path reuses `worker.scratch`.
-            // No applied_index gate: a span copy is labelled state, not a
-            // raft snapshot of THIS partition — a direct-apply source has a
-            // valid store at index 0.
-            if worker.snapshot_export_out < 0 || payload_len < 20 {
-                return;
-            }
-            let p = &worker.scratch;
-            let sl = u16::from_le_bytes([p[16], p[17]]) as usize;
-            let el_off = 18 + sl;
-            if sl > SPAN_BOUND_MAX || el_off + 2 > payload_len {
-                return;
-            }
-            let el = u16::from_le_bytes([p[el_off], p[el_off + 1]]) as usize;
-            if el > SPAN_BOUND_MAX || el_off + 2 + el > payload_len {
-                return;
-            }
-            worker.span_cursor[..sl].copy_from_slice(&p[18..18 + sl]);
-            worker.span_end[..el].copy_from_slice(&p[el_off + 2..el_off + 2 + el]);
-            worker.span_cursor_len = sl;
-            worker.span_end_len = el;
-            worker.span_active = true;
-            worker.span_reset_sent = false;
-            worker.span_more = false;
-            worker.span_len = 0;
-            worker.span_sent = 0;
-            worker.span_since_ms = dev_millis(sys);
-            span_export_step(worker);
-        }
-        MSG_APP_SNAPSHOT_EXPORT_REQUEST => {
-            if worker.snapshot_export_out < 0 || payload_len < 20 {
-                return;
-            }
-            // A new ask supersedes one under way: its peer gave up on it.
-            export_abort(worker);
-            worker.xfer_id = u32::from_le_bytes([
-                worker.scratch[16],
-                worker.scratch[17],
-                worker.scratch[18],
-                worker.scratch[19],
-            ]);
-            worker.xfer_active = true;
-            worker.xfer_begun = false;
-            worker.xfer_since_ms = dev_millis(sys);
-        }
-        MSG_APP_SNAPSHOT_RESET => {
-            // A snapshot at or below the applied position is state this
-            // store already holds, and more: raft keeps its log past such
-            // an install (it is covered by its own log), so the entries
-            // after the snapshot are never delivered again. Installed, it
-            // would rewind the store below them and lose them. The store
-            // is left as it stands; the stream is drained and
-            // acknowledged, so the hand-off completes.
-            if !worker.importing && worker.applied_index != 0 && index <= worker.applied_index {
-                worker.import_covered = index;
-                let mut buf = [0u8; 96];
-                let mut n = write_prefix(&mut buf, 0, b"[kvw] install covered: index=");
-                n = write_dec(&mut buf, n, index);
-                n = write_prefix(&mut buf, n, b" applied=");
-                n = write_dec(&mut buf, n, worker.applied_index);
-                log_line(worker, &buf, n);
-                return;
-            }
-            worker.import_covered = 0;
-            // A new install supersedes a portable one still streaming.
-            if worker.import_stream {
-                if worker.state_store == STATE_STORE_DISK {
-                    let mut store = DiskStore::new(&mut worker.disk_state, &mut worker.fs_storage);
-                    store.abort_fences();
-                }
-                worker.import_stream = false;
-                worker.import_pend_len = 0;
-            }
-            if worker.state_store == STATE_STORE_DISK {
-                if worker.disk_phase != DISK_PHASE_SERVING {
-                    return; // fail closed: not safe to install yet
-                }
-                // NOTHING destructive here. The body may be a
-                // DISK-RESIDENT marker (the store already holds the
-                // state and must be ADOPTED, not destroyed), and which
-                // kind it is only becomes known once the stream header
-                // arrives — so the provider install (which destroys the
-                // materialization as its first act) is deferred to the
-                // completed stream in the CHUNK arm.
-            } else {
-                // Memory table: discard up front so a chunk stream that
-                // never completes can't leave a half-old, half-new
-                // store behind (re-init is free here).
-                worker.store.init();
-            }
-            worker.applied_term = term;
-            worker.applied_index = index;
-            worker.import_len = 0;
-            worker.import_span_merge = false;
-            worker.importing = true;
-        }
-        MSG_APP_SNAPSHOT_DURABLE => {
-            // Durability certifies the snapshot at `index` is persisted
-            // (body written crash-atomically AND its boot pointer). Only
-            // now may the GC-snapshot claim advance. Promote the pending
-            // export iff this ack covers the position it was labelled with;
-            // a superseding export left a higher pending index and waits
-            // for its own ack, and an ack for a snapshot this worker never
-            // labelled (pending == 0) is ignored. Under-advancing is safe;
-            // over-advancing past a non-durable snapshot is never safe.
-            if worker.gc_snapshot_pending_index != 0 && index >= worker.gc_snapshot_pending_index {
-                worker.gc_snapshot_revision = worker.gc_snapshot_pending_revision;
-                worker.gc_snapshot_pending_index = 0;
+        let (partition, kind, len) =
+            match wire_channels::peek_partitioned(sys, worker.snapshot_import_in, &mut frame) {
+                wire_channels::Read::Frame((p, t), n) => (p, t, n),
+                // Larger than any frame of this channel: dropped whole.
+                wire_channels::Read::Oversize(_) => continue,
+                wire_channels::Read::Empty => return,
+            };
+        if partition == worker.partition_id {
+            let payload = &frame[..usize::from(len)];
+            match committed_core::capture_request(kind, payload) {
+                Some(what) => request_capture(worker, what),
+                None => install_frame(worker, kind, payload),
             }
         }
-        MSG_APP_SNAPSHOT_CHUNK => {
-            if worker.import_covered != 0 && index == worker.import_covered {
-                if payload_len >= APP_SNAPSHOT_HDR && worker.scratch[24] != 0 {
-                    worker.import_covered = 0;
-                    ack_install(worker, index);
-                }
-                return;
-            }
-            if !worker.importing || payload_len < APP_SNAPSHOT_HDR {
-                return;
-            }
-            let offset = le_u64(&worker.scratch[16..24]) as usize;
-            let done = worker.scratch[24] != 0;
-            let body_len = payload_len - APP_SNAPSHOT_HDR;
-            // A disk store's own body is a DISK-RESIDENT marker (header
-            // only); anything else is a portable copy, which streams
-            // straight into the store's REPLACE install.
-            if worker.state_store == STATE_STORE_DISK && offset == 0 && !worker.import_stream {
-                let b = &worker.scratch[APP_SNAPSHOT_HDR..payload_len];
-                let marker = b.len() >= 8
-                    && u32::from_le_bytes([b[0], b[1], b[2], b[3]]) == SNAP_MAGIC
-                    && u16::from_le_bytes([b[6], b[7]]) & SNAP_FLAG_DISK_RESIDENT != 0;
-                if !marker {
-                    worker.import_stream = true;
-                    worker.import_len = 0;
-                }
-            }
-            if worker.import_stream {
-                if body_len > SNAPSHOT_BODY_MAX {
-                    import_stream_fail(worker);
-                    return;
-                }
-                worker.import_buf[..body_len]
-                    .copy_from_slice(&worker.scratch[APP_SNAPSHOT_HDR..payload_len]);
-                worker.import_pend_len = body_len;
-                worker.import_pend_off = offset as u64;
-                worker.import_pend_done = done;
-                if body_len == 0 && !done {
-                    worker.import_pend_len = 0;
-                    return;
-                }
-                // An empty last chunk still ends the stream.
-                if body_len == 0 {
-                    worker.import_pend_len = usize::MAX;
-                }
-                install_pending(worker, sys);
-                return;
-            }
-            // Strict in-order accumulation; a gap aborts the install.
-            if offset != worker.import_len || offset + body_len > SNAPSHOT_BODY_MAX {
-                worker.importing = false;
-                worker.import_len = 0;
-                // Release the provider's install fence too. Dropping
-                // only the worker-side accumulator left `install.active`
-                // latched inside the store with no code path remaining
-                // that would ever clear it — and that fence refuses
-                // BOTH `apply` and `flush`, so the write path was dead
-                // from this line onward. The watchdog would eventually
-                // catch it; releasing it at the source means the store
-                // is never starved in the first place.
-                if worker.state_store == STATE_STORE_DISK {
-                    let mut store = DiskStore::new(&mut worker.disk_state, &mut worker.fs_storage);
-                    store.abort_fences();
-                }
-                worker.applied_term = 0;
-                worker.applied_index = 0;
-                return;
-            }
-            worker.import_buf[offset..offset + body_len]
-                .copy_from_slice(&worker.scratch[APP_SNAPSHOT_HDR..payload_len]);
-            worker.import_len = offset + body_len;
-            if done {
-                let total = worker.import_len;
-                // DISK-RESIDENT marker: the body certifies that the
-                // state up to its applied position lives in THIS
-                // node's manifest-named runs. Adopt the local store
-                // (identity-checked) instead of destroying it — but only
-                // if the manifest recovery served covers that position.
-                // The log behind the marker is compacted, so a store
-                // recovered at an older generation (recovery serves the
-                // other manifest slot when the newer one's runs did not
-                // survive) cannot be brought forward by replay: adopting
-                // it would label it at the marker's index and skip the
-                // writes between. A node whose local store doesn't match
-                // fails CLOSED: applied stays 0 and the store is
-                // untouched — it must catch up from the leader, not
-                // fabricate state.
-                if worker.state_store == STATE_STORE_DISK
-                    && total >= SNAP_HDR_LEN
-                    && u32::from_le_bytes([
-                        worker.import_buf[0],
-                        worker.import_buf[1],
-                        worker.import_buf[2],
-                        worker.import_buf[3],
-                    ]) == SNAP_MAGIC
-                    && u16::from_le_bytes([worker.import_buf[4], worker.import_buf[5]])
-                        == SNAP_FORMAT_VERSION
-                    && u16::from_le_bytes([worker.import_buf[6], worker.import_buf[7]])
-                        & SNAP_FLAG_DISK_RESIDENT
-                        != 0
-                {
-                    let hdr_gen = u32::from_le_bytes([
-                        worker.import_buf[16],
-                        worker.import_buf[17],
-                        worker.import_buf[18],
-                        worker.import_buf[19],
-                    ]);
-                    let marker_index = le_u64(&worker.import_buf[8..16]);
-                    let adopted = worker.disk_phase == DISK_PHASE_SERVING
-                        && hdr_gen == worker.disk_state.range_generation
-                        && worker.disk_state.generation > 0
-                        && marker_index <= worker.disk_state.durable_applied_index;
-                    // The marker's clock frontier stands whether or not
-                    // the local store is adopted: it is a fact about
-                    // the log this node is following, and the records
-                    // it certifies carry deadlines measured against it.
-                    let frontier = le_u64(&worker.import_buf[SNAP_HDR_CLOCK_OFF..SNAP_HDR_LEN]);
-                    if frontier > worker.committed_now_ms {
-                        worker.committed_now_ms = frontier;
-                        worker.disk_state.committed_clock_ms = frontier;
-                    }
-                    if adopted {
-                        // Keep the RESET's (term, index) and the store
-                        // exactly as recovered, and RESUME the revision
-                        // clock at the store's high-water: the WAL tail
-                        // beyond the marker replays on top, each command
-                        // recomputing the same revision it was
-                        // originally assigned (floor+1, floor+2, …).
-                        // Without the re-seed the clock restarts at the
-                        // tail and every run version sits invisibly
-                        // above the read horizon.
-                        worker.disk_revision = worker.disk_state.highest_revision;
-                        worker.disk_replay_floor = worker.disk_state.highest_revision;
-                    } else {
-                        worker.applied_term = 0;
-                        worker.applied_index = 0;
-                    }
-                    if adopted {
-                        // The scheduler's queue and clock are arena-only
-                        // and did not survive whatever brought this node
-                        // back; hand it the frontier.
-                        resume_expiry_service(worker);
-                    }
-                    worker.importing = false;
-                    worker.import_len = 0;
-                    return;
-                }
-                let installed = if worker.state_store == STATE_STORE_DISK {
-                    // Full-fidelity body: run the provider's REPLACE
-                    // install as one self-starting final chunk (it
-                    // destroys the materialization first, re-validates
-                    // every record, and aborts to an EMPTY store on any
-                    // inconsistency).
-                    let req = SnapshotRequest {
-                        applied_index: worker.applied_index,
-                        range_generation: worker.disk_state.range_generation,
-                    };
-                    // Stamp BEFORE installing: the install flushes
-                    // through `flush_inner` when its staging memtable
-                    // fills, and every manifest those flushes publish
-                    // must carry the SNAPSHOT's applied position, not
-                    // whatever the store held before the RESET.
-                    worker.disk_state.pending_applied_index = worker.applied_index;
-                    worker.disk_state.pending_applied_term = worker.applied_term;
-                    let outcome = {
-                        let mut store =
-                            DiskStore::new(&mut worker.disk_state, &mut worker.fs_storage);
-                        let r = store.install(
-                            req,
-                            SnapshotChunk {
-                                offset: 0,
-                                data: &worker.import_buf[..total],
-                                last: true,
-                            },
-                        );
-                        if r == Err(StoreError::Backpressure) && store.install_active() {
-                            // One-shot: nothing asks this chunk again, so an
-                            // install the device made wait part-way is
-                            // abandoned — EMPTY, as every failed install
-                            // leaves the store — and the snapshot is asked
-                            // for again.
-                            store.abort_fences();
-                        }
-                        r
-                    };
-                    if matches!(outcome, Ok(Progress::Done)) {
-                        // `install` adopted the header's frontier into
-                        // the store; the state machine must run on the
-                        // same one.
-                        if worker.disk_state.committed_clock_ms > worker.committed_now_ms {
-                            worker.committed_now_ms = worker.disk_state.committed_clock_ms;
-                        }
-                        // Snapshot install: the state corresponds to
-                        // the RESET's applied position and the WAL
-                        // resumes AFTER it, so the revision counter
-                        // continues from the snapshot's high-water —
-                        // no replay window (floor == revision).
-                        worker.disk_revision = worker.disk_state.highest_revision;
-                        worker.disk_replay_floor = worker.disk_state.highest_revision;
-                        true
-                    } else {
-                        false
-                    }
-                } else {
-                    let body = &worker.import_buf[..total];
-                    let ok = if worker.import_span_merge {
-                        worker.store.snapshot_merge(body)
-                    } else {
-                        worker.store.snapshot_decode(body)
-                    };
-                    if ok {
-                        // The records are back; so must be the clock
-                        // they were deadlined against. Their `expiry_ms`
-                        // is ABSOLUTE against it, so resuming at zero
-                        // would make every already-expired record
-                        // visible again and re-age the survivors from
-                        // the start.
-                        let frontier = KvStore::snapshot_clock_ms(&worker.import_buf[..total]);
-                        if frontier > worker.committed_now_ms {
-                            worker.committed_now_ms = frontier;
-                        }
-                    }
-                    ok
-                };
-                worker.import_span_merge = false;
-                if installed
-                    && worker.state_store != STATE_STORE_DISK
-                    && u16::from_le_bytes([worker.import_buf[6], worker.import_buf[7]])
-                        & SNAPSHOT_FLAG_SPAN_MORE
-                        != 0
-                {
-                    // One batch of a span copy: the next adds to it, and
-                    // only the copy's last batch completes the install.
-                    worker.import_span_merge = true;
-                    worker.import_len = 0;
-                    return;
-                }
-                if installed {
-                    // State now reflects the RESET's (term, index), which
-                    // we already adopted (pending pair stamped above).
-                    // Put the scheduler back in agreement with the store:
-                    // its clock and its expiry queue are arena-only, so
-                    // nothing else rebuilds them.
-                    resume_expiry_service(worker);
-                    // The store provider's writes the snapshot skipped
-                    // are decided in its origin record.
-                    #[cfg(feature = "store_provider")]
-                    provider_resync(worker);
-                    ack_install(worker, worker.applied_index);
-                } else {
-                    // The failed install left the store EMPTY (both
-                    // providers guarantee this), so there is no partial
-                    // state to unwind — but we must not claim the
-                    // snapshot's position.
-                    worker.applied_term = 0;
-                    worker.applied_index = 0;
-                }
-                worker.importing = false;
-                worker.import_len = 0;
-            }
-        }
-        _ => {}
+        wire_channels::discard_partitioned(sys, worker.snapshot_import_in, len);
     }
 }
 
-/// Hand the pending portable chunk to the store's REPLACE install. False
-/// while the store refuses it for now (`Backpressure`: a flush or a
-/// compaction still running) — it stays pending and nothing more is read.
-/// On the last chunk the install is the RESET's position, as a marker
-/// adopted is; any failure leaves the store EMPTY and claims nothing.
-unsafe fn install_pending(worker: &mut WorkerState, sys: &SyscallTable) -> bool {
-    let len = if worker.import_pend_len == usize::MAX {
-        0
-    } else {
-        worker.import_pend_len
-    };
-    let off = worker.import_pend_off;
-    let last = worker.import_pend_done;
-    if off == 0 {
-        // Every manifest the install's flushes publish carries the
-        // snapshot's position, not the store's before the RESET.
-        worker.disk_state.pending_applied_index = worker.applied_index;
-        worker.disk_state.pending_applied_term = worker.applied_term;
+// ── Installing an image ───────────────────────────────────────────────
+
+/// Place one frame of an image.
+unsafe fn install_frame(worker: &mut WorkerState, kind: u8, payload: &[u8]) {
+    if kind != MSG_APP_SNAPSHOT_RESET && kind != MSG_APP_SNAPSHOT_CHUNK {
+        return;
     }
-    let req = SnapshotRequest {
-        applied_index: worker.applied_index,
-        range_generation: worker.disk_state.range_generation,
+    let Some((_, index)) = wire::decode_term_index(payload) else {
+        return;
     };
-    let outcome = {
-        let mut store = DiskStore::new(&mut worker.disk_state, &mut worker.fs_storage);
-        store.install(
-            req,
-            SnapshotChunk {
-                offset: off,
-                data: &worker.import_buf[..len],
-                last,
-            },
-        )
-    };
-    match outcome {
-        Err(StoreError::Backpressure) => false,
-        Ok(Progress::InProgress { .. }) => {
-            worker.import_pend_len = 0;
-            // A stream that lands chunk after chunk is progress, not a
-            // fence starving the store (the watchdog's case).
-            worker.disk_fence_steps = 0;
-            true
-        }
-        Ok(Progress::Done) => {
-            worker.import_pend_len = 0;
-            worker.import_stream = false;
-            worker.importing = false;
-            worker.disk_fence_steps = 0;
-            if worker.disk_state.committed_clock_ms > worker.committed_now_ms {
-                worker.committed_now_ms = worker.disk_state.committed_clock_ms;
+    if index < worker.need_image {
+        // It lacks entries the failed image cost the state. Never
+        // acknowledged, it makes way for a later one.
+        return;
+    }
+    if kind == MSG_APP_SNAPSHOT_CHUNK
+        && worker.state_store == STATE_STORE_DISK
+        && index > worker.applied_index
+    {
+        if let Some((_, _, 0, _, hdr)) = wire::decode_app_snapshot_chunk(payload) {
+            if kv_store::disk_store::is_marker(&payload[hdr..]) {
+                refuse_marker(worker, index);
+                return;
             }
-            // The state is the RESET's position; the log resumes after it,
-            // each command recomputing the revision it had on the leader.
-            worker.disk_revision = worker.disk_state.highest_revision;
-            worker.disk_replay_floor = worker.disk_state.highest_revision;
-            worker.rev_at_applied = worker.disk_revision;
-            worker.m_xfer_installs = worker.m_xfer_installs.wrapping_add(1);
-            resume_expiry_service(worker);
-            #[cfg(feature = "store_provider")]
-            provider_resync(worker);
-            dev_log(
-                sys,
-                2,
-                b"[kvw] portable snapshot installed".as_ptr(),
-                b"[kvw] portable snapshot installed".len(),
-            );
-            ack_install(worker, worker.applied_index);
-            true
+        }
+    }
+    let (body, begins, last) = match worker.core.install(worker.partition_id, kind, payload) {
+        Ok(None) => return,
+        Ok(Some(Install::Begin { index, .. })) => {
+            begin_install(worker, index);
+            return;
+        }
+        Ok(Some(Install::Chunk { body, begins, .. })) => (body, begins, false),
+        Ok(Some(Install::Reset { body, begins, .. })) => (body, begins, true),
+        Ok(Some(Install::Held { base_index, .. })) => {
+            // The store holds all of it, and the entries after it, which
+            // the stream does not bring again.
+            worker.ack_owed = base_index;
+            return;
+        }
+        Ok(Some(Install::Abandoned { .. })) => {
+            if worker.importing {
+                fail_install(worker, b"out of order");
+            }
+            return;
         }
         Err(_) => {
-            import_stream_fail(worker);
-            true
+            commit_fault(worker, b"image", index, worker.applied_index);
+            return;
         }
+    };
+    if begins {
+        begin_install(worker, index);
+    }
+    if !worker.importing {
+        // The store refused an earlier chunk of this image.
+        return;
+    }
+    let Some(dst) = worker.import_buf.get_mut(..body.len()) else {
+        fail_install(worker, b"chunk too large");
+        return;
+    };
+    dst.copy_from_slice(body);
+    worker.import_len = body.len();
+    worker.import_last = last;
+    worker.import_pending = last || !body.is_empty();
+    if worker.import_pending {
+        install_chunk(worker);
     }
 }
 
-/// A portable install that cannot complete: the store is EMPTY (REPLACE),
-/// so nothing of the snapshot's position is claimed; the sender's next
-/// RESET starts over.
-unsafe fn import_stream_fail(worker: &mut WorkerState) {
-    {
-        let mut store = DiskStore::new(&mut worker.disk_state, &mut worker.fs_storage);
-        store.abort_fences();
-    }
-    worker.import_stream = false;
+/// A disk store's marker says the state up to its position is in this
+/// node's own runs, and recovery found less: the other manifest slot was
+/// served, or the directory was replaced. The log below the marker is gone,
+/// so replay cannot bring the store forward; only a portable image can.
+/// What the store holds is kept, unserved, until that image replaces it.
+unsafe fn refuse_marker(worker: &mut WorkerState, index: u64) {
+    let _ = worker.core.reseed(
+        worker.partition_id,
+        worker.applied_index,
+        worker.applied_term,
+    );
     worker.importing = false;
-    worker.import_pend_len = 0;
+    worker.import_pending = false;
+    worker.need_image = index;
+    let mut buf = [0u8; 112];
+    let mut n = write_prefix(&mut buf, 0, b"[kvw] snapshot marker refused: index=");
+    n = write_dec(&mut buf, n, index);
+    n = write_prefix(&mut buf, n, b" store holds=");
+    n = write_dec(&mut buf, n, worker.applied_index);
+    n = write_prefix(&mut buf, n, b"; waiting for a portable image");
+    log_line(worker, &buf, n);
+}
+
+/// An image as of `index` begins: whatever was being copied out or
+/// installed is moot. The memory store goes now; the disk store's own
+/// install destroys it with the first chunk, once the body is known to be
+/// no marker.
+unsafe fn begin_install(worker: &mut WorkerState, index: u64) {
+    end_capture(worker);
+    if worker.state_store == STATE_STORE_DISK {
+        let mut store = DiskStore::new(&mut worker.disk_state, &mut worker.fs_storage);
+        if store.install_active() {
+            store.abort_fences();
+        }
+    } else {
+        worker.store.install_begin(&mut worker.image_installer);
+    }
+    worker.held_active = false;
+    worker.importing = true;
+    worker.import_pending = false;
+    worker.import_index = index;
+    worker.import_off = 0;
+}
+
+/// Offer the store the pending chunk. `false` while it cannot take it: the
+/// same chunk is offered next step.
+unsafe fn install_chunk(worker: &mut WorkerState) -> bool {
+    let data = &worker.import_buf[..worker.import_len];
+    let last = worker.import_last;
+    let installed = if worker.state_store == STATE_STORE_DISK {
+        let request = SnapshotRequest {
+            applied_index: worker.import_index,
+            range_generation: worker.disk_state.range_generation,
+        };
+        let chunk = SnapshotChunk {
+            offset: worker.import_off,
+            data,
+            last,
+        };
+        let outcome =
+            DiskStore::new(&mut worker.disk_state, &mut worker.fs_storage).install(request, chunk);
+        match outcome {
+            Err(StoreError::Backpressure) => {
+                if worker.disk_state.io_wait {
+                    // The device's pace, not a stalled fence.
+                    worker.disk_fence_steps = 0;
+                }
+                return false;
+            }
+            Ok(Progress::InProgress { .. }) => Ok(None),
+            Ok(Progress::Done) => Ok(Some(worker.disk_state.durable)),
+            Err(e) => Err(e),
+        }
+    } else {
+        worker
+            .store
+            .install_chunk(&mut worker.image_installer, data, last)
+    };
+    worker.import_pending = false;
+    worker.import_off += worker.import_len as u64;
+    worker.disk_fence_steps = 0;
+    match installed {
+        Ok(Some(meta)) if last && meta.index == worker.import_index => {
+            finish_install(worker, &meta);
+        }
+        Ok(None) if !last => {}
+        _ => fail_install(worker, b"refused by the store"),
+    }
+    true
+}
+
+/// The image is the store's state: resume the state machine where it was
+/// taken, and bring back what lives outside this worker.
+unsafe fn finish_install(worker: &mut WorkerState, meta: &AppliedMeta) {
+    worker.importing = false;
+    worker.need_image = 0;
+    resume_from(worker, meta);
+    if worker.state_store == STATE_STORE_DISK {
+        worker.disk_revision = meta.revision;
+    }
+    worker.m_xfer_installs = worker.m_xfer_installs.wrapping_add(1);
+    worker.ack_owed = meta.index;
+    resume_expiry_service(worker);
+    // The store provider's writes the image skipped are decided in its
+    // origin record.
+    #[cfg(feature = "store_provider")]
+    provider_resync(worker);
+    let mut buf = [0u8; 64];
+    let mut n = write_prefix(&mut buf, 0, b"[kvw] image installed: index=");
+    n = write_dec(&mut buf, n, meta.index);
+    log_line(worker, &buf, n);
+}
+
+/// The image cannot be completed, and the state is gone (both stores are
+/// left empty): nothing is served, and no entry applies, until an image
+/// that covers every entry the state lost. This one is never acknowledged,
+/// so its sender tries again.
+unsafe fn fail_install(worker: &mut WorkerState, why: &[u8]) {
+    if worker.state_store == STATE_STORE_DISK {
+        DiskStore::new(&mut worker.disk_state, &mut worker.fs_storage).abort_fences();
+        // Its files go with the next flush.
+        worker.disk_flush_wanted = true;
+        worker.disk_revision = 0;
+    }
+    worker.importing = false;
+    worker.import_pending = false;
+    worker.need_image = worker.need_image.max(worker.import_index);
     worker.applied_term = 0;
     worker.applied_index = 0;
-    if !worker.syscalls.is_null() {
-        let sys = &*worker.syscalls;
-        dev_log(
-            sys,
-            1,
-            b"[kvw] portable snapshot refused".as_ptr(),
-            b"[kvw] portable snapshot refused".len(),
-        );
-    }
+    let _ = worker.core.reseed(worker.partition_id, 0, 0);
+    let mut buf = [0u8; 112];
+    let mut n = write_prefix(&mut buf, 0, b"[kvw] image failed (");
+    n = write_prefix(&mut buf, n, why);
+    n = write_prefix(&mut buf, n, b"): index=");
+    n = write_dec(&mut buf, n, worker.import_index);
+    log_line(worker, &buf, n);
 }
 
-/// How long an export may go without the channel taking a byte before it
-/// is abandoned (its peer is gone; the hold it keeps on compaction must
-/// not outlive it).
-const XFER_IDLE_MS: u64 = 30_000;
-/// Merged records one export step visits.
-const XFER_STEP_RECORDS: u32 = 64;
-
-/// Say the store holds the state of the install at `index`: what lets
-/// durability tell raft the install landed, and an elastic split's
-/// cutover gate on the span arriving.
-unsafe fn ack_install(worker: &mut WorkerState, index: u64) {
-    if worker.install_ack_out < 0 || worker.syscalls.is_null() {
-        return;
+/// Say the store holds the state of the image installed (or already held):
+/// what lets durability tell raft it landed. `false` while the channel has
+/// no room.
+unsafe fn send_install_ack(worker: &mut WorkerState) -> bool {
+    if worker.ack_owed != 0 && worker.install_ack_out >= 0 {
+        let body = committed_core::encode_install_ack(worker.ack_owed);
+        worker.scratch[PARTITIONED_HDR..PARTITIONED_HDR + body.len()].copy_from_slice(&body);
+        if !write_partitioned(
+            worker,
+            worker.install_ack_out,
+            MSG_APP_SNAPSHOT_INSTALLED,
+            body.len(),
+        ) {
+            return false;
+        }
     }
-    let mut ack = [0u8; 3 + 10];
-    ack[0] = MSG_APP_SNAPSHOT_INSTALLED;
-    ack[1] = 10;
-    ack[3..5].copy_from_slice(&worker.partition_id.to_le_bytes());
-    ack[5..13].copy_from_slice(&index.to_le_bytes());
-    ((*worker.syscalls).channel_write)(worker.install_ack_out, ack.as_mut_ptr(), 13);
+    worker.ack_owed = 0;
+    true
 }
 
-/// Abandon the export under way, if any.
-unsafe fn export_abort(worker: &mut WorkerState) {
-    if worker.xfer_active && worker.xfer_begun && worker.state_store == STATE_STORE_DISK {
-        let mut store = DiskStore::new(&mut worker.disk_state, &mut worker.fs_storage);
-        store.transfer_abort();
-    }
-    worker.xfer_active = false;
-    worker.xfer_begun = false;
-    worker.xfer_done = false;
-    worker.xfer_len = 0;
-    worker.xfer_pos = 0;
-}
-
-/// One step of a portable export: begin it once the worker stands at an
-/// entry boundary, then hand the store's stream out in
-/// `XFER_CHUNK_BODY`-sized `MSG_APP_SNAPSHOT_EXPORT_CHUNK`s for as long as
-/// the channel takes them, a bounded walk at a time. Writes go on
-/// throughout: the copy is read as of the position it is labelled with.
-unsafe fn export_step(worker: &mut WorkerState) {
-    if !worker.xfer_active || worker.syscalls.is_null() {
-        return;
-    }
+/// Write `len` payload bytes, already in `scratch` past the header's room,
+/// to `chan` in this partition's envelope.
+unsafe fn write_partitioned(worker: &mut WorkerState, chan: i32, kind: u8, len: usize) -> bool {
+    wire::encode_partitioned_header(&mut worker.scratch, worker.partition_id, kind, len as u16);
+    let total = PARTITIONED_HDR + len;
     let sys = &*worker.syscalls;
-    let now = dev_millis(sys);
-    if now.saturating_sub(worker.xfer_since_ms) > XFER_IDLE_MS {
-        export_abort(worker);
-        dev_log(
-            sys,
-            1,
-            b"[kvw] export abandoned: not taken".as_ptr(),
-            b"[kvw] export abandoned: not taken".len(),
-        );
+    (sys.channel_write)(chan, worker.scratch.as_ptr(), total) == total as i32
+}
+
+// ── Copying the state out ─────────────────────────────────────────────
+
+/// Durability asks for a copy of the state: its own snapshot (`Local`), or
+/// a portable one for a peer.
+///
+/// The disk store's own snapshot is its manifest: it answers with a marker
+/// naming the position the runs reconstruct, and the log stays the truth
+/// past it. Every other copy is the whole state, streamed.
+unsafe fn request_capture(worker: &mut WorkerState, what: Capture) {
+    if worker.snapshot_export_out < 0 || worker.applied_index == 0 {
+        // Nothing applied: there is no position to label a copy with.
         return;
     }
-    if !worker.xfer_begun {
-        // Labelled where the worker stands; begun only while nothing past
-        // that marker is applied, so the copy and its label agree.
-        let rev_now = if worker.state_store == STATE_STORE_DISK {
-            worker.disk_revision
-        } else {
-            worker.store.revision
-        };
-        if worker.applied_index == 0 || rev_now != worker.rev_at_applied {
+    if worker.capture.is_some_and(|c| same_kind(c.what, what)) {
+        // A new ask supersedes one under way: its asker gave up on it.
+        end_capture(worker);
+    }
+    match what {
+        Capture::Local { capture_id } => {
+            worker.m_cap_req = worker.m_cap_req.wrapping_add(1);
+            if worker.state_store == STATE_STORE_DISK {
+                worker.marker_wanted = Some(capture_id);
+                worker.marker_at = worker.applied_index;
+                if worker.disk_state.durable.index < worker.applied_index {
+                    worker.m_cap_ask = worker.m_cap_ask.wrapping_add(1);
+                }
+            } else {
+                worker.local_wanted = Some(capture_id);
+            }
+        }
+        Capture::Portable { xfer_id } => worker.portable_wanted = Some(xfer_id),
+    }
+}
+
+const fn same_kind(a: Capture, b: Capture) -> bool {
+    matches!(
+        (a, b),
+        (Capture::Local { .. }, Capture::Local { .. })
+            | (Capture::Portable { .. }, Capture::Portable { .. })
+    )
+}
+
+/// Answer the disk store's own capture once its manifest stands where the
+/// worker did when it was asked. An idle group writes too little to reach
+/// the flush watermark, so the flush is asked for here; without it the log
+/// would never be trimmed.
+unsafe fn answer_marker(worker: &mut WorkerState) {
+    let Some(capture_id) = worker.marker_wanted else {
+        return;
+    };
+    if worker.disk_phase != DISK_PHASE_SERVING || !store_serving(worker) {
+        return;
+    }
+    if worker.disk_state.durable.index < worker.marker_at {
+        worker.disk_flush_wanted = true;
+        return;
+    }
+    let mut body = [0u8; kv_store::disk_store::MARKER_LEN];
+    let Some(len) = kv_store::disk_store::encode_marker(&worker.disk_state, &mut body) else {
+        worker.m_snapshot_refusals = worker.m_snapshot_refusals.wrapping_add(1);
+        worker.marker_wanted = None;
+        return;
+    };
+    let at = worker.disk_state.durable;
+    let what = Capture::Local { capture_id };
+    if send_chunk(worker, what, at.term, at.index, 0, true, &body[..len]) {
+        worker.marker_wanted = None;
+        worker.m_cap_emit = worker.m_cap_emit.wrapping_add(1);
+    }
+}
+
+/// One chunk of a copy on `snapshot_export`. `false` when the channel has
+/// no room for it.
+unsafe fn send_chunk(
+    worker: &mut WorkerState,
+    what: Capture,
+    term: u64,
+    index: u64,
+    offset: u64,
+    last: bool,
+    body: &[u8],
+) -> bool {
+    let Some((kind, len)) = committed_core::encode_capture_chunk(
+        &mut worker.scratch[PARTITIONED_HDR..],
+        what,
+        term,
+        index,
+        offset,
+        last,
+        body,
+    ) else {
+        return false;
+    };
+    if !write_partitioned(worker, worker.snapshot_export_out, kind, len) {
+        return false;
+    }
+    worker.m_snapshot_chunks = worker.m_snapshot_chunks.wrapping_add(1);
+    true
+}
+
+/// Stop the copy under way, if any.
+unsafe fn end_capture(worker: &mut WorkerState) {
+    let Some(job) = worker.capture.take() else {
+        return;
+    };
+    if job.begun && worker.state_store == STATE_STORE_DISK {
+        DiskStore::new(&mut worker.disk_state, &mut worker.fs_storage).transfer_abort();
+    }
+}
+
+/// One step of the copy under way: read it as of the position it is
+/// labelled with, and hand it out for as long as the channel takes it, a
+/// bounded walk at a time. The disk store's goes on beside writes; the
+/// memory store's holds them ([`copying_memory`]).
+unsafe fn capture_step(worker: &mut WorkerState) {
+    if worker.syscalls.is_null() {
+        return;
+    }
+    let now = dev_millis(&*worker.syscalls);
+    let Some(mut job) = worker.capture.or_else(|| next_capture(worker, now)) else {
+        return;
+    };
+    let disk = worker.state_store == STATE_STORE_DISK;
+    if !job.begun {
+        if !store_serving(worker) || worker.applied_index == 0 {
+            worker.capture = Some(job);
             return;
         }
-        worker.xfer_term = worker.applied_term;
-        worker.xfer_index = worker.applied_index;
-        worker.xfer_off = 0;
-        worker.xfer_len = 0;
-        worker.xfer_pos = 0;
-        worker.xfer_done = false;
-        if worker.state_store == STATE_STORE_DISK {
+        let meta = applied_meta(worker);
+        if disk {
             let mut store = DiskStore::new(&mut worker.disk_state, &mut worker.fs_storage);
-            if store
-                .transfer_begin(worker.applied_index, worker.rev_at_applied)
-                .is_err()
-            {
+            if store.transfer_begin(&meta).is_err() {
+                worker.capture = Some(job);
                 return;
             }
         } else {
-            // The memory store's copy is one encode (bounded, as its own
-            // snapshot body is).
-            match worker
-                .store
-                .snapshot_encode(&mut worker.xfer_buf, worker.committed_now_ms)
-            {
-                Some(n) => {
-                    worker.xfer_len = n;
-                    worker.xfer_done = true;
-                }
-                None => {
-                    export_abort(worker);
-                    dev_log(
-                        sys,
-                        1,
-                        b"[kvw] export over budget".as_ptr(),
-                        b"[kvw] export over budget".len(),
-                    );
-                    return;
-                }
-            }
+            worker.store.image_begin(&mut worker.image_encoder, &meta);
         }
-        worker.xfer_begun = true;
+        job.begun = true;
+        job.term = meta.term;
+        job.index = meta.index;
         worker.m_xfer_exports = worker.m_xfer_exports.wrapping_add(1);
     }
-    for _ in 0..8 {
-        if worker.xfer_pos < worker.xfer_len
-            || (worker.xfer_done && worker.xfer_pos == worker.xfer_len)
-        {
-            let chunk = (worker.xfer_len - worker.xfer_pos).min(XFER_CHUNK_BODY);
-            let last = worker.xfer_done && worker.xfer_pos + chunk == worker.xfer_len;
-            let payload = APP_SNAPSHOT_HDR + chunk;
-            let mut frame = [0u8; 3 + APP_SNAPSHOT_HDR + XFER_CHUNK_BODY];
-            frame[0] = MSG_APP_SNAPSHOT_EXPORT_CHUNK;
-            frame[1..3].copy_from_slice(&(payload as u16).to_le_bytes());
-            frame[3..11].copy_from_slice(&worker.xfer_term.to_le_bytes());
-            frame[11..19].copy_from_slice(&worker.xfer_index.to_le_bytes());
-            frame[19..27].copy_from_slice(&worker.xfer_off.to_le_bytes());
-            frame[27] = u8::from(last);
-            frame[28..31].copy_from_slice(&worker.xfer_id.to_le_bytes()[..3]);
-            let p = worker.xfer_pos;
-            frame[31..31 + chunk].copy_from_slice(&worker.xfer_buf[p..p + chunk]);
-            if (sys.channel_write)(worker.snapshot_export_out, frame.as_mut_ptr(), 3 + payload)
-                != (3 + payload) as i32
-            {
-                return; // the channel is full: the same chunk next step
-            }
-            worker.xfer_since_ms = now;
-            worker.xfer_pos += chunk;
-            worker.xfer_off += chunk as u64;
-            if last {
-                worker.xfer_active = false;
-                worker.xfer_begun = false;
-                return;
-            }
-            continue;
-        }
-        // Refill from the store's stream.
-        worker.xfer_pos = 0;
-        worker.xfer_len = 0;
-        let res = {
-            let mut store = DiskStore::new(&mut worker.disk_state, &mut worker.fs_storage);
-            store.transfer_step(&mut worker.xfer_buf, XFER_STEP_RECORDS)
-        };
-        match res {
-            Ok((n, Progress::Done)) => {
-                worker.xfer_len = n;
-                worker.xfer_done = true;
-            }
-            Ok((n, Progress::InProgress { .. })) => {
-                worker.xfer_len = n;
-                if n == 0 {
-                    return; // the counting pass: a bounded walk per step
-                }
-            }
-            Err(StoreError::Backpressure) => return,
-            Err(_) => {
-                export_abort(worker);
-                dev_log(
-                    sys,
-                    1,
-                    b"[kvw] export failed".as_ptr(),
-                    b"[kvw] export failed".len(),
-                );
-                return;
-            }
-        }
-    }
-}
-
-/// Encode the store and ship it as a `MSG_APP_SNAPSHOT_CHUNK` stream
-/// labelled with the worker's applied position. Silent (no chunks at
-/// all) if the state doesn't fit the export budget — see the
-/// fail-closed note on `drain_snapshot_ctl`.
-unsafe fn emit_snapshot_chunks(worker: &mut WorkerState, sys: &SyscallTable) {
-    let mut body = [0u8; SNAPSHOT_BODY_MAX];
-    let (encoded, term, index) = if worker.state_store == STATE_STORE_DISK {
-        // The disk store's durable state cannot fit an app-snapshot
-        // body (16 KiB cap on the durability side) and does not need
-        // to: the manifest-named runs ARE the snapshot. Emit a
-        // DISK-RESIDENT marker labelled at the manifest's durable
-        // applied position — durability may compact the WAL below it
-        // because the runs alone reconstruct that prefix; the WAL tail
-        // beyond it stays authoritative for the memtable content.
-        (
-            disk_snapshot_marker(worker, &mut body),
-            worker.disk_state.durable_applied_term,
-            worker.disk_state.durable_applied_index,
-        )
+    worker.capture = Some(job);
+    let idle = if disk {
+        CAPTURE_IDLE_MS
     } else {
-        (
-            worker
-                .store
-                .snapshot_encode(&mut body, worker.committed_now_ms),
-            worker.applied_term,
-            worker.applied_index,
-        )
+        CAPTURE_IDLE_MEMORY_MS
     };
-    let Some(total) = encoded else {
-        // Accounted capacity denial — the fail-closed path is silent on
-        // the wire by design (durability re-requests on the next
-        // rotation), so the refusal must be visible HERE. The memory
-        // store's over-budget encode is the anomalous case and gets a
-        // one-shot log; a disk store refusing before its first durable
-        // flush is normal early-boot state.
-        worker.m_snapshot_refusals = worker.m_snapshot_refusals.wrapping_add(1);
-        if worker.state_store != STATE_STORE_DISK && !worker.snap_refusal_logged {
-            worker.snap_refusal_logged = true;
-            dev_log(sys, 2, b"[kvw] snap body over budget".as_ptr(), 27);
-        }
+    if now.saturating_sub(job.since_ms) > idle {
+        fail_capture(worker, b"[kvw] copy abandoned: not taken");
         return;
+    }
+    let room = match job.what {
+        Capture::Local { .. } => APP_SNAPSHOT_CHUNK_BODY,
+        Capture::Portable { .. } => XFER_CHUNK_BODY,
     };
-    let mut sent = 0usize;
-    loop {
-        let chunk = (total - sent).min(SNAPSHOT_CHUNK_MAX);
-        let done = sent + chunk == total;
-        let payload = APP_SNAPSHOT_HDR + chunk;
-        worker.scratch[0] = MSG_APP_SNAPSHOT_CHUNK;
-        worker.scratch[1] = (payload & 0xFF) as u8;
-        worker.scratch[2] = ((payload >> 8) & 0xFF) as u8;
-        worker.scratch[3..11].copy_from_slice(&term.to_le_bytes());
-        worker.scratch[11..19].copy_from_slice(&index.to_le_bytes());
-        worker.scratch[19..27].copy_from_slice(&(sent as u64).to_le_bytes());
-        worker.scratch[27] = u8::from(done);
-        worker.scratch[28..31].copy_from_slice(&[0, 0, 0]);
-        worker.scratch[31..31 + chunk].copy_from_slice(&body[sent..sent + chunk]);
-        let n = (sys.channel_write)(
-            worker.snapshot_export_out,
-            worker.scratch.as_mut_ptr(),
-            3 + payload,
-        );
-        if n != (3 + payload) as i32 {
-            // Partial stream — the engine's offset check will reject
-            // it and the next trigger re-requests.
-            return;
-        }
-        // Single chokepoint: one per snapshot chunk successfully emitted.
-        worker.m_snapshot_chunks = worker.m_snapshot_chunks.wrapping_add(1);
-        sent += chunk;
-        if done {
-            // The engine revision this snapshot body represents. Under
-            // `gc_claim_mode = snapshot` this is the candidate active-read
-            // claim: nothing below it is needed to reconstruct the range
-            // from this snapshot plus the WAL tail. Recorded only on a
-            // COMPLETE stream — a partial one reconstructs nothing.
-            //
-            // It is held PENDING against `index` (the raft position this
-            // body is labelled with), NOT promoted into the live claim
-            // here: a completed export is not yet a DURABLE snapshot, and
-            // advancing the GC floor onto one a crash could lose lets WAL
-            // replay read compacted-away state. `MSG_APP_SNAPSHOT_DURABLE`
-            // from durability promotes it once the body and its boot
-            // pointer are persisted.
-            worker.gc_snapshot_pending_index = index;
-            worker.gc_snapshot_pending_revision = if worker.state_store == STATE_STORE_DISK {
-                worker.disk_revision
+    for _ in 0..CAPTURE_FRAMES_PER_STEP {
+        if job.pos == job.len && !job.ended {
+            let produced = if disk {
+                match DiskStore::new(&mut worker.disk_state, &mut worker.fs_storage)
+                    .transfer_step(&mut worker.capture_buf, CAPTURE_STEP_RECORDS)
+                {
+                    Ok((n, p)) => Some((n, matches!(p, Progress::Done))),
+                    Err(StoreError::Backpressure) => return,
+                    Err(_) => None,
+                }
             } else {
-                worker.store.revision
+                worker
+                    .store
+                    .image_step(&mut worker.image_encoder, &mut worker.capture_buf)
             };
-            return;
-        }
-    }
-}
-
-/// Elastic split: stream ONLY the keys of the requested span as a
-/// `MSG_APP_SNAPSHOT_CHUNK` sequence — the span copy to a
-/// demand-provisioned partition. Both providers export: the memory store
-/// encodes its records directly, the disk provider merge-scans the span
-/// and streams the same portable body (current state; version history
-/// stays behind, as the target's revision space is independent).
-///
-/// The copy is a RESET, then the span in key-ordered batches of at most
-/// `SNAPSHOT_BODY_MAX` bytes, each a complete span body sent as its own
-/// chunk sequence, every one but the last flagged
-/// `SNAPSHOT_FLAG_SPAN_MORE`. A batch is encoded only once the previous one
-/// has been taken, so a span of any size moves at the pace the channel
-/// drains, and writes go on between batches: a key written behind the
-/// cursor is caught by the split's fenced re-copy, which the router holds
-/// the span's writes for.
-///
-/// Unlike [`emit_snapshot_chunks`] this is a COPY to ANOTHER partition, not
-/// a snapshot of THIS worker's own state, so it deliberately touches none of
-/// this worker's GC-snapshot bookkeeping. An empty span still emits one
-/// header-only body, so the target's install path always runs.
-unsafe fn span_export_step(worker: &mut WorkerState) {
-    if !worker.span_active || worker.syscalls.is_null() {
-        return;
-    }
-    let sys = &*worker.syscalls;
-    let now = dev_millis(sys);
-    if now.saturating_sub(worker.span_since_ms) > XFER_IDLE_MS {
-        worker.span_active = false;
-        let m = b"[kvw] span copy abandoned: not taken";
-        dev_log(sys, 1, m.as_ptr(), m.len());
-        return;
-    }
-    // Labelled at (0, 0): this is a COPY of another range's keys, not a
-    // raft position the target should adopt — the target keeps its own
-    // apply position and simply gains the keys.
-    let (term, index) = (0u64, 0u64);
-    if !worker.span_reset_sent {
-        // The target is a demand-provisioned (empty) partition: the RESET
-        // arms its CHUNK path (`importing`) and discards any prior state.
-        let reset_payload = APP_SNAPSHOT_HDR;
-        worker.scratch[0] = MSG_APP_SNAPSHOT_RESET;
-        worker.scratch[1] = (reset_payload & 0xFF) as u8;
-        worker.scratch[2] = ((reset_payload >> 8) & 0xFF) as u8;
-        worker.scratch[3..11].copy_from_slice(&term.to_le_bytes());
-        worker.scratch[11..19].copy_from_slice(&index.to_le_bytes());
-        // The RESET arm reads only term+index (16 bytes); pad the rest.
-        for b in worker.scratch[19..3 + reset_payload].iter_mut() {
-            *b = 0;
-        }
-        let n = (sys.channel_write)(
-            worker.snapshot_export_out,
-            worker.scratch.as_mut_ptr(),
-            3 + reset_payload,
-        );
-        if n != (3 + reset_payload) as i32 {
-            return; // the channel is full: the RESET next step
-        }
-        worker.span_reset_sent = true;
-        worker.span_since_ms = now;
-    }
-    for _ in 0..SPAN_FRAMES_PER_STEP {
-        if worker.span_len == 0 {
-            let mut next = [0u8; MAX_KEY_LEN];
-            let cl = worker.span_cursor_len;
-            let el = worker.span_end_len;
-            let encoded = if worker.state_store == STATE_STORE_DISK {
-                let store = DiskStore::new(&mut worker.disk_state, &mut worker.fs_storage);
-                let mut mat =
-                    DiskMaterializer::new(store, worker.disk_revision, worker.disk_replay_floor);
-                mat.snapshot_encode_span_batch(
-                    &mut worker.span_buf,
-                    worker.committed_now_ms,
-                    &worker.span_cursor[..cl],
-                    &worker.span_end[..el],
-                    &mut next,
-                )
-            } else {
-                worker.store.snapshot_encode_span_batch(
-                    &mut worker.span_buf,
-                    worker.committed_now_ms,
-                    &worker.span_cursor[..cl],
-                    &worker.span_end[..el],
-                    &mut next,
-                )
-            };
-            let Some((len, more)) = encoded else {
-                // Fail closed: the target holds an armed, incomplete
-                // install it never acknowledges.
-                worker.m_snapshot_refusals = worker.m_snapshot_refusals.wrapping_add(1);
-                worker.span_active = false;
-                let m = b"[kvw] span copy refused";
-                dev_log(sys, 1, m.as_ptr(), m.len());
+            let Some((n, ended)) = produced else {
+                fail_capture(worker, b"[kvw] copy failed");
                 return;
             };
-            if let Some(nl) = more {
-                worker.span_cursor[..nl].copy_from_slice(&next[..nl]);
-                worker.span_cursor_len = nl;
-            }
-            worker.span_more = more.is_some();
-            worker.span_len = len;
-            worker.span_sent = 0;
-        }
-        let sent = worker.span_sent;
-        let chunk = (worker.span_len - sent).min(SNAPSHOT_CHUNK_MAX);
-        let done = sent + chunk == worker.span_len;
-        let payload = APP_SNAPSHOT_HDR + chunk;
-        worker.scratch[0] = MSG_APP_SNAPSHOT_CHUNK;
-        worker.scratch[1] = (payload & 0xFF) as u8;
-        worker.scratch[2] = ((payload >> 8) & 0xFF) as u8;
-        worker.scratch[3..11].copy_from_slice(&term.to_le_bytes());
-        worker.scratch[11..19].copy_from_slice(&index.to_le_bytes());
-        worker.scratch[19..27].copy_from_slice(&(sent as u64).to_le_bytes());
-        worker.scratch[27] = u8::from(done);
-        worker.scratch[28..31].copy_from_slice(&[0, 0, 0]);
-        worker.scratch[31..31 + chunk].copy_from_slice(&worker.span_buf[sent..sent + chunk]);
-        let n = (sys.channel_write)(
-            worker.snapshot_export_out,
-            worker.scratch.as_mut_ptr(),
-            3 + payload,
-        );
-        if n != (3 + payload) as i32 {
-            return; // the channel is full: the same chunk next step
-        }
-        worker.m_snapshot_chunks = worker.m_snapshot_chunks.wrapping_add(1);
-        worker.span_since_ms = now;
-        worker.span_sent = sent + chunk;
-        if done {
-            worker.span_len = 0;
-            if !worker.span_more {
-                worker.span_active = false;
+            (job.pos, job.len, job.ended) = (0, n, ended);
+            worker.capture = Some(job);
+            if n == 0 && !ended {
                 return;
             }
         }
+        let n = (job.len - job.pos).min(room);
+        let last = job.ended && job.pos + n == job.len;
+        let mut body = [0u8; APP_SNAPSHOT_CHUNK_BODY];
+        body[..n].copy_from_slice(&worker.capture_buf[job.pos..job.pos + n]);
+        if !send_chunk(
+            worker,
+            job.what,
+            job.term,
+            job.index,
+            job.offset,
+            last,
+            &body[..n],
+        ) {
+            return; // the same chunk next step
+        }
+        if last {
+            worker.capture = None;
+            return;
+        }
+        job.pos += n;
+        job.offset += n as u64;
+        job.since_ms = now;
+        worker.capture = Some(job);
     }
 }
 
-/// Build the DISK-RESIDENT marker body (one snapshot-stream header,
-/// `SNAP_FLAG_DISK_RESIDENT` set, zero entries) certifying that the
-/// state up to the manifest's durable applied position lives in this
-/// node's runs. Fails CLOSED (`None` — no chunks, WAL stays
-/// authoritative) while nothing is durably covered yet: before the
-/// first flush publish there is no honest position to certify.
-unsafe fn disk_snapshot_marker(worker: &mut WorkerState, out: &mut [u8]) -> Option<usize> {
-    if worker.disk_phase != DISK_PHASE_SERVING
-        || worker.disk_state.durable_applied_index == 0
-        || out.len() < SNAP_HDR_LEN
-    {
-        return None;
-    }
-    out[0..4].copy_from_slice(&SNAP_MAGIC.to_le_bytes());
-    out[4..6].copy_from_slice(&SNAP_FORMAT_VERSION.to_le_bytes());
-    out[6..8].copy_from_slice(&SNAP_FLAG_DISK_RESIDENT.to_le_bytes());
-    out[8..16].copy_from_slice(&worker.disk_state.durable_applied_index.to_le_bytes());
-    out[16..20].copy_from_slice(&worker.disk_state.range_generation.to_le_bytes());
-    out[20..24].copy_from_slice(&0u32.to_le_bytes());
-    out[24..32].copy_from_slice(&worker.disk_state.highest_revision.to_le_bytes());
-    out[32..40].copy_from_slice(&worker.disk_state.compaction_floor.to_le_bytes());
-    out[SNAP_HDR_CLOCK_OFF..SNAP_HDR_LEN].copy_from_slice(&worker.committed_now_ms.to_le_bytes());
-    Some(SNAP_HDR_LEN)
+/// The next copy asked for, as a job not yet begun.
+fn next_capture(worker: &mut WorkerState, now: u64) -> Option<CaptureJob> {
+    let what = match worker.local_wanted.take() {
+        Some(capture_id) => Capture::Local { capture_id },
+        None => Capture::Portable {
+            xfer_id: worker.portable_wanted.take()?,
+        },
+    };
+    Some(CaptureJob {
+        what,
+        begun: false,
+        ended: false,
+        term: 0,
+        index: 0,
+        offset: 0,
+        len: 0,
+        pos: 0,
+        since_ms: now,
+    })
+}
+
+/// Give a copy up: durability, hearing no more of it, asks again.
+unsafe fn fail_capture(worker: &mut WorkerState, why: &[u8]) {
+    end_capture(worker);
+    worker.m_snapshot_refusals = worker.m_snapshot_refusals.wrapping_add(1);
+    log_line(worker, why, why.len());
 }
 
 /// Read a little-endian u64 from an 8-byte slice.

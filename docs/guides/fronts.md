@@ -101,7 +101,7 @@ headers ignored; body exactly one STRUCTURED command, little-endian,
 | 413 | — | a body over 4096 bytes, a command whose RESP form exceeds 8192 bytes |
 | 502 | — | a reply over 8192 bytes |
 | 503 | — | four requests already held, or draining |
-| 504 | — | no answer from the store within 15 s (the command's effect is unknown) |
+| 504 | — | no answer from the store within 15 s (the command's effect is unknown); an `EXISTS` of several keys and a `KEYS` ask in turn, 15 s for each |
 
 Commands run one at a time, in arrival order, held as the SQL front holds
 its statements. A value past one replicated entry goes to the store as
@@ -219,6 +219,7 @@ Records are opaque WHR1 envelopes checked structurally only. Targets name the se
 | 422 | a referential gap: a route's endpoints or the policies read back are not those staged, a route declared but not staged (or staged but not declared), or a withdrawn generation with records staged |
 | 502 | the store refused an operation or answered what cannot be read (a garbage-collection pass that fails, an active pointer that does not decode) |
 | 503 | a request is already held (one at a time), or draining |
+| 504 | the store did not answer within 15 s (the operation's effect is unknown) |
 
 Every exchange is answered exactly once. One request is held at a time;
 a HEAD arriving while one is held is answered `503` from a slot of its
@@ -249,9 +250,8 @@ pairs. `examples/store_fronts/catalogue_pairs.yaml` wires the front to the
 router directly, and the harness suite `live_catalogue_pairs.rs` and
 `tools/e2e/store_fronts.sh catalogue_pairs` run it on each of the four
 pairs: publish, a refused duplicate, a snapshot and the changes answered on
-every one. It emits `activated`,
-`refused`, `pages` and `gc_passes` on `metrics` once a second. The
-stacks below do not include it; a graph that includes `lattice_store`
+every one. It counts `activated`, `refused`, `pages` and `gc_passes`
+(`running.md` says how the node's counters are read). The stacks below do not include it; a graph that includes `lattice_store`
 can wire its `kv_out`/`kv_in` to the `pump_kv_in`/`pump_kv_out` exports
 with `proto: 3` when no `cdc_pump` holds that pair.
 
@@ -349,6 +349,12 @@ store with its own command log, the router, the relational executor and its
 index backfill, the TTL clock, and `sql_front`, `kv_front`, `cdc_front`
 wired to them.
 
+<p align="center">
+  <img src="../diagrams/store-stack.svg"
+       alt="Your graph's SQL client, KV client and change subscriber wire to sql_front, kv_front and cdc_front, and a cdc_pump to the raw pump_kv pair. sql_front goes through relational_executor; all of them reach the router, which commands the worker and its disk store."
+       width="920">
+</p>
+
 | Param | Type | Default | Meaning |
 |---|---|---|---|
 | `store_dir` | string | `kv` | the disk store's directory, created by the operator; up to 128 bytes |
@@ -401,12 +407,11 @@ the same store as one replica of a three-voter clustor group: the worker
 applies the group's committed log (consensus and durability in place of its
 own command log, the WAL in `wal/`). A write through the leader's fronts
 commits on a quorum before it is answered, and every replica's subscriptions
-see it applied. A write reaches the group through the leader's router: a
-follower's gateway refuses the proposal, so a follower's fronts answer a
-write 400 with the connectors' no-authority refusal (`storage unavailable` on
-the SQL front, `CLUSTERDOWN no authority available for this operation` on the
-KV front), while its reads and subscriptions are served from its own applied
-state. Its params are `self_id` (0..=2, required), `listen_port` (9090),
+see it applied. A replica's fronts take a write whether or not it
+leads: a follower's consensus forwards it to the leader. With no leader to
+take it, the write is answered 400 as not applied (`storage unavailable` on
+the SQL front, `CLUSTERDOWN` on the KV front). Reads and subscriptions are
+served from the replica's own applied state. Its params are `self_id` (0..=2, required), `listen_port` (9090),
 `peer0`, `peer1`, `peer2` (`host:port`, required), `store_dir`, `lin_reads`
 (0; 1 fences reads through the leader), `sweep_grace_ms`, `feed_id` and
 `table_id`; its exports are the eight above and the peer link,

@@ -19,6 +19,10 @@
 //!   Resolve      tell every participant the outcome, until acked
 //! ```
 //!
+//! What is left is the record, which the driver has deleted once every
+//! resolve is acked ([`Coordinator::settled`]): the outcome does not wait
+//! for that.
+//!
 //! Three rules run through all of it, and every one of them is a rule
 //! about what the coordinator must NOT do:
 //!
@@ -123,6 +127,8 @@ pub struct Coordinator {
     /// purpose: once the coordinator has concluded it must not commit,
     /// no later event may talk it back into committing.
     force_abort: bool,
+    /// A prepare was sent whose answer never came: it may still be applied.
+    prepares_lost: bool,
 }
 
 impl Coordinator {
@@ -156,6 +162,26 @@ impl Coordinator {
             committed: false,
             outcome: TxnOutcome::OutcomeUnknown,
             force_abort: false,
+            prepares_lost: false,
+        })
+    }
+
+    /// The record is open, as its home range's opening `at`
+    /// (`TransactionRecord::opened_at`).
+    pub fn on_opened(&mut self, at: u64) {
+        self.record.opened_at = at;
+    }
+
+    /// The request to delete the record, once nothing needs it: the
+    /// transaction is decided, every participant has acked its resolve, and
+    /// none can stage anything after it. A prepare whose answer never came
+    /// (`prepares_lost`) may still arrive, so that record is left to the
+    /// sweep (`txn_sweep.rs`).
+    pub fn settled(&self) -> Option<TransactionRecord> {
+        let r = &self.record;
+        let done = self.phase == Phase::Done && self.decided && !self.prepares_lost;
+        (done && r.opened_at != 0).then(|| {
+            TransactionRecord::settled(r.transaction_id, r.home_range_id, r.epoch, r.opened_at)
         })
     }
 
@@ -261,6 +287,16 @@ impl Coordinator {
         self.outcome = TxnOutcome::OutcomeUnknown;
     }
 
+    /// The transaction commits at `ts` or later: a participant's floor
+    /// (`txn.rs`, "When a transaction commits"). Nothing is decided yet, so
+    /// the record written with the decision carries the highest of them.
+    pub fn commit_no_earlier_than(&mut self, ts: u64) {
+        if !self.decided {
+            self.record.provisional_commit_timestamp =
+                self.record.provisional_commit_timestamp.max(ts);
+        }
+    }
+
     /// A participant answered the prepare. `prepared` is its vote.
     pub fn on_prepare_reply(&mut self, index: usize, prepared: bool) {
         if index >= self.count || self.phase != Phase::Preparing {
@@ -323,10 +359,28 @@ impl Coordinator {
     /// record and calls this with the decision it found. Only legal from
     /// a freshly-`begin`-constructed machine (the restart's fresh start),
     /// hence the `OpeningRecord`/`Idle` guard.
-    pub fn resume_decided(&mut self, committed: bool) {
-        if !matches!(self.phase, Phase::OpeningRecord | Phase::Idle) {
-            return;
+    ///
+    /// `commit_ts` is the record's: versions of it may already be written
+    /// at that timestamp, and the rest go to the same one.
+    pub fn resume_decided(&mut self, committed: bool, commit_ts: u64) {
+        if matches!(self.phase, Phase::OpeningRecord | Phase::Idle) {
+            self.adopt(committed, commit_ts);
         }
+    }
+
+    /// The record was found decided when this coordinator wrote its next
+    /// status: it took longer than a transaction may, and was taken for
+    /// dead. That decision is the transaction's, and is carried out, at the
+    /// record's `commit_ts`.
+    pub fn on_overruled(&mut self, committed: bool, commit_ts: u64) {
+        if matches!(self.phase, Phase::Staging | Phase::Deciding) {
+            self.adopt(committed, commit_ts);
+        }
+    }
+
+    /// Carry out a decision the record already holds.
+    fn adopt(&mut self, committed: bool, commit_ts: u64) {
+        self.record.provisional_commit_timestamp = commit_ts;
         self.record.status = if committed {
             TxnStatus::Committed
         } else {
@@ -363,6 +417,13 @@ impl Coordinator {
         self.slots[index].resolve_inflight = false;
     }
 
+    /// A prepare was sent and its answer never came. Its vote is unknown,
+    /// which is not a yes: the transaction aborts.
+    pub fn on_prepare_lost(&mut self) {
+        self.prepares_lost = true;
+        self.on_deadline();
+    }
+
     /// The coordinator's deadline passed.
     ///
     /// Rule 2 lives here. BEFORE the decision is durable, a deadline
@@ -381,6 +442,10 @@ impl Coordinator {
         }
         match self.phase {
             Phase::Done => {}
+            // The decision's write may already be on its way, and may
+            // commit: this coordinator writes the same one until it is
+            // acked, never another.
+            Phase::Deciding => {}
             // No decision was ever replicated, and this coordinator
             // cannot make one now without knowing the votes. Drive an
             // abort through the record so the decision is a fact rather

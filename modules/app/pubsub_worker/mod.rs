@@ -51,11 +51,15 @@ pub mod session_worker;
 #[path = "../../common/telemetry.rs"]
 pub mod telemetry;
 
+#[path = "../../common/edge_queue.rs"]
+pub mod edge_queue;
+
 #[path = "../../common/envelope.rs"]
 pub mod envelope;
 use envelope::{read_envelope, Inbox, ENVELOPE_HDR};
 
-use pubsub_core::SubTable;
+use edge_queue::FrameQueue;
+use pubsub_core::{SubTable, SUB_REFUSED};
 use session_worker::session_core::session_ctrl as sc;
 use session_worker::session_core::{worker_id, SessionId, CLASS_PUBSUB};
 use session_worker::{SessionWorker, WorkerAction};
@@ -66,8 +70,23 @@ use wire::{
     PUBSUB_KIND_PUNSUBSCRIBE, PUBSUB_KIND_SUBSCRIBE, PUBSUB_KIND_UNSUBSCRIBE,
 };
 
-const SCRATCH_BUF_SIZE: usize = 4096;
+const SCRATCH_BUF_SIZE: usize = pubsub_core::FRAME_MAX;
 const MAX_SESSIONS: usize = 128;
+/// Replies waiting for room on `ctrl_out`. Nothing is read from `ctrl_in`
+/// while any waits, so this holds what one input answers at most: an
+/// acknowledgement for each name a SUBSCRIBE carries, or an export.
+const OUTQ_BYTES: usize = 8192;
+
+/// A PUBLISH part way through its fan-out: `ctrl_out` had no room for the
+/// delivery to session `next`. Its payload stays in `publish` and the
+/// fan-out goes on from there; nothing is read meanwhile, so every session
+/// sees messages in the order published and none is passed over.
+struct Fanout {
+    active: bool,
+    len: usize,
+    next: usize,
+    receivers: u32,
+}
 
 #[repr(C)]
 struct PubsubState {
@@ -76,9 +95,13 @@ struct PubsubState {
     ctrl_in: i32,
     /// `ctrl_in`'s envelope reading (`common/envelope.rs`).
     ctrl_inbox: Inbox,
+    /// Replies, session frames and message pushes alike, so the anchor
+    /// relays every message before it sees EXPORT_BEGIN: the handoff's
+    /// cursor check depends on that order.
     ctrl_out: i32,
-    messages_out: i32,
-    metrics_out: i32,
+    outq: FrameQueue<OUTQ_BYTES>,
+    fanout: Fanout,
+    publish: [u8; SCRATCH_BUF_SIZE],
 
     worker_ordinal: u8,
 
@@ -106,8 +129,13 @@ impl PubsubState {
         self.ctrl_in = -1;
         self.ctrl_inbox = Inbox::new();
         self.ctrl_out = -1;
-        self.messages_out = -1;
-        self.metrics_out = -1;
+        self.outq.reset();
+        self.fanout = Fanout {
+            active: false,
+            len: 0,
+            next: 0,
+            receivers: 0,
+        };
         self.worker_ordinal = 0;
         self.m_subs = 0;
         self.m_published = 0;
@@ -122,61 +150,85 @@ impl PubsubState {
     }
 }
 
+/// Write one envelope to `chan`: `false` when it had no room.
 unsafe fn write_envelope(sys: &SyscallTable, chan: i32, msg_type: u8, payload: &[u8]) -> bool {
-    if chan < 0 || payload.len() > u16::MAX as usize {
-        return false;
-    }
-    let mut buf = [0u8; SCRATCH_BUF_SIZE + 3];
-    let total = 3 + payload.len();
-    if total > buf.len() {
+    let mut buf = [0u8; SCRATCH_BUF_SIZE + ENVELOPE_HDR];
+    let total = ENVELOPE_HDR + payload.len();
+    if chan < 0 || total > buf.len() {
         return false;
     }
     buf[0] = msg_type;
-    buf[1] = (payload.len() & 0xFF) as u8;
-    buf[2] = ((payload.len() >> 8) & 0xFF) as u8;
-    buf[3..total].copy_from_slice(payload);
+    buf[1..ENVELOPE_HDR].copy_from_slice(&(payload.len() as u16).to_le_bytes());
+    buf[ENVELOPE_HDR..total].copy_from_slice(payload);
     (sys.channel_write)(chan, buf.as_mut_ptr(), total) == total as i32
 }
 
-macro_rules! ctrl_sink {
-    ($st:expr) => {{
-        let sys = $st.syscalls;
-        let chan = $st.ctrl_out;
-        move |msg: u8, payload: &[u8]| -> bool {
-            if sys.is_null() {
-                return false;
-            }
-            unsafe { write_envelope(&*sys, chan, msg, payload) }
+/// Send one envelope to the anchor, behind any that wait; with no room on
+/// the channel it waits in `outq`.
+fn send(
+    syscalls: *const SyscallTable,
+    chan: i32,
+    outq: &mut FrameQueue<OUTQ_BYTES>,
+    msg_type: u8,
+    payload: &[u8],
+) -> bool {
+    if syscalls.is_null() || chan < 0 {
+        return false;
+    }
+    // SAFETY: the module's syscall table, checked non-null.
+    if outq.is_empty() && unsafe { write_envelope(&*syscalls, chan, msg_type, payload) } {
+        return true;
+    }
+    let len = (payload.len() as u16).to_le_bytes();
+    outq.push(&[&[msg_type], &len, payload])
+}
+
+/// Write waiting envelopes, in order, while `ctrl_out` takes them: `true`
+/// once none is left.
+fn flush_outq(st: &mut PubsubState) -> bool {
+    let (sys, chan) = (st.syscalls, st.ctrl_out);
+    if sys.is_null() || chan < 0 {
+        return st.outq.is_empty();
+    }
+    while let Some(f) = st.outq.front() {
+        let n = f.len();
+        // SAFETY: the module's syscall table, checked non-null; `f` is `n`
+        // readable bytes.
+        if unsafe { ((*sys).channel_write)(chan, f.as_mut_ptr(), n) } != n as i32 {
+            return false;
         }
-    }};
+        st.outq.pop();
+    }
+    true
 }
 
 // ── Session control ───────────────────────────────────────────────────
 
 fn handle_session_frame(st: &mut PubsubState, msg_type: u8, payload: &[u8]) {
-    let mut sink = ctrl_sink!(st);
-    let action = st.sw.handle_frame(msg_type, payload, &mut sink);
+    let (sys, chan) = (st.syscalls, st.ctrl_out);
+    let PubsubState { sw, outq, subs, .. } = st;
+    let mut sink = |m: u8, p: &[u8]| send(sys, chan, outq, m, p);
+    let action = sw.handle_frame(msg_type, payload, &mut sink);
     match action {
         WorkerAction::Attached(idx) => {
-            st.subs[idx] = SubTable::new();
+            subs[idx] = SubTable::new();
         }
-        WorkerAction::Detached(idx, _) | WorkerAction::ImportDiscarded(idx) => {
-            st.subs[idx] = SubTable::new();
+        WorkerAction::Detached(idx, _, _) | WorkerAction::ImportDiscarded(idx, _) => {
+            subs[idx] = SubTable::new();
         }
         WorkerAction::Drain(idx) => {
             let mut blob = [0u8; SCRATCH_BUF_SIZE];
-            let n = st.subs[idx].export(&mut blob);
-            let mut sink = ctrl_sink!(st);
-            if st.sw.declare_drained(idx, &mut sink) {
-                let _ = st.sw.export(idx, &blob[..n], &mut sink);
+            let n = subs[idx].export(&mut blob);
+            if sw.declare_drained(idx, &mut sink) {
+                let _ = sw.export(idx, &blob[..n], &mut sink);
             }
         }
         WorkerAction::Imported(idx) => {
-            match SubTable::import(st.sw.import_blob()) {
-                Some(t) => st.subs[idx] = t,
-                None => st.sw.forget(idx),
+            match SubTable::import(sw.import_blob()) {
+                Some(t) => subs[idx] = t,
+                None => sw.forget(idx),
             }
-            st.sw.import_applied(idx);
+            sw.import_applied(idx);
         }
         WorkerAction::None
         | WorkerAction::Resumed(_, _)
@@ -231,18 +283,21 @@ fn handle_ctrl(st: &mut PubsubState, payload: &[u8]) {
         let name = &payload[at..at + len];
         at += len;
         let after = if is_sub {
-            st.subs[idx]
-                .add(name, is_pattern)
-                .unwrap_or_else(|| st.subs[idx].count())
+            match st.subs[idx].add(name, is_pattern) {
+                Some(n) => {
+                    st.m_subs = st.m_subs.wrapping_add(1);
+                    n as u32
+                }
+                // Not subscribed, and said so: an acknowledgement would
+                // have the client wait for messages that never come.
+                None => SUB_REFUSED,
+            }
         } else {
-            st.subs[idx].remove(name, is_pattern)
+            st.subs[idx].remove(name, is_pattern) as u32
         };
-        if is_sub {
-            st.m_subs = st.m_subs.wrapping_add(1);
-        }
         // One acknowledgement per name, carrying the running count —
         // exactly Redis's per-channel subscribe/unsubscribe reply.
-        emit_ack(st, idx, &sid, epoch, ack_kind, after as u32, name);
+        emit_ack(st, idx, &sid, epoch, ack_kind, after, name);
         i += 1;
     }
 }
@@ -257,96 +312,108 @@ fn emit_ack(
     channel: &[u8],
 ) {
     st.sw.produced(idx);
-    let body = build_msg(&mut st.scratch, sid, epoch, kind, count, channel, &[], &[]);
-    unsafe {
-        let sys = st.syscalls;
-        if !sys.is_null() {
-            let _ = write_envelope(&*sys, st.messages_out, MSG_PUBSUB_MSG, body);
-        }
-    }
+    let PubsubState {
+        scratch,
+        outq,
+        syscalls,
+        ctrl_out,
+        ..
+    } = st;
+    let body = build_msg(scratch, sid, epoch, kind, count, channel, &[], &[]);
+    let _ = send(*syscalls, *ctrl_out, outq, MSG_PUBSUB_MSG, body);
 }
 
+/// The channel and message of a PUBLISH payload:
+/// `[corr:8][channel_len:2][channel…][message_len:2][message…]`.
+fn publish_parts(payload: &[u8]) -> Option<(&[u8], &[u8])> {
+    let field = |at: usize| -> Option<&[u8]> {
+        let n = u16::from_le_bytes([*payload.get(at)?, *payload.get(at + 1)?]) as usize;
+        payload.get(at + 2..at + 2 + n)
+    };
+    let channel = field(8)?;
+    Some((channel, field(10 + channel.len())?))
+}
+
+/// Begin a PUBLISH's fan-out.
 fn handle_publish(st: &mut PubsubState, payload: &[u8]) {
-    // [corr:8][channel_len:2][channel…][message_len:2][message…]
-    if payload.len() < 8 + 2 {
+    let fits =
+        publish_parts(payload).is_some_and(|(c, m)| c.len() + m.len() <= pubsub_core::PUBLISH_MAX);
+    if !fits {
+        // The anchor refuses one this long before it is sent.
         return;
     }
-    let corr = u64::from_le_bytes([
-        payload[0], payload[1], payload[2], payload[3], payload[4], payload[5], payload[6],
-        payload[7],
-    ]);
-    let clen = u16::from_le_bytes([payload[8], payload[9]]) as usize;
-    if 10 + clen + 2 > payload.len() {
-        return;
-    }
-    let mut channel = [0u8; pubsub_core::SUB_NAME_MAX];
-    let cc = clen.min(channel.len());
-    channel[..cc].copy_from_slice(&payload[10..10 + cc]);
-    let mlen_off = 10 + clen;
-    let mlen = u16::from_le_bytes([payload[mlen_off], payload[mlen_off + 1]]) as usize;
-    let msg_off = mlen_off + 2;
-    if msg_off + mlen > payload.len() {
-        return;
-    }
-    let mut message = [0u8; 1024];
-    let mm = mlen.min(message.len());
-    message[..mm].copy_from_slice(&payload[msg_off..msg_off + mm]);
-
     st.m_published = st.m_published.wrapping_add(1);
-    let mut receivers = 0u32;
-    let mut i = 0;
-    while i < MAX_SESSIONS {
-        let deliver = if st.sw.slots[i].in_service() {
-            st.subs[i].delivery_for(&channel[..cc]).map(|p| {
-                let mut pat = [0u8; pubsub_core::SUB_NAME_MAX];
-                let pl = p.len().min(pat.len());
-                pat[..pl].copy_from_slice(&p[..pl]);
-                (pl, pat)
-            })
-        } else {
-            None
-        };
-        if let Some((pl, pat)) = deliver {
-            let sid = *st.sw.slots[i].session_id();
-            let epoch = st.sw.slots[i].epoch();
-            st.sw.produced(i);
-            let (kind, pattern): (u8, &[u8]) = if pl == 0 {
-                (PUBSUB_KIND_MESSAGE, &[])
-            } else {
-                (PUBSUB_KIND_PMESSAGE, &pat[..pl])
-            };
-            let body = build_msg(
-                &mut st.scratch,
-                &sid,
-                epoch,
-                kind,
-                0,
-                &channel[..cc],
-                pattern,
-                &message[..mm],
-            );
-            unsafe {
-                let sys = st.syscalls;
-                if !sys.is_null() {
-                    let _ = write_envelope(&*sys, st.messages_out, MSG_PUBSUB_MSG, body);
-                }
-            }
-            st.m_delivered = st.m_delivered.wrapping_add(1);
-            receivers += 1;
-        }
-        i += 1;
-    }
+    st.publish[..payload.len()].copy_from_slice(payload);
+    st.fanout = Fanout {
+        active: true,
+        len: payload.len(),
+        next: 0,
+        receivers: 0,
+    };
+    step_fanout(st);
+}
 
-    // Receiver count back to the publisher.
-    let mut rbody = [0u8; 12];
-    rbody[0..8].copy_from_slice(&corr.to_le_bytes());
-    rbody[8..12].copy_from_slice(&receivers.to_le_bytes());
-    unsafe {
-        let sys = st.syscalls;
-        if !sys.is_null() {
-            let _ = write_envelope(&*sys, st.messages_out, MSG_PUBSUB_PUBLISHED, &rbody);
+/// Deliver the PUBLISH in `publish` to each session from `fanout.next` on,
+/// while `ctrl_out` takes the deliveries; after the last, answer the
+/// publisher its receiver count.
+fn step_fanout(st: &mut PubsubState) {
+    if !st.fanout.active || st.syscalls.is_null() {
+        return;
+    }
+    let PubsubState {
+        publish,
+        fanout,
+        subs,
+        sw,
+        scratch,
+        outq,
+        syscalls,
+        ctrl_out,
+        m_delivered,
+        ..
+    } = st;
+    let payload = &publish[..fanout.len];
+    if let Some((channel, message)) = publish_parts(payload) {
+        while fanout.next < MAX_SESSIONS {
+            let i = fanout.next;
+            let pattern = if sw.slots[i].in_service() {
+                subs[i].delivery_for(channel)
+            } else {
+                None
+            };
+            if let Some(pattern) = pattern {
+                let kind = if pattern.is_empty() {
+                    PUBSUB_KIND_MESSAGE
+                } else {
+                    PUBSUB_KIND_PMESSAGE
+                };
+                let body = build_msg(
+                    scratch,
+                    sw.slots[i].session_id(),
+                    sw.slots[i].epoch(),
+                    kind,
+                    0,
+                    channel,
+                    pattern,
+                    message,
+                );
+                // SAFETY: the module's syscall table, checked non-null.
+                if !unsafe { write_envelope(&**syscalls, *ctrl_out, MSG_PUBSUB_MSG, body) } {
+                    return;
+                }
+                sw.produced(i);
+                *m_delivered = m_delivered.wrapping_add(1);
+                fanout.receivers += 1;
+            }
+            fanout.next += 1;
         }
     }
+    // Receiver count back to the publisher.
+    let mut reply = [0u8; 12];
+    reply[..8].copy_from_slice(&payload[..8]);
+    reply[8..].copy_from_slice(&fanout.receivers.to_le_bytes());
+    fanout.active = false;
+    let _ = send(*syscalls, *ctrl_out, outq, MSG_PUBSUB_PUBLISHED, &reply);
 }
 
 /// Build a `MSG_PUBSUB_MSG` body into `buf`, returning the slice.
@@ -414,17 +481,9 @@ pub extern "C" fn module_new(
     st.sw
         .init(worker_id(CLASS_PUBSUB, u16::from(st.worker_ordinal)));
 
-    // inputs: ctrl_in[0]; outputs: ctrl_out[0] (= messages), metrics[1].
-    // SessionCtrlV1 frames AND message pushes share one channel so the
-    // anchor relays every message before it sees EXPORT_BEGIN — the
-    // cursor gate depends on that ordering.
+    // inputs: ctrl_in[0]; outputs: ctrl_out[0].
     st.ctrl_in = in_chan;
     st.ctrl_out = out_chan;
-    st.messages_out = out_chan;
-    unsafe {
-        let sys = &*sys_ptr;
-        st.metrics_out = dev_channel_port(sys, 1, 1);
-    }
     0
 }
 
@@ -441,7 +500,15 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
             return StepReturn::Continue;
         }
         let sys = &*sys_ptr;
-        if let Some((mt, len)) = read_envelope(&mut st.ctrl_inbox, sys, st.ctrl_in, &mut st.scratch)
+        // What the anchor has not taken yet goes before anything new is read.
+        let clear = flush_outq(st);
+        if clear {
+            step_fanout(st);
+        }
+        let idle = clear && !st.fanout.active;
+        if let Some((mt, len)) = idle
+            .then(|| read_envelope(&mut st.ctrl_inbox, sys, st.ctrl_in, &mut st.scratch))
+            .flatten()
         {
             let mut tmp = [0u8; SCRATCH_BUF_SIZE];
             tmp[..len].copy_from_slice(&st.scratch[..len]);
@@ -456,11 +523,7 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
 
         st.step_ctr = st.step_ctr.wrapping_add(1);
         if st.step_ctr.is_multiple_of(5000) && !st.syscalls.is_null() {
-            telemetry::emit_counters(
-                &*st.syscalls,
-                st.metrics_out,
-                &[st.m_subs, st.m_published, st.m_delivered],
-            );
+            telemetry::emit_counters(&*st.syscalls, &[st.m_subs, st.m_published, st.m_delivered]);
         }
     }
     StepReturn::Continue

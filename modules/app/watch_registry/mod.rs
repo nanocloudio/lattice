@@ -147,13 +147,12 @@ struct RegistryState {
     replay_plan_out: i32,
     retention_out: i32,
     events_out: i32,
-    metrics_out: i32,
 
     /// Small ordinal that names this registry among its siblings; the
     /// 8-byte `worker_id` the contract carries is derived from it.
     worker_ordinal: u8,
 
-    // Monotonic counters emitted on `metrics_out` at
+    // Monotonic counters emitted on the telemetry ring at
     // a coarse step cadence; ids follow the manifest `[observability]
     // metrics` order (0=registered, 1=cancelled, 2=resyncs).
     m_registered: u64,
@@ -161,6 +160,8 @@ struct RegistryState {
     /// Watches ended with a COMPACTED frame this registry wrote itself
     /// (`resync_watch`, `refuse_define`).
     m_resyncs: u64,
+    /// The watch whose refusal `events_out` has not taken (0: none).
+    refusal_owed: u64,
     step_ctr: u64,
 
     /// Highest revision read off `mutations`: every mutation at or below
@@ -211,11 +212,11 @@ impl RegistryState {
         self.replay_plan_out = -1;
         self.retention_out = -1;
         self.events_out = -1;
-        self.metrics_out = -1;
         self.worker_ordinal = 0;
         self.m_registered = 0;
         self.m_cancelled = 0;
         self.m_resyncs = 0;
+        self.refusal_owed = 0;
         self.step_ctr = 0;
         self.mutation_head = 0;
         self.fan_pending = false;
@@ -282,8 +283,7 @@ fn handle_session_frame(reg: &mut RegistryState, msg_type: u8, payload: &[u8]) {
     let action = reg.sw.handle_frame(msg_type, payload, &mut sink);
     match action {
         WorkerAction::None | WorkerAction::Attached(_) => {}
-        WorkerAction::Detached(idx, _) | WorkerAction::ImportDiscarded(idx) => {
-            let sid = *reg.sw.slots[idx].session_id();
+        WorkerAction::Detached(_, _, sid) | WorkerAction::ImportDiscarded(_, sid) => {
             drop_record(reg, &sid);
         }
         WorkerAction::Drain(idx) => {
@@ -709,19 +709,32 @@ fn handle_define(reg: &mut RegistryState, idx: usize, sid: &SessionId, def: &[u8
 /// Refuse a watch definition the hub would not take: a
 /// `WATCH_FRAME_OP_COMPACTED` frame for `watch_id` at the registry's head
 /// toward the fanout (forwarded to the anchor, which cancels the watch and
-/// ends its session) and the session forgotten here.
+/// ends its session) and the session forgotten here. With no room for the
+/// frame it is owed, and nothing more is read from the anchor until it has
+/// gone.
 fn refuse_define(reg: &mut RegistryState, idx: usize, watch_id: u64) {
-    let sys = reg.syscalls;
-    if !sys.is_null() {
+    reg.m_resyncs = reg.m_resyncs.wrapping_add(1);
+    reg.sw.forget(idx);
+    reg.refusal_owed = watch_id;
+    let _ = send_refusal(reg);
+}
+
+/// Write the refusal owed. `true` once none is.
+fn send_refusal(reg: &mut RegistryState) -> bool {
+    if reg.refusal_owed != 0 {
         let mut body = [0u8; 23];
-        body[0..8].copy_from_slice(&watch_id.to_le_bytes());
+        body[0..8].copy_from_slice(&reg.refusal_owed.to_le_bytes());
         body[10..18].copy_from_slice(&reg.mutation_head.to_le_bytes());
         body[18] = WATCH_FRAME_OP_COMPACTED;
         // SAFETY: the module's syscall table, set at init.
-        let _ = unsafe { write_envelope(&*sys, reg.events_out, MSG_WATCH_EVENT, &body) };
+        if reg.events_out >= 0
+            && !unsafe { write_envelope(&*reg.syscalls, reg.events_out, MSG_WATCH_EVENT, &body) }
+        {
+            return false;
+        }
+        reg.refusal_owed = 0;
     }
-    reg.m_resyncs = reg.m_resyncs.wrapping_add(1);
-    reg.sw.forget(idx);
+    true
 }
 
 /// Emit a replay plan for `watch_id` over `(from, to]` (`to` 0: up to the
@@ -1062,7 +1075,6 @@ pub extern "C" fn module_new(
         reg.replay_plan_out = dev_channel_port(sys, 1, 1);
         reg.retention_out = dev_channel_port(sys, 1, 2);
         reg.events_out = dev_channel_port(sys, 1, 3);
-        reg.metrics_out = dev_channel_port(sys, 1, 4);
     }
     0
 }
@@ -1085,9 +1097,12 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
         // scheduler ticks again to drain more. A mutation whose fan-out
         // `events_out` has no room for stays at the head of `mutations`
         // and goes on next tick (`poll_mutation`).
-        if let Some((mt, len)) =
+        let ctrl = if send_refusal(reg) {
             read_envelope(&mut reg.ctrl_inbox, sys, reg.ctrl_in, &mut reg.scratch)
-        {
+        } else {
+            None
+        };
+        if let Some((mt, len)) = ctrl {
             let mut tmp = [0u8; SCRATCH_BUF_SIZE];
             tmp[..len].copy_from_slice(&reg.scratch[..len]);
             if (0x70..=0x9F).contains(&mt) {
@@ -1136,7 +1151,6 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
         if reg.step_ctr.is_multiple_of(5000) && !reg.syscalls.is_null() {
             telemetry::emit_counters(
                 &*reg.syscalls,
-                reg.metrics_out,
                 &[reg.m_registered, reg.m_cancelled, reg.m_resyncs],
             );
         }

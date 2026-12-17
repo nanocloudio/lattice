@@ -170,6 +170,13 @@ pub const KV_OP_RANGE_SCAN: u8 = 0x13;
 ///       `[from_rev:u64 LE][to_rev:u64 LE][cursor:u64 LE][limit:u16 LE]`
 ///       optionally `[flags:u8]` ([`VERSIONS_FLAG_META`]).
 ///
+/// The entries come in key order, and `cursor` is how many of the window's
+/// the pages before gave (the answer's `next_cursor`, 0 when the window is
+/// whole). So the highest revision of one page is no place to resume at: only
+/// a window read whole is. `to_rev` 0, or past the present, is the revision
+/// the answer carries, and every later page must name that one: "now" again
+/// would be another window, with other entries at the same counts.
+///
 /// Distinct from `KV_OP_SCAN_AT` in the question it asks. `SCAN_AT`
 /// asks what the database LOOKED LIKE at one revision and returns one
 /// winning version per key. This asks what HAPPENED across a window: a
@@ -177,6 +184,9 @@ pub const KV_OP_RANGE_SCAN: u8 = 0x13;
 /// three entries, and a delete yields a tombstone entry rather than
 /// nothing. A resumed watch stream that collapsed those would disagree
 /// with a continuous one, which is the bug this op exists to avoid.
+///
+/// The store's transaction state (intents, transaction records) is left out:
+/// no client wrote it.
 ///
 /// `KV_RESULT_COMPACTED` when `from` is below the retained floor — the
 /// window is genuinely gone, and serving the surviving tail would be a
@@ -193,6 +203,12 @@ pub const VERSIONS_FLAG_META: u8 = 0x01;
 /// `RECORD_MANIFEST` marking one. Without it a manifest version is
 /// refused `KV_RESULT_MANIFEST`.
 pub const VERSIONS_FLAG_MANIFESTS: u8 = 0x02;
+/// [`KV_OP_SCAN_VERSIONS`] flag: the reader has waited for the commit
+/// frontier to move. If a transaction's intent holds it back the answer is
+/// [`KV_RESULT_TXN_PENDING`] and no page: the router then sees that
+/// transaction to its outcome, as it does for any read an intent blocks,
+/// though nobody else ever reads the key.
+pub const VERSIONS_FLAG_SETTLE: u8 = 0x04;
 // Large values (`kv_chunks.rs`): a manifest record is explicit state, and
 // the reads a protocol makes of its own keys know it — GET / GET_AT
 // answer `KV_RESULT_MANIFEST`, RANGE_META / DELETE_META / SCAN_VERSIONS
@@ -233,10 +249,14 @@ pub const KV_OP_TARGETED: u8 = 0x15;
 /// [`KV_OP_TXN`] body carrying only the ops that belong to THIS range.
 ///
 /// Replies [`KV_RESULT_OK`] (prepared — every comparison held and every
-/// intent is staged), [`KV_RESULT_CAS_FAILED`] (a comparison failed, or
-/// another transaction already holds an intent on one of these keys:
-/// either way this participant votes to abort and has staged nothing),
-/// or [`KV_RESULT_INTERNAL`].
+/// intent is staged; the body is the floor, `[ts:u64 LE]`: the transaction
+/// may commit at no lower timestamp, for this range may have said that all
+/// below it is written). Any other answer has staged nothing:
+/// [`KV_RESULT_CAS_FAILED`], a comparison failed and nothing else;
+/// [`KV_RESULT_TXN_PENDING`], another transaction, undecided, holds one of
+/// the keys; [`KV_RESULT_QUOTA`], too many transactions are staged here, ask
+/// again; [`KV_RESULT_UNSUPPORTED`] or [`KV_RESULT_TOO_LARGE`], an op that
+/// can never be staged; or [`KV_RESULT_INTERNAL`].
 ///
 /// Prepare is all-or-nothing WITHIN the participant: a partial stage
 /// would leave intents no coordinator knows to resolve.
@@ -262,6 +282,10 @@ pub const KV_OP_TXN_PREPARE: u8 = 0x16;
 /// Idempotent: re-delivering a resolve for already-resolved keys finds
 /// no intents and resolves zero, which is the correct answer, not an
 /// error. Redelivery is expected — this op is retried until acked.
+///
+/// A store that does not serve one of the keys (its span has moved, or is
+/// still moving in) refuses with [`KV_RESULT_DIRTY_EPOCH`]: an answer of
+/// zero there would say that an intent it knows nothing of is gone.
 pub const KV_OP_TXN_RESOLVE: u8 = 0x17;
 
 /// Write or advance the home transaction record — the single authority
@@ -273,11 +297,26 @@ pub const KV_OP_TXN_RESOLVE: u8 = 0x17;
 /// particular `Committed → Aborted`: a stale coordinator retry, an
 /// expiry sweeper working from an old read, and a recovered participant
 /// replaying an abort must all bounce off this. Replies
-/// [`KV_RESULT_OK`], or [`KV_RESULT_CAS_FAILED`] for an illegal move.
+/// [`KV_RESULT_OK`], or [`KV_RESULT_CAS_FAILED`] for an illegal move, with
+/// what the record is: `[status:u8][ms it is still its coordinator's:u64 LE]
+/// [commit_ts:u64 LE][opened_at:u64 LE]` ([`TXN_RECORD_ANSWER_LEN`]), or
+/// nothing where there is no record.
+///
+/// A coordinator opens the record, and has the answer, before it prepares
+/// anyone; the `opened_at` it is told goes into its `Staging` and `Committed`
+/// records, which are refused without it. It names in the record every key it
+/// will stage, so that another can finish the transaction if it dies, or none
+/// at all. Once every key is resolved it sends
+/// `txn::TransactionRecord::settled`, and the record is deleted. An abort of
+/// a transaction that has no record is granted and writes nothing: having no
+/// record is being aborted, or long finished (`txn.rs`, "When a record
+/// goes").
 ///
 /// Reading the record back is an ordinary `KV_OP_GET` on the same key,
 /// which is what a helping reader does.
 pub const KV_OP_TXN_RECORD: u8 = 0x18;
+/// Length of the [`KV_OP_TXN_RECORD`] answer that says what the record is.
+pub const TXN_RECORD_ANSWER_LEN: usize = 1 + 8 + 8 + 8;
 
 /// Execute an inner op EXACTLY ONCE under a caller-supplied
 /// identity.
@@ -585,9 +624,65 @@ pub fn retain_is_query(body: &[u8]) -> bool {
     body.get(16..18) == Some(&[0, 0][..])
 }
 
+/// A store's gate over a moving key span: import, fence, moved, open, drop.
+/// Body layouts: `span_move.rs`. The supervisor's, inside
+/// [`KV_OP_TARGETED`].
+pub const KV_OP_SPAN_GATE: u8 = 0x2E;
+/// One page of a span's records, every identity. As [`KV_OP_SPAN_GATE`].
+pub const KV_OP_SPAN_READ: u8 = 0x2F;
+/// Make an interval hold exactly a page's records. As [`KV_OP_SPAN_GATE`].
+pub const KV_OP_SPAN_WRITE: u8 = 0x30;
+/// One slice of an op body too large for one command; the last slice
+/// applies the whole.
+/// Body: `[stream:u64][seq:u64][idx:u8][count:u8][inner_op:u8][bytes]`.
+/// As [`KV_OP_SPAN_GATE`], except that a [`KV_OP_RESTORE`]'s slices may come
+/// from any caller a whole RESTORE may.
+pub const KV_OP_PART: u8 = 0x31;
+
+/// Whether `op` may change the store. Such an op goes through consensus
+/// where there is one: classified as a read it would change one node's store
+/// alone. The class is the op's, not one delivery's: an
+/// [`KV_OP_IDEMPOTENT`] redelivery changes nothing and is still a write. The
+/// one exception, an etcd Txn that only reads, is
+/// [`etcd_txn_read_only`]'s.
+///
+/// The ops a store provider or the worker proposes for itself
+/// ([`KV_OP_CHUNK_SWEEP`], the origin ops) are refused at every ingress and
+/// not listed.
+pub const fn kv_op_is_write(op: u8) -> bool {
+    matches!(
+        op,
+        KV_OP_PUT
+            | KV_OP_DELETE
+            | KV_OP_TXN
+            | KV_OP_CAS
+            | KV_OP_INCR
+            | KV_OP_DECR
+            | KV_OP_APPEND
+            | KV_OP_FLUSH
+            | KV_OP_MSET
+            | KV_OP_PREPEND
+            | KV_OP_TXN_PREPARE
+            | KV_OP_TXN_RESOLVE
+            | KV_OP_TXN_RECORD
+            | KV_OP_IDEMPOTENT
+            | KV_OP_DELETE_META
+            | KV_OP_ETCD_TXN
+            | KV_OP_LEASE_REVOKE
+            | KV_OP_COMPACT
+            | KV_OP_PUT_CHUNK
+            | KV_OP_PUT_MANIFEST
+            | KV_OP_RESTORE
+            | KV_OP_RETAIN
+            | KV_OP_SPAN_GATE
+            | KV_OP_SPAN_WRITE
+            | KV_OP_PART
+    )
+}
+
 /// The highest op code this build defines. Every op lies in
 /// `KV_OP_GET..=KV_OP_LAST`; a new op extends this bound.
-pub const KV_OP_LAST: u8 = KV_OP_RETAIN;
+pub const KV_OP_LAST: u8 = KV_OP_PART;
 
 /// Whether `op` is an op code this build defines at all (some layer of it
 /// implements the op — not necessarily the store: `KV_OP_TARGETED` is the
@@ -678,13 +773,14 @@ fn etcd_txn_read_only_at(body: &[u8], depth: usize) -> Option<bool> {
 //     [key_count:u16 LE] then per key: [key_len:u16 LE][key…]
 //
 //   KV_OP_INCR / KV_OP_DECR
-//     [key_len:u16 LE][key…][delta:i64 LE]
+//     [key_len:u16 LE][key…][delta:i64 LE][flags:u8, optional]
+//     (flags: MODIFY_FLAG_MEMCACHED)
 //
 //   KV_OP_APPEND
-//     [key_len:u16 LE][key…][value_len:u32 LE][value…]
+//     [key_len:u16 LE][key…][value_len:u32 LE][value…][flags:u8, optional]
+//     (flags: MODIFY_FLAG_MEMCACHED)
 //
 //   KV_OP_PREPEND
-//     [key_len:u16 LE][key…][value_len:u32 LE][value…]
 //     (Same wire shape as APPEND; new value = prefix || existing.)
 //
 //   KV_OP_MGET
@@ -774,6 +870,8 @@ pub const TXN_CMP_MOD_LESS: u8 = 0x04;
 
 pub const PUT_FLAG_NX: u8 = 0x01;
 pub const PUT_FLAG_XX: u8 = 0x02;
+/// Answer with the value the write replaced: `[present:u8][value…]`, `present`
+/// 0 (and no value) when there was none.
 pub const PUT_FLAG_GET: u8 = 0x04;
 pub const PUT_FLAG_KEEPTTL: u8 = 0x08;
 /// A lease follows the expiry in the PUT body (`[lease:u64 LE]`) and is
@@ -798,6 +896,12 @@ pub const PUT_FLAG_IGNORE_LEASE: u8 = 0x80;
 /// applied. Without it a previous manifest refuses the write
 /// `KV_RESULT_MANIFEST`, applying nothing.
 pub const PUT_FLAG2_MANIFESTS: u8 = 0x01;
+/// An INCR, DECR, APPEND or PREPEND by memcached's rules: a missing key
+/// answers `KV_RESULT_NOT_FOUND` and is not created, and a number is an
+/// unsigned 64-bit one (the delta and the answer too) — INCR wraps, DECR
+/// stops at 0. Without it, Redis's: a missing key is empty (or 0), and a
+/// number is signed and never overflows.
+pub const MODIFY_FLAG_MEMCACHED: u8 = 0x01;
 
 // ── KV result kinds ────────────────────────────────────────────────────
 //
@@ -915,9 +1019,10 @@ pub const KV_RESULT_CROSS_RANGE: u8 = 0x10;
 /// transaction has staged a write here and its outcome is not yet
 /// decided, or is decided somewhere this reader has not consulted.
 ///
-/// Body: `[txn_id:u128 LE][home_range_id:16]` — the pointer to the
-/// deciding authority, so the caller can go and resolve it rather than
-/// only knowing that it must.
+/// Body: `[txn_id:u128 LE][home_range_id:16][epoch:u32 LE][key_len:u16 LE]`
+/// `[key]` — the deciding authority and the key under the intent, so
+/// whoever is told can have it settled (`kv_request_router` does) rather
+/// than only knowing that it must be. Empty where the intent is not named.
 ///
 /// A typed, RETRYABLE refusal, and deliberately not any of the answers
 /// that would be easier to give. Reporting the pre-intent value would
@@ -1025,10 +1130,9 @@ pub const KV_RESULT_NO_LEADER: u8 = 0x1E;
 /// leader that may have appended it, and no node that led that term
 /// could say before the deadline (the leader failed). It may yet commit,
 /// or never; it is never proposed again on its own. Not blindly
-/// retryable for a write that is not idempotent: read back first. An op
-/// in flight past the router's own deadline is answered
-/// [`KV_RESULT_LIN_BOUND`] (no authority answered), which for a write
-/// is just as undecided. etcd answers it UNAVAILABLE "etcdserver:
+/// retryable for a write that is not idempotent: read back first. A
+/// write in flight past the router's own deadline is answered this too; a
+/// read there is answered [`KV_RESULT_LIN_BOUND`]. etcd answers it UNAVAILABLE "etcdserver:
 /// request timed out, possibly due to previous leader failure".
 pub const KV_RESULT_OUTCOME_UNKNOWN: u8 = 0x1F;
 pub const KV_RESULT_PAUSED: u8 = 0xFE;

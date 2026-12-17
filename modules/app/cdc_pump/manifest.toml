@@ -24,9 +24,9 @@ hardware_targets = ["bcm2712", "linux"]
 # Wiring (see configs/single-models-cdc.yaml):
 #   kv_out/kv_in      → a free router anchor pair (e.g. etcd_in/out)
 #   request_out/response_in → the sink provider's request_in/response_out
-#   retention          → compaction_coordinator.claims (budgeted GC
-#                        claim; lapse is enforced by the claim EXPIRY,
-#                        so release needs no pump cooperation)
+#   retention          → compaction_coordinator.claims (the floor this
+#                        feed still reads above; an expired claim keeps
+#                        its last floor)
 
 # MSG_KV_RESPONSE from the router pair output.
 [[ports]]
@@ -72,12 +72,6 @@ index = 2
 direction = "output"
 content_type = "OctetStream"
 buffer_size = 16384
-
-[[ports]]
-name = "metrics"
-index = 3
-direction = "output"
-content_type = "OctetStream"
 
 # ── Observability ──────────────────────────────────────────────────────
 # Declaration order IS the metric-id contract, append-only. `state`,

@@ -25,7 +25,6 @@ pub const PORT_PG: u16 = 5432;
 pub const PORT_MYSQL: u16 = 3306;
 pub const PORT_CASSANDRA: u16 = 9042;
 pub const PORT_REDIS: u16 = 6379;
-pub const PORT_SPAN_COURIER: u16 = 7400;
 pub const PORT_LATTICE_DATA: u16 = 7432;
 
 /// One `host[:port]` as configured, plus the port it resolves to.

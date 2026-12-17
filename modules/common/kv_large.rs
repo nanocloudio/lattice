@@ -1130,12 +1130,16 @@ fn layout(
         (KV_OP_GET | KV_OP_PUT, KV_RESULT_MANIFEST) => {
             let m = Manifest::parse(reply).ok_or(Malformed)?;
             lay.fetchable(Some(m))?;
-            // The value alone, without a length before it.
+            // The value alone, without a length before it; a write answers
+            // the one it replaced behind its `present` byte.
+            if op == KV_OP_PUT {
+                lay.put(&[1])?;
+            }
             match usize::try_from(m.total) {
                 Ok(total) if lay.room(total, 1) => {
-                    *lay.fills.first_mut().ok_or(Malformed)? = Fill { at: 0, m };
+                    *lay.fills.first_mut().ok_or(Malformed)? = Fill { at: lay.at, m };
                     lay.n = 1;
-                    lay.at = total;
+                    lay.at += total;
                     Ok((KV_RESULT_OK, false))
                 }
                 _ => Err(LargeError::Overflow),

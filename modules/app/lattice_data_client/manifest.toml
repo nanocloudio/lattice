@@ -58,12 +58,6 @@ direction = "output"
 content_type = "OctetStream"
 buffer_size = 16384
 
-# Adapter events out to adapter_metrics.
-[[ports]]
-name = "metrics"
-direction = "output"
-content_type = "OctetStream"
-
 # ── Observability ─────────────────────────────────────────────────────
 # Declaration order IS the id contract (id N = the Nth name); the
 # emitter in module_step passes values in this exact order.

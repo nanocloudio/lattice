@@ -645,19 +645,18 @@ impl OrderedRangeMap {
     /// `[start, end)` semantics). On a validated map this is always
     /// `Some`.
     pub fn lookup(&self, key: &[u8]) -> Option<&RangeDescriptor> {
+        self.ranges().get(self.lookup_index(key)?)
+    }
+
+    /// [`Self::lookup`], as the descriptor's index in [`Self::ranges`].
+    pub fn lookup_index(&self, key: &[u8]) -> Option<usize> {
         let ranges = self.ranges();
         // First index whose start_key is > key; the candidate owner is
         // the descriptor just before it.
-        let idx = ranges.partition_point(|d| d.start_key() <= key);
-        if idx == 0 {
-            return None;
-        }
-        let d = &ranges[idx - 1];
-        if d.contains(key) {
-            Some(d)
-        } else {
-            None
-        }
+        let i = ranges
+            .partition_point(|d| d.start_key() <= key)
+            .checked_sub(1)?;
+        ranges.get(i)?.contains(key).then_some(i)
     }
 
     /// `lookup` plus the routing fences: the presented routing epoch
@@ -954,106 +953,6 @@ pub fn encode_range_map_update(descriptors: &[RangeDescriptor], out: &mut [u8]) 
         n += d.encode(out.get_mut(n..)?)?;
     }
     Some(n)
-}
-
-// ── SPAN_BARRIER frame (cutover barrier) ──────────────────────────────
-
-/// Envelope message type carrying a `SPAN_BARRIER_V1` frame on the KV
-/// router's `map_update` port (0xE0 operational band, sibling of
-/// [`MSG_MAP_UPDATE`] / [`MSG_RANGE_MAP_UPDATE`]).
-///
-/// The split cutover barrier, in router form: while a barrier is
-/// set, ordered-mode WRITES whose key falls in the half-open span
-/// refuse with a retryable result — reads are untouched. The range
-/// supervisor sets it before the final catch-up copy pass (so no
-/// write can land in the span after the pass reads it) and clears it
-/// at publication. Reject-and-retry rather than queue-and-hold:
-/// bounded memory beats an unbounded parked-write pool, and the
-/// barrier window is the copy tail, not the copy.
-pub const MSG_SPAN_BARRIER: u8 = 0xE4;
-/// Version of the span-barrier wire encoding.
-pub const SPAN_BARRIER_VERSION: u16 = 1;
-
-/// One decoded span barrier: `set` raises it, `!set` clears it.
-/// Layout (`SPAN_BARRIER_VERSION` 1, integers LE):
-///
-/// ```text
-/// [version:u16][set:u8]
-/// [start_len:u16][start…][end_len:u16][end…]
-/// ```
-///
-/// A clear must carry the SAME span it set — a mismatched clear is
-/// dropped fail-closed rather than clearing "whatever is up", so a
-/// delayed clear from an abandoned operation cannot lift a successor's
-/// barrier.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct SpanBarrier<'a> {
-    pub set: bool,
-    pub start: &'a [u8],
-    pub end: &'a [u8],
-}
-
-impl<'a> SpanBarrier<'a> {
-    /// Serialize. Fails closed on oversized bounds or a short buffer.
-    pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
-        if self.start.len() > MAX_KEY_BOUND_LEN || self.end.len() > MAX_KEY_BOUND_LEN {
-            return None;
-        }
-        let total = 3 + 2 + self.start.len() + 2 + self.end.len();
-        if out.len() < total {
-            return None;
-        }
-        out[0..2].copy_from_slice(&SPAN_BARRIER_VERSION.to_le_bytes());
-        out[2] = u8::from(self.set);
-        let mut n = 3;
-        out[n..n + 2].copy_from_slice(&(self.start.len() as u16).to_le_bytes());
-        n += 2;
-        out[n..n + self.start.len()].copy_from_slice(self.start);
-        n += self.start.len();
-        out[n..n + 2].copy_from_slice(&(self.end.len() as u16).to_le_bytes());
-        n += 2;
-        out[n..n + self.end.len()].copy_from_slice(self.end);
-        n += self.end.len();
-        Some(n)
-    }
-
-    /// Parse. Fails closed on unknown version, truncation, trailing
-    /// bytes, an oversized bound, or a set-byte outside {0, 1}.
-    pub fn decode(src: &'a [u8]) -> Option<Self> {
-        if src.len() < 3 {
-            return None;
-        }
-        let version = u16::from_le_bytes(src[0..2].try_into().ok()?);
-        if version != SPAN_BARRIER_VERSION {
-            return None;
-        }
-        let set = match src[2] {
-            0 => false,
-            1 => true,
-            _ => return None,
-        };
-        let slen = u16::from_le_bytes(src.get(3..5)?.try_into().ok()?) as usize;
-        if slen > MAX_KEY_BOUND_LEN {
-            return None;
-        }
-        let start = src.get(5..5 + slen)?;
-        let eoff = 5 + slen;
-        let elen = u16::from_le_bytes(src.get(eoff..eoff + 2)?.try_into().ok()?) as usize;
-        if elen > MAX_KEY_BOUND_LEN {
-            return None;
-        }
-        let end = src.get(eoff + 2..eoff + 2 + elen)?;
-        if eoff + 2 + elen != src.len() {
-            return None; // trailing bytes
-        }
-        Some(Self { set, start, end })
-    }
-
-    /// Half-open containment: is `key` inside the barred span?
-    /// Empty `end` is unbounded above (same convention as descriptors).
-    pub fn covers(&self, key: &[u8]) -> bool {
-        self.start <= key && (self.end.is_empty() || key < self.end)
-    }
 }
 
 // ── Multi-range scan-cursor tagging ───────────────────────────────────

@@ -11,8 +11,11 @@ hardware_targets = ["bcm2712", "linux"]
 # the state was applied through (0: none), the epoch it is fenced under
 # (`epoch`) and R's digest. Artifacts live in the KV store under
 # KS_BACKUP_ARTIFACT, so they inherit the same durability and replication
-# as the data. A restore refuses an incomplete manifest and writes every
-# page as one KV_OP_RESTORE to the TARGET store (the `target` pair;
+# as the data; joined they are the snapshot's records, cut anywhere, so a
+# record of any size is carried (modules/common/backup_stream.rs). A
+# restore refuses an incomplete manifest and writes the records as
+# KV_OP_RESTORE pages, or in parts (KV_OP_PART) one larger than a command,
+# to the TARGET store (the `target` pair;
 # unwired, the kv pair's): every key with the metadata it had, the
 # store's revision past R, into a store that is fresh or fenced by this
 # restore — then checks the target's digest is R's, its revision past R
@@ -61,12 +64,8 @@ content_type = "OctetStream"
 buffer_size = 16384
 
 [[ports]]
-name = "metrics"
-direction = "output"
-content_type = "OctetStream"
-
-[[ports]]
 name = "target_out"
+index = 2
 direction = "output"
 content_type = "OctetStream"
 buffer_size = 16384

@@ -18,7 +18,7 @@
 //! ## `MSG_JSON_DOC_REQUEST` (0xF2)
 //!
 //! ```text
-//! [corr:u64][dialect:u8][tenant:u32][conn:u8][op:u8][flags:u8]
+//! [corr:u64][dialect:u8][tenant:u32][conn:u32][op:u8][flags:u8]
 //! {[field:u8][len:u32][body]}…
 //! ```
 //!
@@ -53,7 +53,7 @@
 //! ## `MSG_JSON_DOC_RESPONSE` (0xF3)
 //!
 //! ```text
-//! [corr:u64][conn:u8][outcome:u8][flags:u8][revision:u64]
+//! [corr:u64][conn:u32][outcome:u8][flags:u8][revision:u64]
 //! {[field:u8][len:u32][body]}…
 //! ```
 //!
@@ -69,8 +69,10 @@
 //! parts.
 
 use super::doc_exec::{
-    Fields, DOC_REQUEST_HEAD, FIELD_HEAD, FLAG_DRY_RUN, FLAG_FORCE, OP_APPLY, OP_DELETE, OP_GET,
-    OP_INSERT, OP_LIST, OP_PATCH_JSON, OP_PATCH_KEYED, OP_PATCH_MERGE, OP_REPLACE, OP_WATCH,
+    conn_at, Fields, DOC_REQUEST_HEAD, FIELD_HEAD, FLAG_DRY_RUN, FLAG_FORCE, OP_APPLY, OP_DELETE,
+    OP_GET, OP_INSERT, OP_LIST, OP_PATCH_JSON, OP_PATCH_KEYED, OP_PATCH_MERGE, OP_REPLACE,
+    OP_WATCH, REQUEST_CONN_AT, REQUEST_FLAGS_AT, REQUEST_OP_AT, RESPONSE_CONN_AT,
+    RESPONSE_FLAGS_AT, RESPONSE_OUTCOME_AT, RESPONSE_REVISION_AT,
 };
 
 pub const J_COLLECTION: u8 = 1;
@@ -159,7 +161,7 @@ pub struct JsonRequest<'a> {
     pub corr_id: u64,
     pub dialect: u8,
     pub tenant_id: u32,
-    pub conn_id: u8,
+    pub conn_id: u32,
     pub op: u8,
     pub flags: u8,
     fields: &'a [u8],
@@ -173,8 +175,8 @@ impl<'a> JsonRequest<'a> {
         if p.len() < JSON_DOC_REQUEST_HEAD || p.len() > max {
             return None;
         }
-        let op = p[14];
-        let flags = p[15];
+        let op = p[REQUEST_OP_AT];
+        let flags = p[REQUEST_FLAGS_AT];
         if !op_is_known(op) || flags & !J_FLAGS_KNOWN != 0 {
             return None;
         }
@@ -199,7 +201,7 @@ impl<'a> JsonRequest<'a> {
             corr_id: rd_u64(p, 0)?,
             dialect: p[8],
             tenant_id: rd_u32(p, 9)?,
-            conn_id: p[13],
+            conn_id: conn_at(p, REQUEST_CONN_AT)?,
             op,
             flags,
             fields,
@@ -230,7 +232,7 @@ impl<'a> JsonRequest<'a> {
 #[derive(Clone, Copy, Debug)]
 pub struct JsonResponse<'a> {
     pub corr_id: u64,
-    pub conn_id: u8,
+    pub conn_id: u32,
     pub outcome: u8,
     pub flags: u8,
     pub revision: u64,
@@ -265,10 +267,10 @@ impl<'a> JsonResponse<'a> {
         }
         Some(JsonResponse {
             corr_id: rd_u64(p, 0)?,
-            conn_id: p[8],
-            outcome: p[9],
-            flags: p[10],
-            revision: rd_u64(p, 11)?,
+            conn_id: conn_at(p, RESPONSE_CONN_AT)?,
+            outcome: p[RESPONSE_OUTCOME_AT],
+            flags: p[RESPONSE_FLAGS_AT],
+            revision: rd_u64(p, RESPONSE_REVISION_AT)?,
             fields,
         })
     }

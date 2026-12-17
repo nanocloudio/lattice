@@ -20,12 +20,13 @@
 //! ```
 //!
 //! **Replicated.** Consensus is the order, so the tick is proposed as
-//! a client request and comes back committed, demuxed by the bridge:
+//! a client request and comes back committed. The worker reads the
+//! committed log and forwards its records:
 //!
 //! ```text
 //! ttl_scheduler.propose_out ──▶ gateway.client_requests ──▶ … raft …
-//! lattice_apply_bridge.records_out ──▶ ttl_scheduler.tick_in
-//! lattice_apply_bridge.kv_out      ──▶ kv_state_worker.commands
+//! consensus.committed_entries ──▶ kv_state_worker.committed
+//! kv_state_worker.records_out ──▶ ttl_scheduler.tick_in
 //! ```
 //!
 //! Anything else — a tick source that is not this scheduler's own
@@ -80,7 +81,7 @@ struct Edge {
 enum Shape {
     /// No consensus in this graph: the command channel is the order.
     Direct,
-    /// `lattice_apply_bridge` is present: the log is the order.
+    /// Consensus is present: the log is the order.
     Replicated,
 }
 
@@ -129,7 +130,8 @@ fn check(graph: &Graph) -> Vec<String> {
         return p;
     }
 
-    let shape = if graph.has_module("lattice_apply_bridge") {
+    let committed = graph.producers_of("kv_state_worker.committed");
+    let shape = if graph.has_module("consensus") || !committed.is_empty() {
         Shape::Replicated
     } else {
         Shape::Direct
@@ -148,7 +150,7 @@ fn check(graph: &Graph) -> Vec<String> {
         Shape::Direct => {
             if wrap != 0 {
                 p.push(
-                    "`propose_wrap: 1` in a graph with no `lattice_apply_bridge`: the tick is \
+                    "`propose_wrap: 1` in a graph with no consensus: the tick is \
                      wrapped as a consensus proposal that nothing in this graph commits, so the \
                      clock never advances"
                         .to_string(),
@@ -190,17 +192,17 @@ fn check(graph: &Graph) -> Vec<String> {
                         .to_string(),
                 );
             }
-            if !graph.has_edge("lattice_apply_bridge.records_out", "ttl_scheduler.tick_in") {
+            if !graph.has_edge("kv_state_worker.records_out", "ttl_scheduler.tick_in") {
                 p.push(
-                    "no `lattice_apply_bridge.records_out -> ttl_scheduler.tick_in`: the \
+                    "no `kv_state_worker.records_out -> ttl_scheduler.tick_in`: the \
                      scheduler must take its time from COMMITTED ticks, not from its own \
                      proposals"
                         .to_string(),
                 );
             }
-            if !graph.has_edge("lattice_apply_bridge.kv_out", "kv_state_worker.commands") {
+            if !committed.iter().any(|f| f.ends_with(".committed_entries")) {
                 p.push(
-                    "no `lattice_apply_bridge.kv_out -> kv_state_worker.commands`: the committed \
+                    "no `.committed_entries -> kv_state_worker.committed`: the committed \
                      tick reaches the state machine on this edge, in band with the commands it \
                      orders against"
                         .to_string(),
@@ -217,7 +219,7 @@ fn check(graph: &Graph) -> Vec<String> {
                 );
             }
             for src in &tick_sources {
-                if *src != "lattice_apply_bridge.records_out" {
+                if *src != "kv_state_worker.records_out" {
                     p.push(format!(
                         "`{src}` feeds `ttl_scheduler.tick_in`: in a replicated graph the only \
                          admissible tick source is the commit stream, which is what makes the \
@@ -353,7 +355,7 @@ wiring:
     const REPLICATED: &str = r"
 modules:
   - name: kv_state_worker
-  - name: lattice_apply_bridge
+  - name: consensus
   - name: gateway
   - name: ttl_scheduler
     params:
@@ -361,10 +363,10 @@ modules:
 wiring:
   - from: ttl_scheduler.propose_out
     to: gateway.client_requests
-  - from: lattice_apply_bridge.records_out
+  - from: consensus.committed_entries
+    to: kv_state_worker.committed
+  - from: kv_state_worker.records_out
     to: ttl_scheduler.tick_in
-  - from: lattice_apply_bridge.kv_out
-    to: kv_state_worker.commands
   - from: kv_state_worker.expiry_out
     to: ttl_scheduler.kv_expiry
   - from: ttl_scheduler.expire_out

@@ -38,6 +38,7 @@
 //! | 422 | a referential gap: a route's endpoints or the policies read back are not those staged, a declared route without its route record (or a route record not declared), or a withdrawn generation with records |
 //! | 502 | the store refused an operation, or answered what cannot be read |
 //! | 503 | a request is already held (one at a time), or draining |
+//! | 504 | the store did not answer within [`STORE_TIMEOUT_MS`]: what was asked of it may yet take effect |
 //!
 //! Every exchange is answered exactly once. One request is held at a
 //! time; a HEAD that arrives while one is held is answered `503` from a
@@ -68,6 +69,12 @@ use fluxor_abi::contracts::exchange_http::{self as http, method, Http};
 pub trait FrontIo {
     fn send_kv(&mut self, op: u8, body: &[u8]) -> bool;
 }
+
+/// How long the store has to answer one request. Past the router's own
+/// deadlines, which answer first whenever it can answer at all; what this
+/// bounds is an answer that never comes, which would otherwise hold the
+/// front — it serves one request at a time — for good.
+pub const STORE_TIMEOUT_MS: u64 = 15_000;
 
 /// The longest target: `/rc/` and two hex ids and the longest verb.
 pub const TARGET_MAX: usize = 4 + 32 + 1 + 32 + 1 + 9;
@@ -655,6 +662,15 @@ impl Front {
         self.answered = kind;
         self.owed = Some(st);
         self.kind = Kind::None;
+    }
+
+    /// The store did not answer the request in flight in time: the request
+    /// held ends, and an answer that still comes is not the next one's.
+    pub fn on_kv_timeout(&mut self) {
+        if self.kind != Kind::None {
+            self.epoch = self.epoch.wrapping_add(1);
+            self.refuse(self.id, status::GATEWAY_TIMEOUT);
+        }
     }
 
     /// The store's answer to the request in flight.

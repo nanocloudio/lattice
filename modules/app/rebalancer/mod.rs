@@ -53,15 +53,25 @@ pub mod telemetry;
 pub mod envelope;
 use envelope::{read_envelope, Inbox, ENVELOPE_HDR};
 
+#[path = "../../common/kv_call.rs"]
+pub mod kv_call;
+use kv_call::{KvCall, Retry, BODY_AT};
+
 use partition_map::OrderedRangeMap;
 use placement::{
     recommend, recommend_relocation, ClusterRecommendation, LoadPolicy, RangeLoad, RangePlacement,
     Recommendation,
 };
-use types::{KV_OP_RANGE_SCAN, KV_RESULT_RANGE, PROTO_INTERNAL_JOB};
-use wire::{MSG_KV_REQUEST, MSG_KV_RESPONSE, MSG_PLACEMENT_RELOCATE_CMD};
+use types::{KV_OP_RANGE_SCAN, KV_RESULT_RANGE, PROTO_INTERNAL_JOB, REQ_SERIALIZABLE};
+use wire::{MSG_KV_RESPONSE, MSG_PLACEMENT_RELOCATE_CMD};
 
-const ENV_BUF: usize = 4096;
+/// The largest answer read: a worker's whole answer body behind its head,
+/// with the fence tail.
+const ANSWER_BUF: usize = 8320;
+/// The largest request sent: one page of a range's scan.
+const CALL_BUF: usize = BODY_AT + 2 * (2 + partition_map::MAX_KEY_BOUND_LEN) + 8 + 2;
+/// Attempts at one page before its range is left out of the survey.
+const TRIES: Retry = Retry::Times(5);
 /// Records requested per survey page. Only the count matters, but the
 /// worker returns the records too, so keep pages small to bound the reply.
 const PAGE_LIMIT: u16 = 256;
@@ -115,10 +125,9 @@ struct RebalState {
     /// The input's envelope reading (`common/envelope.rs`).
     kv_inbox: Inbox,
     kv_out: i32,
-    metrics_out: i32,
     exec_out: i32,
 
-    corr: u64,
+    call: KvCall<CALL_BUF>,
     boot_ms: u64,
     last_poll_ms: u64,
     step_ctr: u64,
@@ -139,11 +148,12 @@ struct RebalState {
     n_ranges: u8,
     scan_cursor: u64,
     counts: [u64; RB_MAX_RANGES],
+    /// The ranges counted to their end. One that was not has no count, and
+    /// is neither advised on nor offered as a merge neighbour.
+    surveyed: [bool; RB_MAX_RANGES],
 
     // Once-per-survey execution latch.
     fired_this_survey: u8,
-
-    env: [u8; ENV_BUF],
 
     m_surveys: u64,
     m_recommendations: u64,
@@ -156,9 +166,8 @@ impl RebalState {
         self.kv_in = -1;
         self.kv_inbox = Inbox::new();
         self.kv_out = -1;
-        self.metrics_out = -1;
         self.exec_out = -1;
-        self.corr = 0;
+        self.call = KvCall::new(0);
         self.boot_ms = 0;
         self.last_poll_ms = 0;
         self.step_ctr = 0;
@@ -175,8 +184,8 @@ impl RebalState {
         self.n_ranges = 0;
         self.scan_cursor = 0;
         self.counts = [0; RB_MAX_RANGES];
+        self.surveyed = [false; RB_MAX_RANGES];
         self.fired_this_survey = 0;
-        self.env = [0; ENV_BUF];
         self.m_surveys = 0;
         self.m_recommendations = 0;
         self.m_ranges = 0;
@@ -198,81 +207,42 @@ impl RebalState {
     }
 }
 
-const REQ_HEAD: usize = 18;
-
-/// Send a KV request on the job path: `[corr:8][proto][..pad..][op][blen:2]`
-/// head (the placement_advisor's exact framing), body already staged at
-/// `env[ENVELOPE_HDR + REQ_HEAD ..]`.
-fn kv_send(s: &mut RebalState, op: u8, body_len: usize, next: u8) -> bool {
-    s.corr = s.corr.wrapping_add(1).max(1);
-    let at = wire::ENVELOPE_HDR;
-    if at + REQ_HEAD + body_len > s.env.len() {
-        return false;
-    }
-    s.env[at..at + 8].copy_from_slice(&s.corr.to_le_bytes());
-    s.env[at + 8] = PROTO_INTERNAL_JOB;
-    s.env[at + 9..at + 13].copy_from_slice(&0u32.to_le_bytes());
-    s.env[at + 13] = 0;
-    s.env[at + 14] = 0;
-    s.env[at + 15] = op;
-    s.env[at + 16..at + 18].copy_from_slice(&(body_len as u16).to_le_bytes());
-    let sent = unsafe {
-        let sys = s.syscalls;
-        !sys.is_null()
-            && write_envelope(
-                &*sys,
-                s.kv_out,
-                MSG_KV_REQUEST,
-                REQ_HEAD + body_len,
-                &mut s.env,
-            )
-    };
-    if sent {
-        s.state = next;
-    }
-    sent
-}
-
 /// Issue a bounded `RANGE_SCAN` over range `cur_range`'s `[start, end)`
 /// bounds. The router routes it to that range's partition, so the reply
 /// counts exactly that range's live pairs.
-fn send_range_scan(s: &mut RebalState) -> bool {
+fn send_range_scan(s: &mut RebalState, now: u64) -> bool {
     let idx = s.cur_range as usize;
     if idx >= s.map.len() {
         return false;
     }
-    // Copy bounds out first (borrow of the map ends before we touch env).
-    let mut sk = [0u8; partition_map::MAX_KEY_BOUND_LEN];
-    let mut ek = [0u8; partition_map::MAX_KEY_BOUND_LEN];
-    let (sk_len, ek_len) = {
-        let d = &s.map.ranges()[idx];
-        let s0 = d.start_key();
-        let e0 = d.end_key();
-        sk[..s0.len()].copy_from_slice(s0);
-        ek[..e0.len()].copy_from_slice(e0);
-        (s0.len(), e0.len())
-    };
-    let body_at = wire::ENVELOPE_HDR + REQ_HEAD;
-    let need = 2 + sk_len + 2 + ek_len + 8 + 2;
-    if body_at + need > s.env.len() {
-        return false;
+    let range = &s.map.ranges()[idx];
+    let body = s.call.body_mut();
+    let mut n = 0;
+    for bound in [range.start_key(), range.end_key()] {
+        body[n..n + 2].copy_from_slice(&(bound.len() as u16).to_le_bytes());
+        n += 2;
+        body[n..n + bound.len()].copy_from_slice(bound);
+        n += bound.len();
     }
-    let mut n = body_at;
-    s.env[n..n + 2].copy_from_slice(&(sk_len as u16).to_le_bytes());
-    n += 2;
-    s.env[n..n + sk_len].copy_from_slice(&sk[..sk_len]);
-    n += sk_len;
-    s.env[n..n + 2].copy_from_slice(&(ek_len as u16).to_le_bytes());
-    n += 2;
-    s.env[n..n + ek_len].copy_from_slice(&ek[..ek_len]);
-    n += ek_len;
-    s.env[n..n + 8].copy_from_slice(&s.scan_cursor.to_le_bytes());
+    body[n..n + 8].copy_from_slice(&s.scan_cursor.to_le_bytes());
     n += 8;
-    s.env[n..n + 2].copy_from_slice(&PAGE_LIMIT.to_le_bytes());
-    kv_send(s, KV_OP_RANGE_SCAN, need, S_SCAN)
+    body[n..n + 2].copy_from_slice(&PAGE_LIMIT.to_le_bytes());
+    n += 2;
+    let sent = s.call.start(
+        PROTO_INTERNAL_JOB,
+        REQ_SERIALIZABLE,
+        KV_OP_RANGE_SCAN,
+        n,
+        TRIES,
+        now,
+    );
+    if sent {
+        s.state = S_SCAN;
+    }
+    sent
 }
 
-fn start_survey(s: &mut RebalState) {
+fn start_survey(s: &mut RebalState, now: u64) {
     let len = s.map.len().min(RB_MAX_RANGES);
     if len == 0 {
         return;
@@ -281,18 +251,19 @@ fn start_survey(s: &mut RebalState) {
     s.n_ranges = len as u8;
     s.scan_cursor = 0;
     s.counts = [0; RB_MAX_RANGES];
+    s.surveyed = [false; RB_MAX_RANGES];
     s.fired_this_survey = 0;
-    let _ = send_range_scan(s);
+    let _ = send_range_scan(s, now);
 }
 
-fn on_kv_response(s: &mut RebalState, result: u8, body: &[u8]) {
+fn on_kv_response(s: &mut RebalState, result: u8, body: &[u8], now: u64) {
     if s.state != S_SCAN {
         return;
     }
     if result != KV_RESULT_RANGE || body.len() < 10 {
-        // A range that cannot be surveyed is skipped rather than wedging
-        // the whole survey; its count stays 0 (reported, not acted on).
-        advance_range(s);
+        // A range that cannot be surveyed is left out rather than wedging
+        // the whole survey.
+        advance_range(s, now);
         return;
     }
     s.scan_cursor = u64::from_le_bytes(body[0..8].try_into().unwrap_or([0; 8]));
@@ -303,21 +274,24 @@ fn on_kv_response(s: &mut RebalState, result: u8, body: &[u8]) {
     }
     if s.scan_cursor != 0 {
         // More pages in this range.
-        if !send_range_scan(s) {
-            advance_range(s);
+        if !send_range_scan(s, now) {
+            advance_range(s, now);
         }
         return;
     }
-    advance_range(s);
+    if let Some(done) = s.surveyed.get_mut(idx) {
+        *done = true;
+    }
+    advance_range(s, now);
 }
 
 /// Move to the next range, or finish the survey when the last range's
 /// pages are drained.
-fn advance_range(s: &mut RebalState) {
+fn advance_range(s: &mut RebalState, now: u64) {
     s.cur_range = s.cur_range.saturating_add(1);
     s.scan_cursor = 0;
     if (s.cur_range as usize) < (s.n_ranges as usize) {
-        if !send_range_scan(s) {
+        if !send_range_scan(s, now) {
             finish_survey(s);
         }
         return;
@@ -353,6 +327,12 @@ fn finish_survey(s: &mut RebalState) {
     // an uncheckable recommendation).
     let mut first_actionable: Option<(u8, bool)> = None; // (range_index, is_split)
     for i in 0..n {
+        if !s.surveyed[i] {
+            let mut m = *b"[rbal] range 00 not surveyed";
+            write_dec(&mut m[13..15], (i as u64).min(99));
+            log(s, &m);
+            continue;
+        }
         let load = RangeLoad {
             range_index: i as u8,
             key_count: s.counts[i],
@@ -360,7 +340,7 @@ fn finish_survey(s: &mut RebalState) {
             busiest_key_percent: 0,
             since_last_op_ms: NO_RECENT_OP_MS,
         };
-        let neighbour = if i + 1 < n {
+        let neighbour = if i + 1 < n && s.surveyed[i + 1] {
             Some(RangeLoad {
                 range_index: (i + 1) as u8,
                 key_count: s.counts[i + 1],
@@ -460,12 +440,10 @@ fn emit_relocate(s: &mut RebalState, range_index: u8, from_node: u32, to_node: u
     let partition = s.map.ranges()[idx].binding.partition_id;
     let at = wire::ENVELOPE_HDR;
     let payload = 4;
-    if at + payload > s.env.len() {
-        return false;
-    }
-    s.env[at..at + 2].copy_from_slice(&partition.to_le_bytes());
-    s.env[at + 2] = (from_node & 0xFF) as u8;
-    s.env[at + 3] = (to_node & 0xFF) as u8;
+    let mut env = [0u8; wire::ENVELOPE_HDR + 4];
+    env[at..at + 2].copy_from_slice(&partition.to_le_bytes());
+    env[at + 2] = (from_node & 0xFF) as u8;
+    env[at + 3] = (to_node & 0xFF) as u8;
     unsafe {
         let sys = s.syscalls;
         !sys.is_null()
@@ -474,7 +452,7 @@ fn emit_relocate(s: &mut RebalState, range_index: u8, from_node: u32, to_node: u
                 s.exec_out,
                 MSG_PLACEMENT_RELOCATE_CMD,
                 payload,
-                &mut s.env,
+                &mut env,
             )
     }
 }
@@ -509,7 +487,6 @@ pub extern "C" fn module_new(
     s.kv_out = out_chan;
     unsafe {
         let sys = &*sys_ptr;
-        s.metrics_out = dev_channel_port(sys, 1, 1);
         s.exec_out = dev_channel_port(sys, 1, 2);
     }
     // Decode the map once. Without a valid map there is nothing to survey.
@@ -568,38 +545,30 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
         s.boot_ms = now.max(1);
     }
 
-    // Drain one KV response per step (single in-flight corr).
     unsafe {
         let sys = &*sys_ptr;
-        let mut env = [0u8; ENVELOPE_HDR + ENV_BUF];
-        if let Some((msg, len)) = read_envelope(&mut s.kv_inbox, sys, s.kv_in, &mut env) {
-            let payload = &env[..len];
-            if msg == MSG_KV_RESPONSE && payload.len() >= 20 {
-                let corr = u64::from_le_bytes(payload[0..8].try_into().unwrap_or([0; 8]));
-                let result = payload[9];
-                let blen = u16::from_le_bytes([payload[18], payload[19]]) as usize;
-                if corr == s.corr && payload.len() >= 20 + blen {
-                    let mut body = [0u8; ENV_BUF];
-                    body[..blen].copy_from_slice(&payload[20..20 + blen]);
-                    on_kv_response(s, result, &body[..blen]);
-                }
+        if kv_call::pump(&mut s.call, sys, s.kv_out, now) {
+            // Nobody answered: the range is left out.
+            advance_range(s, now);
+        }
+        let mut env = [0u8; ENVELOPE_HDR + ANSWER_BUF];
+        if let Some((MSG_KV_RESPONSE, len)) = read_envelope(&mut s.kv_inbox, sys, s.kv_in, &mut env)
+        {
+            if let Some(answer) = s.call.answer(&env[..len], now) {
+                on_kv_response(s, answer.result, answer.body, now);
             }
         }
     }
 
     if s.state == S_IDLE && now.wrapping_sub(s.last_poll_ms) >= u64::from(s.poll_ms) {
         s.last_poll_ms = now;
-        start_survey(s);
+        start_survey(s, now);
     }
 
     s.step_ctr = s.step_ctr.wrapping_add(1);
     if s.step_ctr.is_multiple_of(5000) {
         unsafe {
-            telemetry::emit_counters(
-                &*sys_ptr,
-                s.metrics_out,
-                &[s.m_surveys, s.m_recommendations, s.m_ranges],
-            );
+            telemetry::emit_counters(&*sys_ptr, &[s.m_surveys, s.m_recommendations, s.m_ranges]);
         }
     }
     StepReturn::Continue

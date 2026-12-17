@@ -14,13 +14,21 @@ a `fluxor run` over a graph config; the three-node graph in the
 - **Leader election**: automatic; when the leader dies, a surviving
   voter wins an election within a few seconds and starts accepting
   writes.
-- **Writes**: commit on the leader only. A follower answers the
-  protocol's authority error (Redis: `-CLUSTERDOWN no authority
-  available for this operation`); clients retry against the leader.
+- **Writes**: commit through the leader, and any node takes them: a
+  follower forwards each to the leader and answers once it has applied.
+  With no leader to forward to, a write is refused as not applied
+  (Redis: `-CLUSTERDOWN …`); one whose leader failed before saying is
+  answered as of unknown outcome.
 - **Reads**: served from each node's local applied state by default
   (committed data that may lag the leader); with `lin_reads: 1`
   every read takes the leader ReadIndex fence and fails closed when
   no authority is available.
+
+<p align="center">
+  <img src="../diagrams/three-nodes.svg"
+       alt="A client writes to a follower. Its consensus forwards the write to the leader, the leader appends it to its own log and both followers', and once two of the three logs hold it every worker applies it and the follower answers the client."
+       width="920">
+</p>
 
 ## Topologies
 
@@ -123,8 +131,9 @@ replicate with the cluster. Source: `modules/app/backup_coordinator/mod.rs`.
 
 ## Monitoring
 
-Scrape each node's `/metrics` (binary export; `lattice-scrape` in
-`tools/load` decodes it). The signals that matter for HA are the
+Collect each node's metrics with `fluxor-collect`
+([running.md](running.md#metrics)), and read a node's role, term and lag
+from its `/status`. The signals that matter for HA are the
 Raft leader/ready gauges, replication lag, WAL flush health, and
 the per-adapter error counters.
 

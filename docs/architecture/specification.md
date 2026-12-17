@@ -73,6 +73,12 @@ else is present-tense fact with its defining source file.
 
 ## System model
 
+<p align="center">
+  <img src="../diagrams/architecture.svg"
+       alt="One node of a replicated graph. The protocol anchors and the change feed send KV requests to the request router. Writes go through clustor's gateway and consensus, backed by its log and peers, and come back to the state worker as committed entries. Reads go straight to the state worker, which keeps the store and feeds watches, leases and TTL."
+       width="920">
+</p>
+
 A node is a `fluxor run` over a graph config: it runs the enabled
 protocol anchors, the KV modules, and the clustor substrate modules,
 wired by the graph's channel edges. The canonical single-node and
@@ -106,6 +112,12 @@ build of the worker also serves fluxor's `storage.object` and
   `last_sent_revision`, the replay low-water mark. Source:
   `modules/app/watch_registry/mod.rs`.
 
+<p align="center">
+  <img src="../diagrams/key-layout.svg"
+       alt="A stored key is tenant, database and keyspace as big-endian u32s, then the escaped user key, then in the disk store an inverted revision and a kind byte. A record carries its value, create and mod revisions, version, lease, expiry and commit timestamp."
+       width="920">
+</p>
+
 ## Partitioning and routing
 
 The request router (`kv_request_router`) routes by key through one
@@ -129,11 +141,30 @@ scans) are accepted only when one range owns the whole keyspace —
 otherwise they are refused with the cross-range result.
 
 Range **split and merge** are online operations driven by
-`range_supervisor` (`modules/common/range_lifecycle.rs`): the
-operation record is persisted through the KV path, pages are bulk
-copied, a span barrier refuses writes into the moving span during
-cutover, a catch-up pass drains the delta, and the new map publishes
-with a bumped routing epoch. `placement_advisor`
+`range_supervisor` (`modules/common/range_move.rs`), and one mechanism
+does both: a split moves the part of a range above a key to another
+partition, a merge moves a whole range to its neighbour's. The records
+of the span are copied while the source serves them; the source then
+commits a fence, which refuses writes to the span retryably, and a
+second pass copies what changed meanwhile; the new map is committed in
+one transaction with the move's own record and published with a bumped
+routing epoch; only then are the records dropped from the source. Every
+step is a command in a partition's log (`modules/common/span_move.rs`),
+numbered so that one repeated, late or out of order changes nothing, and
+no step waits on a clock. The move's record is in partition 0: a
+restarted supervisor goes on from it, and a move that cannot be
+completed before its map is committed lifts the fence and leaves the
+source serving. The copy keeps each record's revisions, lease, expiry and
+commit timestamp; version history stays behind, because the destination
+partition's revision space is its own.
+
+<p align="center">
+  <img src="../diagrams/range-move.svg"
+       alt="The five steps of a move. The source serves while the span is copied, is fenced against writes for a second pass, and stays fenced while one transaction commits the new map; then it refuses the span, the target opens, and the source drops the records. Before the cut over a failure leaves the source serving; after it the move is always finished."
+       width="920">
+</p>
+
+`placement_advisor`
 (`modules/common/placement.rs`) recommends splits from observed load
 and is advice-only by default: autonomous execution requires both an
 explicit opt-in param and a deliberately wired command port, and even
@@ -142,39 +173,14 @@ then one command is in flight at a time.
 A range's replica set can be **relocated** to a different node.
 `range_supervisor` (core logic in
 `modules/common/relocation_driver.rs`) drives the substrate's Raft
-membership changes — add the destination as a learner, wait for
-snapshot catch-up, promote it to voter through joint consensus,
-remove the source voter — advancing a phase only when the
-corresponding configuration change reports committed, never on
+membership changes — add the destination as a learner, wait until it
+has caught up, promote it to voter, remove the source voter — taking
+each next step from the group's committed configuration, never from an
 acceptance. The moved binding and leaseholder then publish with a
 bumped placement epoch. The move is named either by declaration
 (`reloc_*` params, starting at boot) or at runtime: a supervisor
 armed with no declaration waits for a relocation command on its
 command intake and takes partition, source, and target from it.
-
-An **elastic split** (`elastic_split_driver`) moves one key span onto
-another partition without copying the whole store, fencing concurrent
-writes as it goes: a bulk span copy streams over the app-snapshot
-chunk path while writes keep flowing; on the target's
-install-complete acknowledgement the router's span barrier rises
-(new writes into the span refuse retryably); after a drain window
-sized to cover the graph's route-to-apply latency, a second, quiesced
-copy recaptures everything that landed after the first capture; and
-on its acknowledgement the cutover map publishes and the barrier
-lifts. Within that drain bound an acknowledged write is captured or
-retried onto the new owner, and the map never points at a span that
-is not yet resident. Both providers export the span as a run of
-bodies in key order, each within the worker's snapshot body bound, so a
-span of any size moves; the target merges each into the install and
-acknowledges only the last (the disk provider merge-scans its span into
-the same portable form; version history stays behind, since the
-destination partition's revision space is independent). If no
-acknowledgement ever arrives, the driver cuts over unfenced after its
-settle timeout rather than wedge. Across nodes, the `span_courier` pair carries the same
-chunk stream and returning acknowledgement over one TCP connection,
-byte-for-byte; transport loss fails closed (an incomplete stream
-aborts the install, no acknowledgement returns, the cutover never
-fires).
 
 The **rebalancer** (`modules/app/rebalancer/mod.rs`) asks the
 cluster-level questions a single range cannot: it surveys the key
@@ -208,6 +214,13 @@ Every request carries a consistency byte
 | fence | reads classified linearizable (`lin_reads: 1`, or a read stamped `REQ_LINEARIZABLE`) | Held until the ReadIndex fence releases at the apply horizon; refused with the LIN-BOUND result on timeout or lost authority. |
 | direct | all other reads | Served from local applied state: committed data, no fence, may lag the leader. |
 
+<p align="center">
+  <img src="../diagrams/request-paths.svg"
+       alt="Three lanes. Writes go through the gateway, consensus and a quorum before the worker applies them and the answer is sent. Linearizable reads wait for the leader's read index and the apply horizon, and are refused without authority. Every other read goes straight to the worker."
+       width="920">
+</p>
+
+
 The `replicated` param is checked against the wiring at init: a
 graph that declares replication but leaves `proposal_out` unwired
 refuses to start rather than silently serving writes locally. The
@@ -230,9 +243,11 @@ Two consequences worth stating plainly:
   `REQ_LINEARIZABLE` unless the client sets `serializable`; the Redis
   and Memcached anchors stamp reads `REQ_SERIALIZABLE` and carry no
   per-request linearizable flag.
-- On a follower, writes are refused (`NOT_LEADER` through the
-  gateway reject edge, surfaced as the protocol's authority error)
-  and direct reads are served from local applied state.
+- A follower takes writes too: its consensus forwards each to the
+  leader, and the client is answered once the entry has applied. With no
+  leader to forward to, the write is refused as not applied; one whose
+  leader failed before saying is answered as of unknown outcome. Direct
+  reads are served from local applied state.
 
 ## Snapshots and compaction
 
@@ -296,6 +311,12 @@ into a fresh store fenced under the backup's epoch, then checks the
 restored digest against R's.
 
 ## TTL, leases, and watches
+
+<p align="center">
+  <img src="../diagrams/committed-clock.svg"
+       alt="ttl_scheduler proposes an elapsed interval, consensus orders it in the log beside the commands, and the worker's time moves only when it applies the tick. The committed tick returns to the scheduler, which tells the worker which expired slots to free."
+       width="920">
+</p>
 
 Expiry runs on one clock, and that clock is a committed log entry.
 `ttl_scheduler` proposes a tick on a cadence and the tick becomes the
@@ -366,24 +387,23 @@ renders them on its own wire. The conditions clients most often see:
 
 | Condition | Redis | Memcached | etcd v3 |
 |---|---|---|---|
-| Routing epoch advanced / stale map | `-MOVED routing epoch advanced` | `NOT_STORED` | status 14, "etcdserver: leader changed" |
-| No authority for a fenced operation | `-CLUSTERDOWN no authority available for this operation` | `NOT_STORED` | status 14, "etcdserver: request timed out" |
+| Routing epoch advanced / stale map | `-MOVED routing epoch advanced` | `SERVER_ERROR not served, retry` | status 14, "etcdserver: leader changed" |
+| No authority for a fenced operation | `-CLUSTERDOWN no authority available for this operation` | `SERVER_ERROR not served, retry` | status 14, "etcdserver: request timed out" |
 | A request or answer past what its path carries (a value over one log entry is stored as chunks first) | `-ERR value too large` | `SERVER_ERROR object too large for cache` | status 3, "etcdserver: request is too large" |
-| A command that cannot apply to a large value (APPEND, INCR over one) | `-ERR the command does not apply to a large value` | — | — |
+| A command that cannot apply to a large value (APPEND, INCR over one) | `-ERR the command does not apply to a large value` | `SERVER_ERROR object too large for cache` (`incr`, `decr`: as a wrong value type) | — |
 | Wrong value type | `-WRONGTYPE Operation against a key holding the wrong kind of value` | `CLIENT_ERROR cannot increment or decrement non-numeric value` | — |
 | Read below the compaction floor | — | — | status 11 (OUT_OF_RANGE, matching etcd's compacted error) |
-| Quota refused | `-BUSY tenant quota exceeded` | — | status 8, "etcdserver: too many requests" |
+| Quota refused | `-BUSY tenant quota exceeded` | `SERVER_ERROR not served, retry` | status 8, "etcdserver: too many requests" |
 | Cross-range multi-key operation | `-ERR internal error (result 16)` | — | status 9 |
 
 The Redis `-MOVED`/`-CLUSTERDOWN` strings reuse the closest standard
 client-retry signals so an unmodified client re-resolves routing on
 an epoch flip; they are not Redis Cluster redirection and carry no
 slot or address. The Memcached ASCII surface has no dedicated
-routing or linearizability strings: both conditions answer the
-command's ordinary failure reply — `NOT_STORED` for a storage
-command, a miss for a get, `NOT_FOUND` for delete, incr and decr;
-`SERVER_ERROR backpressure` is the anchor's answer when it cannot
-hand the request to the router. The etcd surface answers with
+routing or linearizability strings: a command that was not served
+answers `SERVER_ERROR`, never a miss, `NOT_STORED` or `NOT_FOUND`, which
+would say something about its key; `SERVER_ERROR busy, retry` is the
+anchor's answer when it cannot hand a write to the router. The etcd surface answers with
 etcd's own status and `grpc-message` text (the full table is in
 [the etcd guide](../guides/etcd.md#errors)); the routing-epoch and
 no-authority results are UNAVAILABLE, which etcd's clients retry, and
@@ -405,19 +425,18 @@ refuses tenant 0.
 
 ## Observability
 
-Every module emits positional counters on its `metrics` port; the
-declaration order in each module's manifest is the id contract
-(`modules/common/telemetry.rs`). A module may additionally declare
-richer instruments — histograms with fixed bucket bounds and
-enumerated dimensions — in its manifest's `[observability]` table
-(`relational_executor`'s `query_latency_us` is one). The declaration
-is the contract: records carry counts only and are resolved through
-the graph's exported id-table (`fluxor id-table`), riding the kernel
-telemetry ring rather than the metrics port. Lattice app modules fan in through
-`adapter_metrics`; substrate modules feed `operations` directly,
-which serves the binary `/metrics` export and `/readyz` (one byte;
-200 when telemetry is fresh and every Raft instance reports ready).
-`tools/load/lattice-bench` ships `lattice-scrape` to decode the export.
+Every module reports counters and gauges on fluxor's telemetry ring, by
+position in its manifest's `[observability] metrics` list
+(`modules/common/telemetry.rs`); a module may declare richer instruments
+there, histograms with fixed bucket bounds and enumerated dimensions
+(`relational_executor`'s `query_latency_us` is one). The declaration is
+the contract: records carry ids only, and are resolved through the graph's
+exported id-table (`fluxor id-table`) by `fluxor-collect`, which serves
+them as Prometheus text. `operations` answers `/readyz` (one byte; 200
+when every partition the node hosts reports ready) and `/status` (one
+line per partition) from `consensus.partition_state`.
+`tools/load/lattice-bench` ships `lattice-scrape`, which records a window
+of the collected metrics as JSON.
 `telemetry/catalog.json` names the intended stable metric surface;
 it is a catalogue, not a wired exporter format.
 
@@ -455,4 +474,6 @@ observable behaviour.
   serves SQL INSERT batches and `BEGIN` … `COMMIT` INSERT blocks that
   span ranges; reads, UPDATE and DELETE inside a transaction are
   refused, and no other surface offers a cross-partition
-  transaction.
+  transaction. A client that drives the protocol itself over the
+  `lattice.data` surface also finishes it: the coordinator's sweep of
+  abandoned transaction records covers its own, not another tenant's.

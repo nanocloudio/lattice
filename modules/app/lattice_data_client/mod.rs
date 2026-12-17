@@ -99,15 +99,19 @@ pub mod data_surface;
 #[path = "../../common/authority.rs"]
 pub mod authority;
 
+#[path = "../../common/conn_close.rs"]
+pub mod conn_close;
+use conn_close::OwedClose;
+
 #[path = "../../common/envelope.rs"]
 pub mod envelope;
 use envelope::{read_envelope, Inbox, ENVELOPE_HDR};
 
 use abi::contracts::net::net_proto::{
-    conn_id, connected_parts, error_parts, RequesterTag, CMD_CLOSE as NET_CMD_CLOSE,
-    CMD_CONNECT_TO as NET_CMD_CONNECT_TO, CMD_SEND as NET_CMD_SEND, CONNECT_TO_MAX, CONN_ID_LEN,
-    MSG_CLOSED as NET_MSG_CLOSED, MSG_CONNECTED as NET_MSG_CONNECTED, MSG_DATA as NET_MSG_DATA,
-    MSG_ERROR as NET_MSG_ERROR, REQUESTER_TAG_NONE,
+    conn_id, connected_parts, error_parts, RequesterTag, CMD_CONNECT_TO as NET_CMD_CONNECT_TO,
+    CMD_SEND as NET_CMD_SEND, CONNECT_TO_MAX, CONN_ID_LEN, MSG_CLOSED as NET_MSG_CLOSED,
+    MSG_CONNECTED as NET_MSG_CONNECTED, MSG_DATA as NET_MSG_DATA, MSG_ERROR as NET_MSG_ERROR,
+    REQUESTER_TAG_NONE,
 };
 use authority::{Authority, PORT_LATTICE_DATA};
 
@@ -230,7 +234,6 @@ struct ClientState {
     net_out: i32,
     kv_in: i32,
     kv_out: i32,
-    metrics_out: i32,
     /// Each input's envelope reading (`common/envelope.rs`).
     net_inbox: Inbox,
     kv_inbox: Inbox,
@@ -261,6 +264,8 @@ struct ClientState {
 
     /// Connection to the storage graph, or `NO_CONN` while dialling.
     conn_id: u16,
+    /// The close `net_out` had no room for.
+    owed_close: OwedClose,
     /// Steps since the last dial attempt.
     since_dial: u32,
     next_request_id: u64,
@@ -298,9 +303,9 @@ impl ClientState {
         self.net_out = -1;
         self.kv_in = -1;
         self.kv_out = -1;
-        self.metrics_out = -1;
         self.net_inbox = Inbox::new();
         self.kv_inbox = Inbox::new();
+        self.owed_close = OwedClose::new();
         self.peers = [Authority::empty(), Authority::empty(), Authority::empty()];
         self.peer_idx = 0;
         self.tag = 0;
@@ -786,7 +791,14 @@ unsafe fn handle_response_frame(client: &mut ClientState, frame: &[u8]) {
     // flapping, which is worth seeing.
     if f.fence.source_epoch != 0 && f.fence.source_epoch < client.seen_epoch {
         client.m_stale_fences = client.m_stale_fences.wrapping_add(1);
-        reply_refused(client, corr_id, conn_id, KV_RESULT_CROSS_RANGE);
+        // A superseded authority's refusal of a write stands for nothing
+        // either: the write's fate is not known.
+        let result = if mutation {
+            unanswered(true)
+        } else {
+            KV_RESULT_CROSS_RANGE
+        };
+        reply_refused(client, corr_id, conn_id, result);
         return;
     }
     if f.fence.source_epoch > client.seen_epoch {
@@ -879,46 +891,46 @@ unsafe fn handle_wire_data(client: &mut ClientState, data: &[u8]) {
 
 // ── Connection ────────────────────────────────────────────────────────
 
+/// The answer for a request whose response will never be read: a mutation
+/// may have applied, and the caller must hear so, where a read that went
+/// unanswered only needs asking again.
+const fn unanswered(mutation: bool) -> u8 {
+    if mutation {
+        types::KV_RESULT_OUTCOME_UNKNOWN
+    } else {
+        KV_RESULT_LIN_BOUND
+    }
+}
+
 /// Abandon the connection and every request riding on it.
 ///
 /// The in-flight entries are cleared rather than left to time out. A
 /// request whose connection is gone has no answer coming, and holding
 /// its slot would leak the table across a flapping link.
 unsafe fn drop_connection(client: &mut ClientState) {
-    if client.conn_id != NO_CONN {
-        let payload = abi::contracts::net::net_proto::close(client.conn_id, false);
-        let scratch = client.scratch.as_mut_ptr();
-        let sys = client.syscalls;
-        if !sys.is_null() && client.net_out >= 0 {
-            let _ = net_write_frame(
-                &*sys,
-                client.net_out,
-                NET_CMD_CLOSE,
-                payload.as_ptr(),
-                payload.len(),
-                scratch,
-                SCRATCH_BUF_SIZE,
-            );
-        }
+    if client.conn_id != NO_CONN && !client.syscalls.is_null() {
+        client
+            .owed_close
+            .close(&*client.syscalls, client.net_out, client.conn_id);
     }
     client.conn_id = NO_CONN;
     client.recv_len = 0;
     client.m_disconnects = client.m_disconnects.wrapping_add(1);
-    // Fail every outstanding request closed. `UnavailableAuthority`
-    // shaped: the request may or may not have applied, and the caller's
-    // idempotency identity is how it finds out — which is exactly the
-    // discovery path the surface requires instead of a silent hang.
     for i in 0..MAX_INFLIGHT {
         if !client.inflight[i].in_use {
             continue;
         }
-        let (corr, conn) = (client.inflight[i].corr_id, client.inflight[i].conn_id);
+        let (corr, conn, mutation) = (
+            client.inflight[i].corr_id,
+            client.inflight[i].conn_id,
+            client.inflight[i].mutation,
+        );
         client.inflight[i].in_use = false;
         let _ = reply(
             client,
             corr,
             conn,
-            KV_RESULT_LIN_BOUND,
+            unanswered(mutation),
             0,
             &[],
             0,
@@ -1001,6 +1013,9 @@ unsafe fn poll_net_in(client: &mut ClientState) -> bool {
     const PER_TICK_BUDGET: u32 = 32;
     let mut processed: u32 = 0;
     while processed < PER_TICK_BUDGET {
+        if !client.owed_close.settled(&*sys, client.net_out) {
+            return false;
+        }
         let poll = ((*sys).channel_poll)(client.net_in, POLL_IN);
         if poll <= 0 || (poll as u32) & POLL_IN == 0 {
             return false;
@@ -1026,9 +1041,17 @@ unsafe fn dispatch_net_frame(client: &mut ClientState, msg_type: u8, payload: &[
         NET_MSG_CONNECTED => {
             // `net_out` is broadcast: claim only the dial that carries
             // our tag.
-            if let Some(c) = connected_parts(payload).filter(|_| client.conn_id == NO_CONN) {
+            if let Some(c) = connected_parts(payload) {
                 let (new_id, tag) = (c.conn_id, c.requester_tag);
-                if tag == client.tag || tag == REQUESTER_TAG_NONE {
+                if client.conn_id != NO_CONN {
+                    // A slow dial that came through after the redial that
+                    // replaced it: ours, and nothing will use it.
+                    if tag == client.tag && tag != REQUESTER_TAG_NONE && new_id != client.conn_id {
+                        client
+                            .owed_close
+                            .close(&*client.syscalls, client.net_out, new_id);
+                    }
+                } else if tag == client.tag || tag == REQUESTER_TAG_NONE {
                     client.conn_id = new_id;
                     client.recv_len = 0;
                     client.dial_unanswered = false;
@@ -1077,7 +1100,8 @@ unsafe fn dispatch_net_frame(client: &mut ClientState, msg_type: u8, payload: &[
     }
 }
 
-/// The connection is gone. A dead leader presents as a disconnect, not
+/// The connection is gone, or the storage graph finished sending on it: no
+/// answer is coming either way. A dead leader presents as a disconnect, not
 /// as a refusal: move on rather than re-dial a corpse; if the peer was
 /// healthy the rotation comes back round to it.
 unsafe fn lost_connection(client: &mut ClientState) {
@@ -1128,7 +1152,6 @@ pub extern "C" fn module_new(
         let sys = &*sys_ptr;
         client.kv_in = dev_channel_port(sys, 0, 1);
         client.kv_out = dev_channel_port(sys, 1, 1);
-        client.metrics_out = dev_channel_port(sys, 1, 2);
         client.tag = dev_requester_tag(sys);
         if !client.peers[0].adopt(PORT_LATTICE_DATA) {
             let m = b"[data_cli] refusing to construct: authority (host[:port]) is required";
@@ -1195,7 +1218,6 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
         if client.step_ctr.is_multiple_of(5000) {
             telemetry::emit_counters(
                 &*client.syscalls,
-                client.metrics_out,
                 &[
                     client.m_requests,
                     client.m_responses,

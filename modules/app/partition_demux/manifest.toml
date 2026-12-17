@@ -80,11 +80,6 @@ direction = "output"
 content_type = "OctetStream"
 buffer_size = 16384
 
-[[ports]]
-name = "metrics"
-direction = "output"
-content_type = "OctetStream"
-
 [observability]
 #   0 routed    frames fanned to a partition egress
 #   1 dropped   frames with an out-of-range or unwired partition tag

@@ -25,6 +25,12 @@ only a graph that makes lattice its store carries the provider's heap: its
 read slots, write answers, subscription registry, change log and a 4 MiB
 value cache. Ports, params and behaviour are otherwise `kv_state_worker`'s.
 
+<p align="center">
+  <img src="../diagrams/store-provider.svg"
+       alt="Modules call storage.object and storage.namespace through the kernel; the store provider turns each call into KV operations on the same state machine the router's commands reach. Writes are durable in the command log on a single node, or go through consensus on a replica. A change rings the doorbells of matching subscriptions."
+       width="920">
+</p>
+
 ## The role
 
 | Configuration | Writes | Fence on a write |
@@ -186,11 +192,11 @@ keeps across its own restarts, and the catalogue shard the subscription
 covers. The provider then keeps the subscription's cursor in the store
 itself (`modules/common/watch_cursor.rs`), one record per (owner, shard):
 
-```text
-key    \x00lattice/watch-cursor/<owner>/<shard hex4>
-record "LWC1" | version u8 = 1 | shard u16 | last_safe_rev u64
-       | subscription_generation u32 | digest u32 (FNV-1a over the rest)
-```
+<p align="center">
+  <img src="../diagrams/watch-cursor.svg"
+       alt="The key is a zero byte, lattice/watch-cursor/, the owner, a slash and the shard in four hex digits. The 23-byte record is the magic LWC1, version u8, shard u16, last_safe_rev u64, subscription_generation u32 and an FNV-1a digest u32 over the rest."
+       width="920">
+</p>
 
 under the reserved system prefix `\x00`, which lattice's protocol surfaces
 never produce (a `storage.object` caller can still name it), written by

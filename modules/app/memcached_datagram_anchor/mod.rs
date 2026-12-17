@@ -91,9 +91,9 @@ use envelope::{read_envelope, Inbox, ENVELOPE_HDR};
 
 use collections::InflightTable;
 use memcached_codec::{
-    encode_get_answer, encode_reply, eq_ascii_ci, parse_line, parse_u32_dec, token_bytes,
-    udp_datagrams, udp_frame, udp_header, Line, MemOp, GET_ANSWER_OVERHEAD, UDP_DATAGRAM_MAX,
-    UDP_FRAME_HEADER,
+    encode_get_answer, encode_reply, eq_ascii_ci, expiry_ms, parse_line, parse_storage,
+    storage_body, token_bytes, udp_datagrams, udp_frame, udp_header, Line, MemOp, StorageLine,
+    GET_ANSWER_OVERHEAD, UDP_DATAGRAM_MAX, UDP_FRAME_HEADER,
 };
 use types::{
     KV_OP_DELETE, KV_OP_GET, KV_OP_PUT, KV_RESULT_INTERNAL, KV_RESULT_MANIFEST,
@@ -237,7 +237,6 @@ struct AnchorState {
     dgram_out: i32,
     routed_in: i32,
     kv_out: i32,
-    metrics_out: i32,
     /// Each input's envelope reading (`common/envelope.rs`).
     dgram_inbox: Inbox,
     routed_inbox: Inbox,
@@ -252,7 +251,7 @@ struct AnchorState {
 
     corr_seq: u64,
 
-    // Telemetry. Monotonic counters emitted on `metrics_out` at
+    // Telemetry. Monotonic counters emitted on the telemetry ring at
     // a coarse step cadence; ids follow the manifest `[observability]
     // metrics` order (0=requests, 1=forwarded, 2=errors,
     // 3=reply_datagrams, 4=reply_dropped).
@@ -285,7 +284,6 @@ impl AnchorState {
         self.dgram_out = -1;
         self.routed_in = -1;
         self.kv_out = -1;
-        self.metrics_out = -1;
         self.dgram_inbox = Inbox::new();
         self.routed_inbox = Inbox::new();
         self.bind_phase = BindPhase::Init;
@@ -517,20 +515,22 @@ unsafe fn dispatch_command(
             &body,
         );
     } else if eq_ascii_ci(cmd, b"set") {
-        // set <key> <flags> <exp> <bytes>\r\n<data>\r\n
-        if line.count < 5 {
-            send_error_reply(anchor, req_id, src_addr, src_port);
-            return;
-        }
-        let key = token_bytes(request, line.tokens[1]);
-        let bytes_tok = token_bytes(request, line.tokens[4]);
-        let Some(value_len) = parse_u32_dec(bytes_tok) else {
-            send_error_reply(anchor, req_id, src_addr, src_port);
-            return;
+        let cmd = match parse_storage(request, line, MemOp::Set) {
+            StorageLine::Take(cmd) => cmd,
+            _ => {
+                send_text(
+                    anchor,
+                    req_id,
+                    src_addr,
+                    src_port,
+                    b"CLIENT_ERROR bad command line format\r\n",
+                );
+                return;
+            }
         };
-        let value_len = value_len as usize;
-        let data_start = line.line_end;
-        if key.len() > KEY_MAX || data_start + value_len + 2 > request.len() {
+        let key = token_bytes(request, cmd.key);
+        let data = line.line_end;
+        if request.get(data + cmd.bytes..data + cmd.bytes + 2) != Some(b"\r\n") {
             send_text(
                 anchor,
                 req_id,
@@ -540,10 +540,18 @@ unsafe fn dispatch_command(
             );
             return;
         }
+        let value = &request[data..data + cmd.bytes];
         // The value rides inline in this one datagram's PUT: one past a
         // data chunk would need the chunk upload a request datagram has
         // no room to drive.
-        if value_len > kv_large::kv_chunks::DATA_MAX {
+        let expiry = expiry_ms(cmd.exptime, dev_unix_millis(&*anchor.syscalls));
+        let mut buf = [0u8; PUT_BODY_MAX];
+        let body = if value.len() > kv_large::kv_chunks::DATA_MAX {
+            None
+        } else {
+            storage_body(MemOp::Set, key, value, expiry, &mut buf)
+        };
+        let Some((_, p)) = body else {
             send_text(
                 anchor,
                 req_id,
@@ -552,35 +560,7 @@ unsafe fn dispatch_command(
                 b"SERVER_ERROR object too large for cache\r\n",
             );
             return;
-        }
-        let value = &request[data_start..data_start + value_len];
-        // KV_OP_PUT body: [key_len:u16][key…][value_len:u32][value…]
-        //                  [put_flags:u8][expiry_ms:u64]
-        let need = 2 + key.len() + 4 + value.len() + 1 + 8;
-        let mut buf = [0u8; PUT_BODY_MAX];
-        if need > buf.len() {
-            send_text(
-                anchor,
-                req_id,
-                src_addr,
-                src_port,
-                b"CLIENT_ERROR bad data chunk\r\n",
-            );
-            return;
-        }
-        let mut p = 0;
-        buf[p..p + 2].copy_from_slice(&(key.len() as u16).to_le_bytes());
-        p += 2;
-        buf[p..p + key.len()].copy_from_slice(key);
-        p += key.len();
-        buf[p..p + 4].copy_from_slice(&(value.len() as u32).to_le_bytes());
-        p += 4;
-        buf[p..p + value.len()].copy_from_slice(value);
-        p += value.len();
-        buf[p] = 0;
-        p += 1;
-        buf[p..p + 8].copy_from_slice(&0u64.to_le_bytes());
-        p += 8;
+        };
         send_envelope(
             anchor,
             KV_OP_PUT,
@@ -706,9 +686,16 @@ unsafe fn send_envelope(
     let kn = key_for_inflight.len().min(inflight.key.len());
     inflight.key_len = kn as u16;
     inflight.key[..kn].copy_from_slice(&key_for_inflight[..kn]);
-    if anchor.inflight.insert(corr, inflight).is_err() {
-        return false;
+    // A reply that never came leaves its request here. With the table full
+    // the oldest is given up: its client timed out long before the other
+    // requests arrived.
+    if anchor.inflight.is_full() {
+        let oldest = anchor.inflight.iter_entries().map(|(c, _)| c).min();
+        if let Some(oldest) = oldest {
+            let _ = anchor.inflight.remove(oldest);
+        }
     }
+    let _ = anchor.inflight.insert(corr, inflight);
     if (sys.channel_write)(anchor.kv_out, anchor.env.as_mut_ptr(), total) != total as i32 {
         let _ = anchor.inflight.remove(corr);
         return false;
@@ -1162,7 +1149,6 @@ pub extern "C" fn module_new(
         // outputs: dgram_out[0], kv_out[1], metrics[2]
         anchor.routed_in = dev_channel_port(sys, 0, 1);
         anchor.kv_out = dev_channel_port(sys, 1, 1);
-        anchor.metrics_out = dev_channel_port(sys, 1, 2);
     }
     0
 }
@@ -1192,14 +1178,13 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
             budget -= 1;
         }
 
-        // Emit module-scope counters on `metrics_out` at a
+        // Emit module-scope counters on the telemetry ring at a
         // coarse cadence (no-op until the port is wired). ids follow the
         // manifest `[observability] metrics` order.
         anchor.step_ctr = anchor.step_ctr.wrapping_add(1);
         if anchor.step_ctr.is_multiple_of(5000) && !anchor.syscalls.is_null() {
             telemetry::emit_counters(
                 &*anchor.syscalls,
-                anchor.metrics_out,
                 &[
                     anchor.m_requests,
                     anchor.m_forwarded,

@@ -82,17 +82,12 @@ direction = "output"
 content_type = "OctetStream"
 buffer_size = 16384
 
-# Lease-attached-key revokes out to kv_state_worker.
+# Leases whose TTL passed, to the anchor that deletes their keys.
 [[ports]]
 name = "revoke"
 direction = "output"
 content_type = "OctetStream"
 buffer_size = 16384
-
-[[ports]]
-name = "metrics"
-direction = "output"
-content_type = "OctetStream"
 
 # ── Observability ────────────────────────────────────────────────────
 # Module-scope counters emitted on `metrics` at a coarse step cadence.

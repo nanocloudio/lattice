@@ -20,8 +20,25 @@
 //! puts — a torn write of generation n+1 is invisible until the
 //! pointer names it. A CAS failure re-reads the pointer: a higher
 //! epoch means this pump is deposed (HALTED); its own epoch means a
-//! self-race, resolved by adopting the stored position when it is
-//! ahead (monotonic max — a cursor never regresses) and retrying.
+//! self-race or a lost answer, resolved by adopting the stored position
+//! when it is ahead (monotonic max — a cursor never regresses) and
+//! retrying.
+//!
+//! Once the pointer names generation n, generation n-1 is deleted, and the
+//! next checkpoint is not started until it is: a crash leaves at most one
+//! superseded record, which the resume deletes. A reader that followed an
+//! older pointer can therefore find its generation gone, and reads the
+//! pointer again; only a pointer that still names a missing generation is
+//! a broken checkpoint.
+//!
+//! # Refusals by the store
+//!
+//! Every request goes through [`kv_call::KvCall`]. Reads wait out a refusal
+//! that means "not now" and are asked again when nobody answers: the pump
+//! has nothing to do without them. Checkpoint writes are asked once and
+//! given back, so a store that takes no writes does not stop the feed from
+//! reading. After any failure the same kind of work waits ([`Pace`]);
+//! [`WEDGE_BUDGET`] failures in a row, not counting "not now", are WEDGED.
 //!
 //! # Streaming windows
 //!
@@ -77,11 +94,22 @@
 //! tail (a checkpoint ack, a mid-window page) can carry a frontier
 //! covering feed-range writes the pump has not read yet, and a
 //! snapshot-bounded scan reports its pinned head while that frontier
-//! runs ahead of it. The only honest T is `safe_frontier` — the
-//! timestamp of the highest event published when a window CLOSES at
-//! the head. At that instant every feed-range write at or below it is
-//! published or in the ring, and the emit gate
-//! additionally requires the ring empty (all acked).
+//! runs ahead of it. Nor can it be the highest timestamp published: a
+//! cross-range transaction's write is stamped with the timestamp its
+//! transaction commits at, and lands after writes with later ones.
+//!
+//! The only honest T is `safe_frontier`: the frontier the OPENING answer
+//! of a window carried (`window_closed`), taken once the whole window is
+//! published. The store states it for the revision that answer names, the
+//! window's upper bound: every version still to come is stamped above it,
+//! what its unresolved transactions may yet write included. At the close
+//! every feed-range write at or below it is published or in the ring, and
+//! the emit gate additionally requires the ring empty (all acked).
+//!
+//! An unresolved transaction holds T back until its intents are gone. One
+//! whose coordinator died is settled only by a reader it blocks, and there
+//! may be none: a feed whose frontier has stood for [`SETTLE_AFTER_MS`]
+//! asks for it (`VERSIONS_FLAG_SETTLE`).
 //!
 //! # Compaction lapse (`on_lapse`)
 //!
@@ -126,6 +154,11 @@ pub mod db_ops;
 #[path = "compaction_floor.rs"]
 pub mod compaction_floor;
 
+// Reads `crate::types` and `crate::wire`: a consumer re-exports this
+// file's own mounts of them at its root.
+#[path = "kv_call.rs"]
+pub mod kv_call;
+
 use cdc_wire::{
     resolved_event, sink_msg_key, CdcEvent, CDC_FLAG_BACKFILL, CDC_KIND_DELETE, CDC_KIND_PUT,
 };
@@ -134,12 +167,14 @@ use exchange::{
     abort, flag, link, op, outcome, parse_response, write_abort, write_request_head, ExchangeId,
     Plain, Record, RequestHead, HDR, REQ_HEAD_FIXED,
 };
+use kv_call::{not_now, KvCall, Retry, Step, BODY_AT};
 use types::{
-    KV_OP_CAS, KV_OP_GET, KV_OP_PUT, KV_OP_SCAN_VERSIONS, KV_OP_SNAPSHOT_VERSIONS,
-    KV_RESULT_CAS_FAILED, KV_RESULT_COMPACTED, KV_RESULT_NOT_FOUND, KV_RESULT_OK,
-    KV_RESULT_VERSIONS, PROTO_ETCD, VERSION_KIND_DELETE,
+    KV_OP_CAS, KV_OP_DELETE, KV_OP_GET, KV_OP_PUT, KV_OP_SCAN_VERSIONS, KV_OP_SNAPSHOT_VERSIONS,
+    KV_RESULT_CAS_FAILED, KV_RESULT_COMPACTED, KV_RESULT_INTEGER, KV_RESULT_NOT_FOUND,
+    KV_RESULT_OK, KV_RESULT_VERSIONS, PROTO_ETCD, REQ_LINEARIZABLE, REQ_SERIALIZABLE,
+    VERSION_KIND_DELETE,
 };
-use wire::{MSG_KV_REQUEST, MSG_RETENTION_CLAIM};
+use wire::MSG_RETENTION_CLAIM;
 
 /// Every side effect the feed machine can have. The module shell
 /// implements this over syscalls; the host harness implements it over
@@ -148,10 +183,8 @@ use wire::{MSG_KV_REQUEST, MSG_RETENTION_CLAIM};
 /// retryable.
 pub trait FeedIo {
     /// Ship a `MSG_KV_REQUEST` frame (3-byte envelope included) toward
-    /// the router pair. The slice is `&mut` because the kernel
-    /// channel-write ABI takes a mutable pointer; implementations must
-    /// not actually mutate it.
-    fn send_kv(&mut self, frame: &mut [u8]) -> bool;
+    /// the router pair.
+    fn send_kv(&mut self, frame: &[u8]) -> bool;
     /// Ship one exchange request record (a publish HEAD, or an ABORT)
     /// toward the sink on `request_out`.
     fn ship(&mut self, record: &mut [u8]) -> bool;
@@ -163,11 +196,6 @@ pub trait FeedIo {
 }
 
 // ── Feed lifecycle states ─────────────────────────────────────────────
-
-/// `resume_retry_at_ms` sentinel: a fence refusal was seen this step; the
-/// real retry deadline is stamped next step. Real deadlines are always
-/// ≫ 1, and `0` means unarmed / ready to read.
-pub const RESUME_ARM_PENDING: u64 = 1;
 
 pub const ST_CREATED: u8 = 0;
 pub const ST_BACKFILL: u8 = 1;
@@ -187,6 +215,8 @@ pub const P_GEN_WRITE: u8 = 3;
 pub const P_PTR_CAS: u8 = 4;
 pub const P_FEED_PAGE: u8 = 5;
 pub const P_BACKFILL_PAGE: u8 = 6;
+/// Deleting the generation the pointer has moved past.
+pub const P_GEN_DROP: u8 = 7;
 
 /// Published-but-unacked ring capacity — the in-flight window. Full
 /// ring = backpressure.
@@ -199,22 +229,60 @@ pub const KEY_MAX: usize = 256;
 pub const PUBLISH_RECORD_MAX: usize =
     HDR + REQ_HEAD_FIXED + 4 + KEY_MAX + cdc_wire::CDC_ENVELOPE_MAX;
 
-/// Re-issue backoff after a 5xx answer: the first wait, and its ceiling.
+/// Backoff after a 5xx answer from the sink, and after a failure of the
+/// store: the first wait, and its ceiling.
 pub const RETRY_MIN_MS: u64 = 100;
 pub const RETRY_MAX_MS: u64 = 5000;
-pub const SCRATCH: usize = 12288;
+/// How long the frontier stands before the feed asks what holds it back.
+/// Long past an ordinary commit; a transaction whose coordinator died is
+/// aborted 60 s after it began (`txn::TXN_LIFETIME_MS`), so asking sooner
+/// would not end it sooner.
+pub const SETTLE_AFTER_MS: u64 = 5000;
+
+/// The largest request the pump sends: a feed page's two span bounds, its
+/// window, its cursor and its limit.
+const CALL_BUF: usize = BODY_AT + 2 * (2 + KEY_MAX) + 8 + 8 + 8 + 2 + 1;
+
+/// Where the pump's correlation ids start. The router keys its inflight
+/// table by correlation id alone, and every requester on the graph shares
+/// it, so two that both counted from 1 would take each other's answers.
+/// Bit 61 keeps this feed's clear of the requesters that count from zero
+/// and of the router's own (bit 63).
+const CDC_CORR_BASE: u64 = 0x2000_0000_0000_0000;
 
 /// Default feed-page request size (`page_limit` param). The worker
 /// byte-bounds its reply anyway; the limit only caps work per response.
 pub const PAGE_LIMIT_DEFAULT: u16 = 16;
 
-/// Consecutive internal-error responses before the feed is WEDGED.
+/// Consecutive failures of one kind of work before the feed is WEDGED.
 pub const WEDGE_BUDGET: u32 = 16;
 
-/// A response overdue past this re-opens its phase (the request is
-/// reissued — duplicate reads are free, duplicate checkpoint writes
-/// are idempotent, duplicate events are covered by at-least-once).
-pub const PHASE_TIMEOUT_MS: u64 = 3000;
+/// When work the store failed may be tried again.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct Pace {
+    pub at_ms: u64,
+    pub wait_ms: u64,
+    /// Failures in a row that count toward [`WEDGE_BUDGET`].
+    pub failures: u32,
+}
+
+impl Pace {
+    const NEW: Self = Self {
+        at_ms: 0,
+        wait_ms: RETRY_MIN_MS,
+        failures: 0,
+    };
+
+    fn ready(&self, now_ms: u64) -> bool {
+        now_ms >= self.at_ms
+    }
+
+    fn hold(&mut self, now_ms: u64) {
+        self.at_ms = now_ms.wrapping_add(self.wait_ms);
+        self.wait_ms = (self.wait_ms * 2).min(RETRY_MAX_MS);
+    }
+}
 
 /// One retained unacked publish: the full request record for re-issue,
 /// plus the
@@ -297,15 +365,18 @@ pub struct FeedCore {
     /// generation cursor.
     pub force_backfill: bool,
 
-    pub kv_corr: u64,
     pub corr_next: u64,
-    /// When the outstanding KV request was issued (phase-timeout base).
-    pub phase_since_ms: u64,
+    /// The one store request in flight; `phase` says what it is for.
+    pub call: KvCall<CALL_BUF>,
+    /// Pacing of the reads, and of the checkpoint writes.
+    pub read_pace: Pace,
+    pub ck_pace: Pace,
 
     // Cursor (in-flight; the durable one is whatever the checkpoint
     // holds). Single-range v1: revision + timestamp carry the
     // position, range identity is the implicit range.
     pub cur_revision: u64,
+    /// The highest commit timestamp published.
     pub cur_timestamp: u64,
     /// Frozen lower bound of the open window (exclusive). Latched from
     /// `cur_revision` when the window opens and NEVER moved until it
@@ -315,6 +386,8 @@ pub struct FeedCore {
     pub window_hi: u64,
     /// Provider ordinal within the open window.
     pub window_cursor: u64,
+    /// The frontier its opening answer carried.
+    pub window_closed: u64,
 
     // Backfill.
     pub backfill_at: u64,
@@ -323,6 +396,11 @@ pub struct FeedCore {
     // Checkpoint plumbing.
     pub ptr_witness: u64,
     pub ptr_generation: u64,
+    /// A generation the pointer has moved past, still to be deleted; 0 =
+    /// none.
+    pub drop_generation: u64,
+    /// The generation the pointer named and the store did not hold.
+    pub missing_generation: u64,
     /// Contiguous-acked checkpoint candidate.
     pub ck_revision: u64,
     pub ck_timestamp: u64,
@@ -341,11 +419,14 @@ pub struct FeedCore {
     /// Raw fence frontier — the newest commit frontier any response
     /// tail carried. Diagnostic only; never emitted as resolved.
     pub frontier: u64,
-    /// The emit-safe frontier: the timestamp of the highest event
-    /// published when a window CLOSES caught-up at the head. Every
-    /// feed-range write at or below it is published or ringed, and
+    /// The emit-safe frontier: `window_closed` of the last window closed.
+    /// Every feed-range write at or below it is published or ringed, and
     /// every unpublished one sits at a strictly greater timestamp.
     pub safe_frontier: u64,
+    /// When it last moved, or the store was last asked what holds it.
+    pub settle_ms: u64,
+    /// The window being opened asks that.
+    pub settling: bool,
     pub last_resolved_sent: u64,
     pub last_resolved_ms: u64,
     pub caught_up: bool,
@@ -356,21 +437,15 @@ pub struct FeedCore {
 
     // Stall tracking.
     pub blocked_since_ms: u64,
+    /// What the feed was doing when it went STALLED. Not `ck_state`: that
+    /// is BACKFILL until the marker is accepted, and a finished scan must
+    /// not be taken up again.
+    pub stalled_from: u8,
     /// Backfill scan finished; the `backfill_complete` marker is still
     /// owed (ring was full when the scan completed).
     pub backfill_marker_owed: bool,
     /// Caught-up poll cadence.
     pub last_poll_ms: u64,
-    /// Resume-read retry pacing: the linearizable pointer read is
-    /// REJECTED until the leader is elected and apply has caught the
-    /// commit horizon — that rejection is the readiness signal, not a
-    /// fault, so it is retried on a cadence and never wedges.
-    /// `RESUME_ARM_PENDING` = refusal seen this step; `0` = unarmed;
-    /// otherwise the next-attempt timestamp.
-    pub resume_retry_at_ms: u64,
-
-    pub wedge_ctr: u32,
-
     // Unacked ring: `ring[tail..head)` modulo capacity.
     pub ring_head: u32,
     pub ring_tail: u32,
@@ -385,8 +460,6 @@ pub struct FeedCore {
     pub m_resolved: u64,
     pub m_backfill_rows: u64,
     pub m_compacted: u64,
-
-    pub scratch: [u8; SCRATCH],
 }
 
 impl FeedCore {
@@ -413,9 +486,10 @@ impl FeedCore {
         self.backoff_ms = RETRY_MIN_MS;
         self.config_bad = false;
         self.force_backfill = false;
-        self.kv_corr = 0;
         self.corr_next = 1;
-        self.phase_since_ms = 0;
+        self.call = KvCall::new(CDC_CORR_BASE);
+        self.read_pace = Pace::NEW;
+        self.ck_pace = Pace::NEW;
         self.cur_revision = 0;
         self.cur_timestamp = 0;
         self.window_from = 0;
@@ -425,6 +499,8 @@ impl FeedCore {
         self.backfill_cursor = 0;
         self.ptr_witness = 0;
         self.ptr_generation = 0;
+        self.drop_generation = 0;
+        self.missing_generation = 0;
         self.ck_revision = 0;
         self.ck_timestamp = 0;
         self.ck_state = ST_CREATED;
@@ -435,16 +511,18 @@ impl FeedCore {
         self.acked_since_ck = 0;
         self.frontier = 0;
         self.safe_frontier = 0;
+        self.window_closed = 0;
+        self.settle_ms = 0;
+        self.settling = false;
         self.last_resolved_sent = 0;
         self.last_resolved_ms = 0;
         self.caught_up = false;
         self.last_claim_ms = 0;
         self.claim_seq = 0;
         self.blocked_since_ms = 0;
+        self.stalled_from = ST_STREAMING;
         self.backfill_marker_owed = false;
         self.last_poll_ms = 0;
-        self.resume_retry_at_ms = 0;
-        self.wedge_ctr = 0;
         self.ring_head = 0;
         self.ring_tail = 0;
         let mut i = 0;
@@ -472,9 +550,6 @@ impl FeedCore {
         self.m_resolved = 0;
         self.m_backfill_rows = 0;
         self.m_compacted = 0;
-        // `scratch` is deliberately left as-is: module state arrives
-        // zeroed, and staging a 12 KiB temporary on the module stack
-        // to re-zero it risks the stack budget for nothing.
     }
 
     /// Post-params validation. A keyrange under the system prefix
@@ -498,76 +573,46 @@ impl FeedCore {
 
     // ── KV request issuance ──────────────────────────────────────────
 
-    /// Send one MSG_KV_REQUEST with the standard 18-byte head. One
-    /// outstanding request at a time (`kv_corr`), the pair discipline.
-    fn kv_send(
-        &mut self,
-        io: &mut impl FeedIo,
-        now_ms: u64,
-        op: u8,
-        body_len: usize,
-        phase: u8,
-    ) -> bool {
-        self.kv_send_c(io, now_ms, op, body_len, phase, 0)
+    /// Put the staged body in flight for `phase`. One request at a time.
+    fn start(&mut self, now_ms: u64, op: u8, body_len: usize, phase: u8) {
+        let (consistency, retry) = match phase {
+            // After a restart the store legally serves serializable reads
+            // from mid-replay state, and a resume decided on that adopts a
+            // superseded cursor or invents a fresh feed. The fence holds
+            // the answer until apply has caught the commit horizon.
+            P_PTR_READ | P_GEN_READ => (REQ_LINEARIZABLE, Retry::Forever),
+            // Its refusal is the answer: asked again until the transaction
+            // is over, it would keep the feed from reading meanwhile.
+            P_FEED_PAGE if self.settling => (REQ_SERIALIZABLE, Retry::Once),
+            P_FEED_PAGE | P_BACKFILL_PAGE => (REQ_SERIALIZABLE, Retry::Forever),
+            _ => (REQ_SERIALIZABLE, Retry::Once),
+        };
+        if self
+            .call
+            .start(self.proto as u8, consistency, op, body_len, retry, now_ms)
+        {
+            self.phase = phase;
+        }
     }
 
-    /// `kv_send` with an explicit consistency byte. The checkpoint
-    /// RESUME reads (pointer + generation) go out LINEARIZABLE: after
-    /// a restart the store legally serves serializable reads from
-    /// mid-replay state, and a resume decision taken on that state
-    /// adopts a superseded cursor or invents a fresh feed. The fence
-    /// delays the answer until apply has caught the commit horizon —
-    /// the semantics a read-my-own-durable-writes resume actually
-    /// requires. Everything else stays serializable: feed windows
-    /// re-read harmlessly and the CAS witness discipline covers
-    /// checkpoint write races.
-    fn kv_send_c(
-        &mut self,
-        io: &mut impl FeedIo,
-        now_ms: u64,
-        op: u8,
-        body_len: usize,
-        phase: u8,
-        consistency: u8,
-    ) -> bool {
-        const REQ_HEAD: usize = 18;
-        let at = wire::ENVELOPE_HDR;
-        let total = at + REQ_HEAD + body_len;
-        if total > self.scratch.len() {
-            return false;
+    /// Write the request in flight when it is due.
+    fn drive_call(&mut self, io: &mut impl FeedIo, now_ms: u64) {
+        match self.call.step(now_ms) {
+            Step::Write => {
+                if io.send_kv(self.call.frame()) {
+                    self.call.wrote(now_ms);
+                }
+            }
+            // Only a checkpoint write is given up. It starts again from
+            // the generation record; should the pointer have moved after
+            // all, the CAS fails and reads it back.
+            Step::Failed => {
+                io.log(b"tmot", u64::from(self.phase));
+                self.phase = P_IDLE;
+                self.ck_pace.hold(now_ms);
+            }
+            Step::Idle | Step::Wait => {}
         }
-        // Namespaced correlation ids. The router's inflight table is
-        // keyed by corr_id alone and is SHARED by every requester on the
-        // graph, so a producer that counts 1, 2, 3… collides with any
-        // other that does the same (the relational executor does exactly
-        // that) — a collision drops one request at dispatch or routes
-        // its reply to the other requester's channel. Bit 61 keeps this
-        // feed's ids disjoint both from small-integer requesters and
-        // from the router's own help space (bit 63); the low bits still
-        // count monotonically. Translating corr ids into a router-unique
-        // space at dispatch would remove the shared-namespace hazard for
-        // every producer at once; until a producer-blind translation
-        // exists, each internal requester owns a namespace bit.
-        const CDC_CORR_BASE: u64 = 0x2000_0000_0000_0000;
-        let next = (self.kv_corr.wrapping_add(1)) & 0x0FFF_FFFF_FFFF_FFFF;
-        self.kv_corr = CDC_CORR_BASE | next.max(1);
-        let payload = REQ_HEAD + body_len;
-        self.scratch[0] = MSG_KV_REQUEST;
-        self.scratch[1] = (payload & 0xFF) as u8;
-        self.scratch[2] = ((payload >> 8) & 0xFF) as u8;
-        self.scratch[at..at + 8].copy_from_slice(&self.kv_corr.to_le_bytes());
-        self.scratch[at + 8] = self.proto as u8;
-        self.scratch[at + 9..at + 13].copy_from_slice(&0u32.to_le_bytes());
-        self.scratch[at + 13] = 0; // conn slot: pump-internal
-        self.scratch[at + 14] = consistency;
-        self.scratch[at + 15] = op;
-        self.scratch[at + 16..at + 18].copy_from_slice(&(body_len as u16).to_le_bytes());
-        let sent = io.send_kv(&mut self.scratch[..total]);
-        if sent {
-            self.phase = phase;
-            self.phase_since_ms = now_ms;
-        }
-        sent
     }
 
     // ── Checkpoint keys ──────────────────────────────────────────────
@@ -614,8 +659,12 @@ impl FeedCore {
     /// Encode one event into a publish request and ship it, retaining the
     /// record in the unacked ring together with the safe resume
     /// position its contiguous acceptance promotes (see [`Unacked`]).
-    /// `false` = ring full / channel refused (caller treats as
-    /// backpressure and retries the page later).
+    /// `Some(false)` = ring full, so the caller comes back to it; `None` =
+    /// the event cannot be carried at all (its key is past [`KEY_MAX`]).
+    ///
+    /// An entry the sink cannot take now — its link is down, its channel
+    /// is full, or an earlier entry is still owed — joins the window owed
+    /// and goes out in ring order with the re-issue: nothing overtakes.
     fn publish_event(
         &mut self,
         io: &mut impl FeedIo,
@@ -624,21 +673,16 @@ impl FeedCore {
         ck_rev: u64,
         ck_scan: u64,
         ck_state: u8,
-    ) -> bool {
+    ) -> Option<bool> {
         if self.ring_full() {
-            return false;
+            return Some(false);
         }
+        let hold = !self.link_up || self.recovering() || self.reissue_owed();
         let corr = self.corr_next;
         let mut mkey = [0u8; 4 + KEY_MAX];
-        let mklen = match sink_msg_key(self.table_id, ev.key, &mut mkey) {
-            Some(n) => n,
-            None => return false,
-        };
+        let mklen = sink_msg_key(self.table_id, ev.key, &mut mkey)?;
         let mut payload = [0u8; cdc_wire::CDC_ENVELOPE_MAX];
-        let plen = match ev.encode(&mut payload) {
-            Some(n) => n,
-            None => return false,
-        };
+        let plen = ev.encode(&mut payload)?;
         let head = RequestHead {
             id: ExchangeId::from_u64(corr),
             flags: if broadcast { flag::BROADCAST } else { 0 },
@@ -653,9 +697,7 @@ impl FeedCore {
         let slot = (self.ring_head as usize) % UNACKED_CAP;
         let record_len = {
             let entry = &mut self.ring[slot];
-            let Some(n) = write_request_head::<Plain>(&head, &mut entry.record) else {
-                return false;
-            };
+            let n = write_request_head::<Plain>(&head, &mut entry.record)?;
             entry.corr = corr;
             entry.ck_rev = ck_rev;
             entry.ck_scan = ck_scan;
@@ -668,22 +710,25 @@ impl FeedCore {
             entry.owed = false;
             n
         };
-        if !self.link_up {
-            // The sink's link is down: a request now would be dropped
-            // unanswered, so the entry waits in the window, owed, and
-            // goes out with the re-issue after LINK UP.
-            self.ring[slot].owed = true;
-        } else if !io.ship(&mut self.ring[slot].record[..record_len]) {
-            // Channel backpressure: the entry stays staged in the ring
-            // slot but head does not advance; the caller retries.
-            return false;
-        } else {
-            self.ring[slot].open = true;
-        }
+        let sent = !hold && io.ship(&mut self.ring[slot].record[..record_len]);
+        self.ring[slot].open = sent;
+        self.ring[slot].owed = !sent;
         self.corr_next = self.corr_next.wrapping_add(1).max(1);
         self.ring_head = self.ring_head.wrapping_add(1);
         self.m_published = self.m_published.wrapping_add(1);
-        true
+        Some(true)
+    }
+
+    /// Whether any exchange is issued and not yet answered.
+    fn any_open(&self) -> bool {
+        let mut i = self.ring_tail;
+        while i != self.ring_head {
+            if self.ring[(i as usize) % UNACKED_CAP].open {
+                return true;
+            }
+            i = i.wrapping_add(1);
+        }
+        false
     }
 
     /// Whether any ring entry must be issued again.
@@ -698,9 +743,19 @@ impl FeedCore {
         false
     }
 
-    /// Issue every owed entry again, in ring order (per-key order is
-    /// kept: nothing new is published while any re-issue is owed).
+    /// The sink's last answer was a failure.
+    fn recovering(&self) -> bool {
+        self.backoff_ms != RETRY_MIN_MS
+    }
+
+    /// Issue the owed entries again, in ring order. After a failure the
+    /// oldest goes alone, and the rest once it is accepted: sent together,
+    /// a later one could be accepted while the first failed again.
     fn reissue(&mut self, io: &mut impl FeedIo) {
+        let alone = self.recovering();
+        if alone && self.any_open() {
+            return;
+        }
         let mut i = self.ring_tail;
         while i != self.ring_head {
             let slot = (i as usize) % UNACKED_CAP;
@@ -714,6 +769,9 @@ impl FeedCore {
                 self.ring[slot].owed = false;
                 self.ring[slot].open = true;
                 self.m_replays = self.m_replays.wrapping_add(1);
+                if alone {
+                    break;
+                }
             }
             i = i.wrapping_add(1);
         }
@@ -874,7 +932,7 @@ impl FeedCore {
         Some((n, elen))
     }
 
-    fn issue_ptr_read(&mut self, io: &mut impl FeedIo, now_ms: u64) -> bool {
+    fn issue_ptr_read(&mut self, now_ms: u64) {
         // The pointer is read with SNAPSHOT_VERSIONS over exactly its
         // own key (span `[k, k||0x00)`), NOT a plain GET: the CAS
         // witness is the record's `mod_revision`, which only a versions
@@ -885,66 +943,61 @@ impl FeedCore {
         let klen = self.ptr_key(&mut k);
         let elen = klen + 1; // k || 0x00 — the immediate successor
         let body_len = 8 + 2 + klen + 2 + elen + 8 + 2;
-        let mut p = BODY_AT;
-        self.scratch[p..p + 8].copy_from_slice(&0u64.to_le_bytes()); // latest
+        let body = self.call.body_mut();
+        let mut p = 0;
+        body[p..p + 8].copy_from_slice(&0u64.to_le_bytes()); // latest
         p += 8;
-        self.scratch[p..p + 2].copy_from_slice(&(klen as u16).to_le_bytes());
+        body[p..p + 2].copy_from_slice(&(klen as u16).to_le_bytes());
         p += 2;
-        self.scratch[p..p + klen].copy_from_slice(&k[..klen]);
+        body[p..p + klen].copy_from_slice(&k[..klen]);
         p += klen;
-        self.scratch[p..p + 2].copy_from_slice(&(elen as u16).to_le_bytes());
+        body[p..p + 2].copy_from_slice(&(elen as u16).to_le_bytes());
         p += 2;
-        self.scratch[p..p + klen].copy_from_slice(&k[..klen]);
-        self.scratch[p + klen] = 0x00;
+        body[p..p + klen].copy_from_slice(&k[..klen]);
+        body[p + klen] = 0x00;
         p += elen;
-        self.scratch[p..p + 8].copy_from_slice(&0u64.to_le_bytes());
+        body[p..p + 8].copy_from_slice(&0u64.to_le_bytes());
         p += 8;
-        self.scratch[p..p + 2].copy_from_slice(&1u16.to_le_bytes());
-        // REQ_LINEARIZABLE = 0x01 (types.rs).
-        self.kv_send_c(
-            io,
-            now_ms,
-            KV_OP_SNAPSHOT_VERSIONS,
-            body_len,
-            P_PTR_READ,
-            0x01,
-        )
+        body[p..p + 2].copy_from_slice(&1u16.to_le_bytes());
+        self.start(now_ms, KV_OP_SNAPSHOT_VERSIONS, body_len, P_PTR_READ);
     }
 
-    fn issue_gen_read(&mut self, io: &mut impl FeedIo, now_ms: u64) -> bool {
+    fn issue_gen_read(&mut self, now_ms: u64) {
         let mut k = [0u8; KEY_MAX];
         let klen = self.gen_key(self.ptr_generation, &mut k);
         let body_len = 2 + klen;
-        self.scratch[BODY_AT..BODY_AT + 2].copy_from_slice(&(klen as u16).to_le_bytes());
-        self.scratch[BODY_AT + 2..BODY_AT + 2 + klen].copy_from_slice(&k[..klen]);
-        self.kv_send_c(io, now_ms, KV_OP_GET, body_len, P_GEN_READ, 0x01)
+        let body = self.call.body_mut();
+        body[..2].copy_from_slice(&(klen as u16).to_le_bytes());
+        body[2..2 + klen].copy_from_slice(&k[..klen]);
+        self.start(now_ms, KV_OP_GET, body_len, P_GEN_READ);
     }
 
-    fn issue_gen_write(&mut self, io: &mut impl FeedIo, now_ms: u64) -> bool {
+    fn issue_gen_write(&mut self, now_ms: u64) {
         let mut k = [0u8; KEY_MAX];
         let klen = self.gen_key(self.ptr_generation.wrapping_add(1), &mut k);
         let mut rec = [0u8; GEN_RECORD_LEN];
         let Some(rlen) = self.encode_gen_record(&mut rec) else {
-            return false;
+            return;
         };
         // PUT body: [klen][key][vlen:u32][value][flags:u8][ttl:u64].
         let body_len = 2 + klen + 4 + rlen + 1 + 8;
-        let mut p = BODY_AT;
-        self.scratch[p..p + 2].copy_from_slice(&(klen as u16).to_le_bytes());
+        let body = self.call.body_mut();
+        let mut p = 0;
+        body[p..p + 2].copy_from_slice(&(klen as u16).to_le_bytes());
         p += 2;
-        self.scratch[p..p + klen].copy_from_slice(&k[..klen]);
+        body[p..p + klen].copy_from_slice(&k[..klen]);
         p += klen;
-        self.scratch[p..p + 4].copy_from_slice(&(rlen as u32).to_le_bytes());
+        body[p..p + 4].copy_from_slice(&(rlen as u32).to_le_bytes());
         p += 4;
-        self.scratch[p..p + rlen].copy_from_slice(&rec[..rlen]);
+        body[p..p + rlen].copy_from_slice(&rec[..rlen]);
         p += rlen;
-        self.scratch[p] = 0;
+        body[p] = 0;
         p += 1;
-        self.scratch[p..p + 8].copy_from_slice(&0u64.to_le_bytes());
-        self.kv_send(io, now_ms, KV_OP_PUT, body_len, P_GEN_WRITE)
+        body[p..p + 8].copy_from_slice(&0u64.to_le_bytes());
+        self.start(now_ms, KV_OP_PUT, body_len, P_GEN_WRITE);
     }
 
-    fn issue_ptr_cas(&mut self, io: &mut impl FeedIo, now_ms: u64) -> bool {
+    fn issue_ptr_cas(&mut self, now_ms: u64) {
         let mut k = [0u8; KEY_MAX];
         let klen = self.ptr_key(&mut k);
         // Pointer value: [generation:u64][owner_epoch:u32].
@@ -953,114 +1006,136 @@ impl FeedCore {
         v[8..12].copy_from_slice(&self.owner_epoch.to_le_bytes());
         // CAS body: [klen][key][witness:u64][vlen:u32][value].
         let body_len = 2 + klen + 8 + 4 + v.len();
-        let mut p = BODY_AT;
-        self.scratch[p..p + 2].copy_from_slice(&(klen as u16).to_le_bytes());
+        let witness = self.ptr_witness;
+        let body = self.call.body_mut();
+        let mut p = 0;
+        body[p..p + 2].copy_from_slice(&(klen as u16).to_le_bytes());
         p += 2;
-        self.scratch[p..p + klen].copy_from_slice(&k[..klen]);
+        body[p..p + klen].copy_from_slice(&k[..klen]);
         p += klen;
-        self.scratch[p..p + 8].copy_from_slice(&self.ptr_witness.to_le_bytes());
+        body[p..p + 8].copy_from_slice(&witness.to_le_bytes());
         p += 8;
-        self.scratch[p..p + 4].copy_from_slice(&(v.len() as u32).to_le_bytes());
+        body[p..p + 4].copy_from_slice(&(v.len() as u32).to_le_bytes());
         p += 4;
-        self.scratch[p..p + 12].copy_from_slice(&v);
-        self.kv_send(io, now_ms, KV_OP_CAS, body_len, P_PTR_CAS)
+        body[p..p + 12].copy_from_slice(&v);
+        self.start(now_ms, KV_OP_CAS, body_len, P_PTR_CAS);
     }
 
-    fn issue_feed_page(&mut self, io: &mut impl FeedIo, now_ms: u64) -> bool {
+    fn issue_gen_drop(&mut self, now_ms: u64) {
+        let mut k = [0u8; KEY_MAX];
+        let klen = self.gen_key(self.drop_generation, &mut k);
+        // DELETE body: [count:u16][klen][key].
+        let body = self.call.body_mut();
+        body[..2].copy_from_slice(&1u16.to_le_bytes());
+        body[2..4].copy_from_slice(&(klen as u16).to_le_bytes());
+        body[4..4 + klen].copy_from_slice(&k[..klen]);
+        self.start(now_ms, KV_OP_DELETE, 4 + klen, P_GEN_DROP);
+    }
+
+    fn issue_feed_page(&mut self, now_ms: u64) {
         let mut bounds = [0u8; KEY_MAX * 2];
         let Some((slen, elen)) = self.span_bounds(&mut bounds) else {
             self.state = ST_HALTED;
-            return false;
+            return;
         };
         // SCAN_VERSIONS body:
-        // [slen][start][elen][end][from][to][cursor][limit].
+        // [slen][start][elen][end][from][to][cursor][limit], and [flags] when settling.
         //
         // `from` is the window's FROZEN lower bound, never the
         // in-flight cursor: the provider walks the window in key order
         // and its page cursor is an ordinal within `(from, to]`, so a
         // moved bound would shift every ordinal and skip events.
-        let body_len = 2 + slen + 2 + elen + 8 + 8 + 8 + 2;
-        let mut p = BODY_AT;
-        self.scratch[p..p + 2].copy_from_slice(&(slen as u16).to_le_bytes());
+        let body_len = 2 + slen + 2 + elen + 8 + 8 + 8 + 2 + usize::from(self.settling);
+        let (window_from, window_hi) = (self.window_from, self.window_hi);
+        let (window_cursor, page_limit) = (self.window_cursor, self.page_limit);
+        let body = self.call.body_mut();
+        let mut p = 0;
+        body[p..p + 2].copy_from_slice(&(slen as u16).to_le_bytes());
         p += 2;
-        self.scratch[p..p + slen].copy_from_slice(&bounds[..slen]);
+        body[p..p + slen].copy_from_slice(&bounds[..slen]);
         p += slen;
-        self.scratch[p..p + 2].copy_from_slice(&(elen as u16).to_le_bytes());
+        body[p..p + 2].copy_from_slice(&(elen as u16).to_le_bytes());
         p += 2;
-        self.scratch[p..p + elen].copy_from_slice(&bounds[KEY_MAX..KEY_MAX + elen]);
+        body[p..p + elen].copy_from_slice(&bounds[KEY_MAX..KEY_MAX + elen]);
         p += elen;
-        self.scratch[p..p + 8].copy_from_slice(&self.window_from.to_le_bytes());
+        body[p..p + 8].copy_from_slice(&window_from.to_le_bytes());
         p += 8;
-        self.scratch[p..p + 8].copy_from_slice(&self.window_hi.to_le_bytes());
+        body[p..p + 8].copy_from_slice(&window_hi.to_le_bytes());
         p += 8;
-        self.scratch[p..p + 8].copy_from_slice(&self.window_cursor.to_le_bytes());
+        body[p..p + 8].copy_from_slice(&window_cursor.to_le_bytes());
         p += 8;
-        self.scratch[p..p + 2].copy_from_slice(&self.page_limit.to_le_bytes());
-        self.kv_send(io, now_ms, KV_OP_SCAN_VERSIONS, body_len, P_FEED_PAGE)
+        body[p..p + 2].copy_from_slice(&page_limit.to_le_bytes());
+        p += 2;
+        if self.settling {
+            body[p] = types::VERSIONS_FLAG_SETTLE;
+        }
+        self.start(now_ms, KV_OP_SCAN_VERSIONS, body_len, P_FEED_PAGE);
     }
 
     /// Open a fresh window: freeze the lower bound at `cur_revision`,
     /// `to = 0` ("up to now"); the response's head revision pins
     /// `window_hi` so later pages of the same window use stable
     /// ordinals against the same fixed `(from, to]`.
-    fn issue_open_window(&mut self, io: &mut impl FeedIo, now_ms: u64) -> bool {
+    fn issue_open_window(&mut self, now_ms: u64) {
         self.window_from = self.cur_revision;
         self.window_hi = 0;
         self.window_cursor = 0;
-        self.issue_feed_page(io, now_ms)
+        self.settling =
+            self.settle_ms != 0 && now_ms.wrapping_sub(self.settle_ms) >= SETTLE_AFTER_MS;
+        if self.settling || self.settle_ms == 0 {
+            self.settle_ms = now_ms;
+        }
+        self.issue_feed_page(now_ms);
     }
 
-    fn issue_backfill_page(&mut self, io: &mut impl FeedIo, now_ms: u64) -> bool {
+    fn issue_backfill_page(&mut self, now_ms: u64) {
         let mut bounds = [0u8; KEY_MAX * 2];
         let Some((slen, elen)) = self.span_bounds(&mut bounds) else {
             self.state = ST_HALTED;
-            return false;
+            return;
         };
         // SNAPSHOT_VERSIONS body:
         // [at_rev][slen][start][elen][end][cursor][limit].
         let body_len = 8 + 2 + slen + 2 + elen + 8 + 2;
-        let mut p = BODY_AT;
-        self.scratch[p..p + 8].copy_from_slice(&self.backfill_at.to_le_bytes());
+        let (backfill_at, backfill_cursor) = (self.backfill_at, self.backfill_cursor);
+        let page_limit = self.page_limit;
+        let body = self.call.body_mut();
+        let mut p = 0;
+        body[p..p + 8].copy_from_slice(&backfill_at.to_le_bytes());
         p += 8;
-        self.scratch[p..p + 2].copy_from_slice(&(slen as u16).to_le_bytes());
+        body[p..p + 2].copy_from_slice(&(slen as u16).to_le_bytes());
         p += 2;
-        self.scratch[p..p + slen].copy_from_slice(&bounds[..slen]);
+        body[p..p + slen].copy_from_slice(&bounds[..slen]);
         p += slen;
-        self.scratch[p..p + 2].copy_from_slice(&(elen as u16).to_le_bytes());
+        body[p..p + 2].copy_from_slice(&(elen as u16).to_le_bytes());
         p += 2;
-        self.scratch[p..p + elen].copy_from_slice(&bounds[KEY_MAX..KEY_MAX + elen]);
+        body[p..p + elen].copy_from_slice(&bounds[KEY_MAX..KEY_MAX + elen]);
         p += elen;
-        self.scratch[p..p + 8].copy_from_slice(&self.backfill_cursor.to_le_bytes());
+        body[p..p + 8].copy_from_slice(&backfill_cursor.to_le_bytes());
         p += 8;
-        self.scratch[p..p + 2].copy_from_slice(&self.page_limit.to_le_bytes());
-        self.kv_send(
-            io,
-            now_ms,
-            KV_OP_SNAPSHOT_VERSIONS,
-            body_len,
-            P_BACKFILL_PAGE,
-        )
+        body[p..p + 2].copy_from_slice(&page_limit.to_le_bytes());
+        self.start(now_ms, KV_OP_SNAPSHOT_VERSIONS, body_len, P_BACKFILL_PAGE);
     }
 
     // ── KV response handling ─────────────────────────────────────────
 
     /// Walk a KV_RESULT_VERSIONS body, publishing events. Returns
-    /// `(next_cursor, emitted, all_published)`; `all_published = false`
-    /// means backpressure stopped the walk mid-page (the page must be
-    /// re-read from the same window ordinal).
+    /// `(next_cursor, all_published)`; `all_published = false` means a full
+    /// ring stopped the walk mid-page (the page must be re-read from the
+    /// same window ordinal). `None` for a page that does not parse, or an
+    /// event that cannot be carried.
     fn publish_versions_page(
         &mut self,
         io: &mut impl FeedIo,
         body: &[u8],
         backfill: bool,
-    ) -> Option<(u64, u16, bool)> {
+    ) -> Option<(u64, bool)> {
         if body.len() < 10 {
             return None;
         }
         let next_cursor = u64::from_le_bytes(body[0..8].try_into().ok()?);
         let count = u16::from_le_bytes([body[8], body[9]]) as usize;
         let mut p = 10usize;
-        let mut published: u16 = 0;
         for _ in 0..count {
             if body.len() < p + 23 {
                 return None;
@@ -1104,15 +1179,22 @@ impl FeedCore {
                 // entry up to `window_hi`.
                 (self.window_from, 0, ST_STREAMING)
             };
-            if !self.publish_event(io, &ev, false, ck_rev, ck_scan, ck_state) {
-                // Ring/channel backpressure. Events already published
+            let Some(published) = self.publish_event(io, &ev, false, ck_rev, ck_scan, ck_state)
+            else {
+                io.log(b"size", key.len() as u64);
+                return None;
+            };
+            if !published {
+                // The ring is full. Events already published
                 // from this page advanced only the window ORDINAL; the
                 // window bounds are frozen, so the page re-reads from
                 // this ordinal and re-published events are the
                 // at-least-once duplicates.
-                return Some((next_cursor, published, false));
+                return Some((next_cursor, false));
             }
-            published += 1;
+            // A page is walked in key order, so its last event is not its
+            // newest.
+            self.cur_timestamp = self.cur_timestamp.max(commit_ts);
             if backfill {
                 self.m_backfill_rows = self.m_backfill_rows.wrapping_add(1);
                 self.backfill_cursor = self.backfill_cursor.wrapping_add(1);
@@ -1123,11 +1205,10 @@ impl FeedCore {
                 // The window's bounds stay FROZEN while it is open —
                 // only the ordinal moves. `cur_revision` advances at
                 // window close (it is the next window's lower bound).
-                self.cur_timestamp = commit_ts;
                 self.window_cursor = self.window_cursor.wrapping_add(1);
             }
         }
-        Some((next_cursor, published, true))
+        Some((next_cursor, true))
     }
 
     /// Latch a fresh backfill at `revision` (a response head). Used by
@@ -1161,15 +1242,13 @@ impl FeedCore {
         }
     }
 
-    pub fn on_kv_response(
-        &mut self,
-        io: &mut impl FeedIo,
-        now_ms: u64,
-        result: u8,
-        revision: u64,
-        commit_frontier: u64,
-        body: &[u8],
-    ) {
+    /// Take one `MSG_KV_RESPONSE` payload.
+    pub fn on_kv_response(&mut self, io: &mut impl FeedIo, now_ms: u64, payload: &[u8]) {
+        let Some(answer) = self.call.answer(payload, now_ms) else {
+            return;
+        };
+        let (result, revision, body) = (answer.result, answer.revision, answer.body);
+        let commit_frontier = answer.fence.map_or(0, |f| f.commit_frontier);
         // Fence tail: the commit frontier rides every response. Raw
         // frontier only — the emit-safe latch happens at window close.
         if commit_frontier > self.frontier {
@@ -1177,6 +1256,9 @@ impl FeedCore {
         }
         let phase = self.phase;
         self.phase = P_IDLE;
+        // A feed that is already running reads its checkpoint only to learn
+        // what is durable: its own position stays where it is.
+        let resuming = self.state == ST_CREATED;
         match phase {
             P_PTR_READ => match result {
                 KV_RESULT_VERSIONS => {
@@ -1184,10 +1266,19 @@ impl FeedCore {
                     // with its own mod_revision (the CAS witness)
                     // leading the versions entry layout.
                     if body.len() < 10 {
-                        self.bump_wedge(io);
+                        self.failed(io, now_ms, phase);
                         return;
                     }
                     let count = u16::from_le_bytes([body[8], body[9]]);
+                    if count == 0 && !resuming {
+                        // The checkpoint is gone under a running feed.
+                        // Nothing is durable; write it again from here.
+                        self.ptr_witness = 0;
+                        self.ck_durable_revision = 0;
+                        self.ck_durable_state = ST_CREATED;
+                        self.ck_pace.hold(now_ms);
+                        return;
+                    }
                     if count == 0 {
                         // Fresh feed. Latch the enable frontier off this
                         // response's engine revision (the per-range
@@ -1210,7 +1301,7 @@ impl FeedCore {
                     // [klen:2][key…][vlen:4][value…]; the pointer value
                     // is [generation:u64][owner_epoch:u32].
                     if body.len() < 10 + 23 {
-                        self.bump_wedge(io);
+                        self.failed(io, now_ms, phase);
                         return;
                     }
                     let witness = u64::from_le_bytes(body[10..18].try_into().unwrap_or([0; 8]));
@@ -1231,6 +1322,7 @@ impl FeedCore {
                     }
                     self.ptr_generation = generation;
                     self.ptr_witness = witness;
+                    self.drop_generation = generation.saturating_sub(1);
                     io.log(b"ptrr", generation);
                     if self.force_backfill {
                         // Compaction-lapse relatch: the generation
@@ -1245,14 +1337,9 @@ impl FeedCore {
                         io.log(b"lbkf", revision);
                         return;
                     }
-                    let _ = self.issue_gen_read(io, now_ms);
+                    self.issue_gen_read(now_ms);
                 }
-                _ => {
-                    // The fence refused (no leader yet / apply behind
-                    // the horizon). Expected at boot; retry on a
-                    // cadence.
-                    self.resume_retry_at_ms = RESUME_ARM_PENDING;
-                }
+                _ => self.failed(io, now_ms, phase),
             },
             P_GEN_READ => match result {
                 KV_RESULT_OK => {
@@ -1268,12 +1355,27 @@ impl FeedCore {
                         self.state = ST_HALTED;
                         return;
                     };
+                    self.read_pace = Pace::NEW;
+                    self.missing_generation = 0;
+                    self.ck_durable_revision = cur.revision;
+                    self.ck_durable_state = state;
+                    if !resuming {
+                        // A backfill's position is its snapshot, not a
+                        // point on the stream: there is no maximum to take.
+                        if self.ck_state == ST_STREAMING && state == ST_STREAMING {
+                            self.ck_revision = self.ck_revision.max(cur.revision);
+                            self.ck_timestamp = self.ck_timestamp.max(cur.timestamp);
+                            if self.window_hi == 0 {
+                                self.cur_revision = self.cur_revision.max(cur.revision);
+                            }
+                        }
+                        self.ck_pace.hold(now_ms);
+                        return;
+                    }
                     self.cur_revision = cur.revision;
                     self.cur_timestamp = cur.timestamp;
                     self.ck_revision = cur.revision;
                     self.ck_timestamp = cur.timestamp;
-                    self.ck_durable_revision = cur.revision;
-                    self.ck_durable_state = state;
                     if state == ST_BACKFILL {
                         self.state = ST_BACKFILL;
                         self.ck_state = ST_BACKFILL;
@@ -1287,27 +1389,31 @@ impl FeedCore {
                     io.log(b"resu", cur.revision);
                 }
                 KV_RESULT_NOT_FOUND => {
-                    // Pointer names a generation that never landed — a
-                    // torn write of a PREVIOUS incarnation's pointer,
-                    // which the protocol makes impossible for committed
-                    // pointers. Fail loudly rather than guess a
+                    // The pointer moved on between the two reads and the
+                    // generation it named was deleted: read it again. A
+                    // pointer that names the same one a second time is a
+                    // record that never landed, which the protocol makes
+                    // impossible; fail loudly rather than guess a
                     // position.
-                    self.state = ST_HALTED;
+                    if self.missing_generation == self.ptr_generation {
+                        self.state = ST_HALTED;
+                    } else {
+                        self.missing_generation = self.ptr_generation;
+                        self.issue_ptr_read(now_ms);
+                    }
                 }
-                _ => {
-                    // Fence refusal on the generation read: re-run the
-                    // resume from the pointer on the retry cadence.
-                    self.resume_retry_at_ms = RESUME_ARM_PENDING;
-                }
+                _ => self.failed(io, now_ms, phase),
             },
             P_GEN_WRITE => match result {
                 KV_RESULT_OK => {
-                    let _ = self.issue_ptr_cas(io, now_ms);
+                    self.issue_ptr_cas(now_ms);
                 }
-                _ => self.bump_wedge(io),
+                _ => self.ck_failed(io, now_ms, phase, result),
             },
             P_PTR_CAS => match result {
                 KV_RESULT_OK => {
+                    self.ck_pace = Pace::NEW;
+                    self.drop_generation = self.ptr_generation;
                     self.ptr_generation = self.ptr_generation.wrapping_add(1);
                     self.ptr_witness = revision;
                     self.ck_durable_revision = self.ck_revision;
@@ -1320,13 +1426,17 @@ impl FeedCore {
                     io.log(b"casf", self.ptr_witness);
                     // Re-read, epoch-check, monotonic-max
                     // merge, retry on a later cadence tick.
-                    let _ = self.issue_ptr_read(io, now_ms);
+                    self.issue_ptr_read(now_ms);
                 }
-                _ => self.bump_wedge(io),
+                _ => self.ck_failed(io, now_ms, phase, result),
+            },
+            P_GEN_DROP => match result {
+                // How many keys went: none, when an earlier try was applied.
+                KV_RESULT_INTEGER => self.drop_generation = 0,
+                _ => self.ck_failed(io, now_ms, phase, result),
             },
             P_FEED_PAGE => match result {
                 KV_RESULT_VERSIONS => {
-                    self.wedge_ctr = 0;
                     // Pin the window's upper bound on its FIRST page:
                     // the provider normalized `to = 0` to the engine
                     // revision this head reports, and later pages of
@@ -1334,13 +1444,15 @@ impl FeedCore {
                     // resume ordinals shift as new writes land.
                     if self.window_hi == 0 {
                         self.window_hi = revision;
+                        self.window_closed = commit_frontier;
+                        self.settling = false;
                     }
-                    let Some((next_cursor, _published, complete)) =
-                        self.publish_versions_page(io, body, false)
+                    let Some((next_cursor, complete)) = self.publish_versions_page(io, body, false)
                     else {
-                        self.bump_wedge(io);
+                        self.failed(io, now_ms, phase);
                         return;
                     };
+                    self.read_pace = Pace::NEW;
                     if !complete {
                         // Backpressure: keep the window open; the page
                         // re-reads from the same ordinal later.
@@ -1368,25 +1480,17 @@ impl FeedCore {
                         self.window_hi = 0;
                         self.window_cursor = 0;
                         self.caught_up = revision <= self.cur_revision;
-                        if self.caught_up {
-                            // The honest resolved frontier is the
-                            // timestamp of the highest event this
-                            // window PUBLISHED — never the live fence
-                            // frontier, which a snapshot-bounded scan
-                            // leaves covering writes at revisions above
-                            // the pinned head that are not read yet.
-                            // Revisions are assigned in commit-timestamp
-                            // order, so every unpublished feed-range
-                            // write sits above the published head and
-                            // carries a strictly greater timestamp:
-                            // resolving to the published timestamp can
-                            // never precede one of them.
-                            self.safe_frontier = self.cur_timestamp;
+                        if self.window_closed > self.safe_frontier {
+                            self.safe_frontier = self.window_closed;
+                            self.settle_ms = now_ms;
                         }
                     } else {
                         self.window_cursor = next_cursor;
                     }
                 }
+                // What holds the frontier back is being settled, or the
+                // store cannot say now: the window is opened without asking.
+                r if self.settling && not_now(r) => self.settling = false,
                 KV_RESULT_COMPACTED => {
                     // The retention budget lapsed and GC reclaimed the
                     // window. COMPACTED — not a GC-side signal — drives
@@ -1402,17 +1506,16 @@ impl FeedCore {
                         self.state = ST_HALTED;
                     }
                 }
-                _ => self.bump_wedge(io),
+                _ => self.failed(io, now_ms, phase),
             },
             P_BACKFILL_PAGE => match result {
                 KV_RESULT_VERSIONS => {
-                    self.wedge_ctr = 0;
-                    let Some((next_cursor, _published, complete)) =
-                        self.publish_versions_page(io, body, true)
+                    let Some((next_cursor, complete)) = self.publish_versions_page(io, body, true)
                     else {
-                        self.bump_wedge(io);
+                        self.failed(io, now_ms, phase);
                         return;
                     };
+                    self.read_pace = Pace::NEW;
                     if !complete {
                         return;
                     }
@@ -1439,26 +1542,39 @@ impl FeedCore {
                     self.m_compacted = self.m_compacted.wrapping_add(1);
                     self.state = ST_HALTED;
                 }
-                _ => self.bump_wedge(io),
+                _ => self.failed(io, now_ms, phase),
             },
             _ => {}
         }
     }
 
-    fn bump_wedge(&mut self, io: &mut impl FeedIo) {
-        self.wedge_ctr = self.wedge_ctr.wrapping_add(1);
-        if self.wedge_ctr >= WEDGE_BUDGET {
-            // The source cannot serve within surface bounds. Spelled
-            // terminal condition, distinct from STALLED (the sink is
-            // fine).
+    /// A read failed for a reason that waiting does not settle by itself.
+    fn failed(&mut self, io: &mut impl FeedIo, now_ms: u64, phase: u8) {
+        self.read_pace.hold(now_ms);
+        self.read_pace.failures = self.read_pace.failures.saturating_add(1);
+        self.note_failure(io, phase, self.read_pace.failures);
+    }
+
+    /// A checkpoint write was refused. The feed reads on meanwhile.
+    fn ck_failed(&mut self, io: &mut impl FeedIo, now_ms: u64, phase: u8, result: u8) {
+        self.ck_pace.hold(now_ms);
+        if !not_now(result) {
+            self.ck_pace.failures = self.ck_pace.failures.saturating_add(1);
+            self.note_failure(io, phase, self.ck_pace.failures);
+        }
+    }
+
+    /// Log a failure with its phase, packed as phase*1000 + count: a
+    /// wedging pump must be diagnosable from the boot log alone. Past the
+    /// budget the store cannot serve this feed: a terminal condition,
+    /// distinct from STALLED (the sink is fine).
+    fn note_failure(&mut self, io: &mut impl FeedIo, phase: u8, failures: u32) {
+        if failures >= WEDGE_BUDGET {
             self.state = ST_WEDGED;
         }
-        // Every wedge tick is logged with its phase, packed as
-        // phase*1000 + count: a wedging pump must be diagnosable from
-        // the boot log alone.
         io.log(
             b"wdge",
-            u64::from(self.phase) * 1000 + u64::from(self.wedge_ctr % 1000),
+            u64::from(phase) * 1000 + u64::from(failures % 1000),
         );
     }
 
@@ -1504,30 +1620,15 @@ impl FeedCore {
             self.reissue(io);
         }
 
-        // A response overdue past the timeout re-opens the phase. The
-        // request (or its reply) was lost to backpressure somewhere on
-        // the pair — rare, but a pump that waits forever on it is a
-        // wedged feed with a healthy store, which must not exist.
-        if self.phase != P_IDLE && now_ms.wrapping_sub(self.phase_since_ms) >= PHASE_TIMEOUT_MS {
-            io.log(b"tmot", u64::from(self.phase));
-            self.phase = P_IDLE;
-            // Window/backfill provider cursors survive: the bounds are
-            // frozen, so re-reading the same page is an at-least-once
-            // duplicate, never a gap. An interrupted checkpoint pair
-            // restarts from the gen write.
-        }
+        self.drive_call(io, now_ms);
 
         // Progress, one action per step, only when no KV request is
         // outstanding.
         if self.phase == P_IDLE {
             match self.state {
                 ST_CREATED => {
-                    if self.resume_retry_at_ms == RESUME_ARM_PENDING {
-                        // Refusal seen this step: arm the cadence.
-                        self.resume_retry_at_ms = now_ms.wrapping_add(250);
-                    } else if self.resume_retry_at_ms == 0 || now_ms >= self.resume_retry_at_ms {
-                        self.resume_retry_at_ms = 0;
-                        let _ = self.issue_ptr_read(io, now_ms);
+                    if self.read_pace.ready(now_ms) {
+                        self.issue_ptr_read(now_ms);
                     }
                 }
                 ST_NEEDS_BACKFILL => {
@@ -1539,27 +1640,28 @@ impl FeedCore {
                     // compacted generation cursor.
                     self.force_backfill = true;
                     self.state = ST_CREATED;
-                    let _ = self.issue_ptr_read(io, now_ms);
+                    self.issue_ptr_read(now_ms);
                 }
                 ST_BACKFILL | ST_STREAMING | ST_STALLED => {
                     // Checkpoint cadence first: it is the only durable
-                    // progress and must not be starved by a busy feed.
-                    let ck_due = (self.acked_since_ck >= self.checkpoint_interval_events
-                        || now_ms.wrapping_sub(self.last_ck_ms)
-                            >= self.checkpoint_interval_ms as u64)
+                    // progress and must not be starved by a busy feed. The
+                    // generation the last one superseded goes first.
+                    let ck_ready = self.ck_pace.ready(now_ms);
+                    let ck_due = self.drop_generation == 0
+                        && (self.acked_since_ck >= self.checkpoint_interval_events
+                            || now_ms.wrapping_sub(self.last_ck_ms)
+                                >= self.checkpoint_interval_ms as u64)
                         && (self.ck_revision > self.ck_durable_revision
                             || self.ck_state != self.ck_durable_state);
-                    if ck_due {
+                    if ck_ready && self.drop_generation != 0 {
+                        self.issue_gen_drop(now_ms);
+                    } else if ck_ready && ck_due {
                         self.last_ck_ms = now_ms;
-                        let _ = self.issue_gen_write(io, now_ms);
+                        self.issue_gen_write(now_ms);
                     } else if self.link_up && !self.ring_full() && !self.reissue_owed() {
                         self.blocked_since_ms = 0;
                         if self.state == ST_STALLED {
-                            self.state = if self.ck_state == ST_BACKFILL {
-                                ST_BACKFILL
-                            } else {
-                                ST_STREAMING
-                            };
+                            self.state = self.stalled_from;
                         }
                         if self.backfill_marker_owed {
                             let mut sc = [0u8; 8];
@@ -1570,11 +1672,14 @@ impl FeedCore {
                             // The marker's fold IS the durable
                             // BACKFILL -> STREAMING flip.
                             let at = self.cur_revision;
-                            if self.publish_event(io, &ev, true, at, 0, ST_STREAMING) {
+                            if self.publish_event(io, &ev, true, at, 0, ST_STREAMING) == Some(true)
+                            {
                                 self.backfill_marker_owed = false;
                             }
+                        } else if !self.read_pace.ready(now_ms) {
+                            // The last read failed; not yet.
                         } else if self.state == ST_BACKFILL {
-                            let _ = self.issue_backfill_page(io, now_ms);
+                            self.issue_backfill_page(now_ms);
                         } else {
                             // Open a window when none is open; else
                             // read the next page of the open one. When
@@ -1583,10 +1688,10 @@ impl FeedCore {
                             if self.window_hi == 0 {
                                 if !self.caught_up || now_ms.wrapping_sub(self.last_poll_ms) > 100 {
                                     self.last_poll_ms = now_ms;
-                                    let _ = self.issue_open_window(io, now_ms);
+                                    self.issue_open_window(now_ms);
                                 }
                             } else {
-                                let _ = self.issue_feed_page(io, now_ms);
+                                self.issue_feed_page(now_ms);
                             }
                         }
                     } else {
@@ -1599,6 +1704,7 @@ impl FeedCore {
                             >= self.stall_grace_ms as u64
                             && (self.state == ST_STREAMING || self.state == ST_BACKFILL)
                         {
+                            self.stalled_from = self.state;
                             self.state = ST_STALLED;
                         }
                     }
@@ -1607,9 +1713,11 @@ impl FeedCore {
             }
         }
 
+        self.drive_call(io, now_ms);
+
         // Resolved watermark cadence. The frontier emitted is
-        // `safe_frontier` — the published head's timestamp latched at a
-        // caught-up window close — never the live fence frontier, which
+        // `safe_frontier` — what the store had closed when the last whole
+        // window opened — never the live fence frontier, which
         // can cover feed-range writes still unread (any response tail
         // moves it, and a snapshot scan pins its head below it). With
         // the ring empty on top, "resolved(T)" is truthful: nothing at
@@ -1624,7 +1732,7 @@ impl FeedCore {
             let mut scratch8 = [0u8; 8];
             let frontier = self.safe_frontier;
             let ev = resolved_event(self.feed_id as u64, frontier, &mut scratch8);
-            if self.publish_event(io, &ev, true, 0, 0, ST_STREAMING) {
+            if self.publish_event(io, &ev, true, 0, 0, ST_STREAMING) == Some(true) {
                 self.last_resolved_sent = frontier;
                 self.last_resolved_ms = now_ms;
                 self.m_resolved = self.m_resolved.wrapping_add(1);
@@ -1638,9 +1746,6 @@ impl FeedCore {
         }
     }
 }
-
-/// The op body region of `scratch` (after envelope + request head).
-const BODY_AT: usize = wire::ENVELOPE_HDR + 18;
 
 /// Generation record payload:
 /// `[state:u8][scan_cursor:u64][FeedCursor::WIRE_LEN bytes]`.

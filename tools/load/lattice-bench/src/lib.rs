@@ -1,5 +1,5 @@
 //! Shared logic for the lattice off-DUT benchmark harness: parsing
-//! the binary `/metrics` export, a minimal HTTP/1.1 client, a hand-rolled
+//! the metrics text `fluxor-collect` serves, a minimal HTTP/1.1 client, a hand-rolled
 //! JSON writer, and a log-linear latency histogram with
 //! coordinated-omission-aware percentiles. Std-only, no external crates, so it
 //! builds on an offline driver host.
@@ -9,101 +9,84 @@ use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::time::Duration;
 
-/// `/metrics` binary export framing — mirrors `modules/common/wire.rs`:
-/// `[magic:u8=0xC7][version:u8][count:u16 LE]` then `count` × 14-byte records
-/// `[module_id:u8][partition_id:u16 LE][metric_id:u16 LE][kind:u8][value:i64 LE]`.
-pub const EXPORT_MAGIC: u8 = 0xC7;
-pub const EXPORT_HDR: usize = 4;
-pub const RECORD_LEN: usize = 14;
-
-/// Metric kinds (mirror `wire::METRIC_KIND_*`).
-pub const KIND_COUNTER: u8 = 0;
-pub const KIND_GAUGE: u8 = 1;
-pub const KIND_HISTOGRAM: u8 = 2;
-
-/// One decoded metric record.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// One series of a Prometheus text exposition: its full name with labels, and
+/// the value it had.
+#[derive(Clone, Debug, PartialEq)]
 pub struct Sample {
-    pub module_id: u8,
-    pub partition_id: u16,
-    pub metric_id: u16,
-    pub kind: u8,
-    pub value: i64,
+    pub series: String,
+    pub value: f64,
 }
 
-/// Stable key for a metric across scrapes.
-pub type Key = (u8, u16, u16);
-
-impl Sample {
-    pub fn key(&self) -> Key {
-        (self.module_id, self.partition_id, self.metric_id)
-    }
+/// Whether a series only ever rises, and so reads as a difference over a
+/// window. `fluxor-collect` ends counters in `_total`; a histogram's buckets,
+/// sum and count are counters too.
+pub fn is_cumulative(series: &str) -> bool {
+    let name = series.split('{').next().unwrap_or(series);
+    ["_total", "_bucket", "_sum", "_count"]
+        .iter()
+        .any(|suffix| name.ends_with(suffix))
 }
 
-/// Decode a binary `/metrics` export body into its records. Returns an error
-/// string on a bad magic, truncated header, or short record stream.
-pub fn parse_export(body: &[u8]) -> Result<Vec<Sample>, String> {
-    if body.len() < EXPORT_HDR {
-        return Err(format!("export too short: {} bytes", body.len()));
-    }
-    if body[0] != EXPORT_MAGIC {
-        return Err(format!("bad export magic: 0x{:02X}", body[0]));
-    }
-    let version = body[1];
-    let count = u16::from_le_bytes([body[2], body[3]]) as usize;
-    let mut out = Vec::with_capacity(count);
-    let mut off = EXPORT_HDR;
-    for i in 0..count {
-        if off + RECORD_LEN > body.len() {
-            return Err(format!(
-                "record {i}/{count} runs past body end ({} bytes, version {version})",
-                body.len()
-            ));
+/// The samples of a Prometheus text exposition. Label values may hold spaces,
+/// so the value is whatever follows the closing brace; a timestamp after it is
+/// ignored.
+pub fn parse_exposition(text: &str) -> Result<Vec<Sample>, String> {
+    let mut out = Vec::new();
+    for (i, line) in text.lines().enumerate() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
         }
-        let r = &body[off..off + RECORD_LEN];
+        let bad = || format!("line {}: not a sample: {line:?}", i + 1);
+        let split = match line.rfind('}') {
+            Some(at) => at + 1,
+            None => line.find(char::is_whitespace).ok_or_else(bad)?,
+        };
+        let (series, rest) = line.split_at(split);
+        let value = rest
+            .split_whitespace()
+            .next()
+            .and_then(|v| v.parse::<f64>().ok())
+            .ok_or_else(bad)?;
         out.push(Sample {
-            module_id: r[0],
-            partition_id: u16::from_le_bytes([r[1], r[2]]),
-            metric_id: u16::from_le_bytes([r[3], r[4]]),
-            kind: r[5],
-            value: i64::from_le_bytes([r[6], r[7], r[8], r[9], r[10], r[11], r[12], r[13]]),
+            series: series.to_string(),
+            value,
         });
-        off += RECORD_LEN;
     }
     Ok(out)
 }
 
-/// A point-in-time scrape, keyed for delta computation.
+/// A point-in-time scrape, keyed by series for delta computation.
 #[derive(Clone, Debug, Default)]
 pub struct Snapshot {
-    pub by_key: BTreeMap<Key, Sample>,
+    pub by_series: BTreeMap<String, f64>,
 }
 
 impl Snapshot {
     pub fn from_samples(samples: &[Sample]) -> Self {
-        let mut by_key = BTreeMap::new();
-        for s in samples {
-            by_key.insert(s.key(), *s);
+        Snapshot {
+            by_series: samples
+                .iter()
+                .map(|s| (s.series.clone(), s.value))
+                .collect(),
         }
-        Snapshot { by_key }
     }
 
-    pub fn get(&self, key: Key) -> Option<i64> {
-        self.by_key.get(&key).map(|s| s.value)
+    pub fn get(&self, series: &str) -> Option<f64> {
+        self.by_series.get(series).copied()
     }
 
-    /// Delta of a COUNTER between two scrapes (end - start, clamped at 0 so a
-    /// counter reset reads as 0 rather than a negative spike).
-    pub fn counter_delta(&self, start: &Snapshot, key: Key) -> i64 {
-        let end = self.get(key).unwrap_or(0);
-        let beg = start.get(key).unwrap_or(0);
-        (end - beg).max(0)
+    /// How far a counter rose since `start`. A counter that fell was reset by
+    /// a restart inside the window, and reads as 0.
+    pub fn counter_delta(&self, start: &Snapshot, series: &str) -> f64 {
+        let end = self.get(series).unwrap_or(0.0);
+        let begin = start.get(series).unwrap_or(0.0);
+        (end - begin).max(0.0)
     }
 }
 
 /// Minimal HTTP/1.1 GET. Returns the response body bytes. Honours
-/// `Content-Length`; falls back to read-to-EOF if absent. Binary-safe (the
-/// `/metrics` body is a binary record stream, not text).
+/// `Content-Length`; falls back to read-to-EOF if absent.
 pub fn http_get(addr: &str, path: &str, timeout: Duration) -> Result<Vec<u8>, String> {
     let mut stream = TcpStream::connect(addr).map_err(|e| format!("connect {addr}: {e}"))?;
     stream
@@ -367,54 +350,44 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parse_roundtrip() {
-        // magic, version, count=2, then two 14-byte records.
-        let mut body = vec![EXPORT_MAGIC, 1, 2, 0];
-        for (mid, pid, met, kind, val) in [
-            (1u8, 0u16, 0x0Du16, KIND_COUNTER, 7i64),
-            (2, 1, 0x10, KIND_GAUGE, -3),
-        ] {
-            body.push(mid);
-            body.extend_from_slice(&pid.to_le_bytes());
-            body.extend_from_slice(&met.to_le_bytes());
-            body.push(kind);
-            body.extend_from_slice(&val.to_le_bytes());
-        }
-        let s = parse_export(&body).unwrap();
-        assert_eq!(s.len(), 2);
-        assert_eq!(s[0].value, 7);
-        assert_eq!(s[1].value, -3);
-        assert_eq!(s[1].key(), (2, 1, 0x10));
+    fn an_exposition_parses_to_its_series() {
+        let text = "# HELP fluxor_puts_total puts\n# TYPE fluxor_puts_total counter\n\
+                    fluxor_puts_total{module=\"kv worker\",module_index=\"3\"} 7\n\
+                    fluxor_lag{module=\"consensus\"} -3 1700000000\n\nup 1\n";
+        let samples = parse_exposition(text).unwrap();
+        assert_eq!(samples.len(), 3);
+        assert_eq!(
+            samples[0].series,
+            "fluxor_puts_total{module=\"kv worker\",module_index=\"3\"}"
+        );
+        assert_eq!(samples[0].value, 7.0);
+        assert_eq!(samples[1].value, -3.0);
+        assert_eq!(samples[2].series, "up");
     }
 
     #[test]
-    fn bad_magic_rejected() {
-        assert!(parse_export(&[0x00, 1, 0, 0]).is_err());
+    fn a_line_without_a_value_is_refused() {
+        assert!(parse_exposition("fluxor_puts_total{module=\"a\"}").is_err());
+        assert!(parse_exposition("<html>").is_err());
     }
 
     #[test]
-    fn truncated_record_rejected() {
-        // count says 1 but no record bytes follow.
-        assert!(parse_export(&[EXPORT_MAGIC, 1, 1, 0]).is_err());
+    fn counters_and_histogram_parts_are_cumulative_and_gauges_are_not() {
+        assert!(is_cumulative("fluxor_puts_total{module=\"a\"}"));
+        assert!(is_cumulative("fluxor_fsync_us_bucket{le=\"10\"}"));
+        assert!(!is_cumulative("fluxor_commit_index{module=\"a_total\"}"));
     }
 
     #[test]
-    fn counter_delta_clamps() {
-        let start = Snapshot::from_samples(&[Sample {
-            module_id: 1,
-            partition_id: 0,
-            metric_id: 1,
-            kind: KIND_COUNTER,
-            value: 100,
-        }]);
-        let end = Snapshot::from_samples(&[Sample {
-            module_id: 1,
-            partition_id: 0,
-            metric_id: 1,
-            kind: KIND_COUNTER,
-            value: 50, // reset
-        }]);
-        assert_eq!(end.counter_delta(&start, (1, 0, 1)), 0);
+    fn a_reset_counter_reads_as_no_rise() {
+        let at = |value| {
+            Snapshot::from_samples(&[Sample {
+                series: "a_total".into(),
+                value,
+            }])
+        };
+        assert_eq!(at(50.0).counter_delta(&at(100.0), "a_total"), 0.0);
+        assert_eq!(at(150.0).counter_delta(&at(100.0), "a_total"), 50.0);
     }
 
     #[test]

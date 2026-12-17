@@ -84,6 +84,8 @@ include!("../../common/scram_core.rs");
 include!("../../common/pg_core.rs");
 include!("../../common/pg_reply.rs");
 
+#[path = "../../common/conn_close.rs"]
+pub mod conn_close;
 #[path = "../../common/envelope.rs"]
 pub mod envelope;
 use envelope::{read_envelope, Inbox};
@@ -98,12 +100,14 @@ use query_exchange::exchange::{op, outcome, RECORD_MAX};
 use query_exchange::QueryDesk;
 
 use abi::contracts::net::net_proto::{
-    conn_id, connected_parts, error_parts, RequesterTag, CMD_CLOSE as NET_CMD_CLOSE,
-    CMD_CONNECT_TO as NET_CMD_CONNECT_TO, CMD_SEND as NET_CMD_SEND, CONNECT_TO_MAX, CONN_ID_LEN,
-    MSG_CLOSED as NET_MSG_CLOSED, MSG_CONNECTED as NET_MSG_CONNECTED, MSG_DATA as NET_MSG_DATA,
-    MSG_ERROR as NET_MSG_ERROR, REQUESTER_TAG_NONE,
+    conn_id, connected_parts, error_parts, RequesterTag, CMD_CONNECT_TO as NET_CMD_CONNECT_TO,
+    CMD_SEND as NET_CMD_SEND, CONNECT_TO_MAX, CONN_ID_LEN, MSG_CLOSED as NET_MSG_CLOSED,
+    MSG_CONNECTED as NET_MSG_CONNECTED, MSG_DATA as NET_MSG_DATA, MSG_ERROR as NET_MSG_ERROR,
+    REQUESTER_TAG_NONE,
 };
 
+/// `conn_id` while there is no connection: 0 is one the transport gives out.
+const NO_CONN: u16 = u16::MAX;
 const NET_BUF: usize = 2048;
 /// Longest SQL text one request carries.
 const QUERY_MAX: usize = 4096;
@@ -140,6 +144,8 @@ struct PgState {
     net_in: i32,
     /// The transport input's envelope reading (`common/envelope.rs`).
     net_inbox: Inbox,
+    /// The close the network channel has not taken.
+    owed_close: conn_close::OwedClose,
     net_out: i32,
     request_in: i32,
     response_out: i32,
@@ -272,6 +278,7 @@ pub extern "C" fn module_new(
         s.syscalls = sys;
         s.net_in = in_chan;
         s.net_inbox = Inbox::new();
+        s.owed_close = conn_close::OwedClose::new();
         s.net_out = out_chan;
         s.request_in = dev_channel_port(sys, 0, 1);
         s.response_out = dev_channel_port(sys, 1, 1);
@@ -280,7 +287,7 @@ pub extern "C" fn module_new(
         s.database_len = 0;
         s.password_len = 0;
         s.phase = DISCONNECTED;
-        s.conn_id = 0;
+        s.conn_id = NO_CONN;
         s.tag = dev_requester_tag(sys);
         s.started_ms = 0;
         s.draining = 0;
@@ -365,19 +372,10 @@ unsafe fn send_startup(s: &mut PgState, now: u64) {
 /// Close the connection (if one is open) and return to DISCONNECTED.
 unsafe fn close_conn(s: &mut PgState) {
     let sys = &*s.syscalls;
-    if s.conn_id != 0 {
-        let close = abi::contracts::net::net_proto::close(s.conn_id, false);
-        net_write_frame(
-            sys,
-            s.net_out,
-            NET_CMD_CLOSE,
-            close.as_ptr(),
-            close.len(),
-            s.nbuf.as_mut_ptr(),
-            NET_BUF,
-        );
+    if s.conn_id != NO_CONN {
+        s.owed_close.close(sys, s.net_out, s.conn_id);
     }
-    s.conn_id = 0;
+    s.conn_id = NO_CONN;
     s.phase = DISCONNECTED;
     s.acc_len = 0;
     s.req_len = 0;
@@ -717,6 +715,11 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
         // 4. Drain network events.
         if s.net_in >= 0 {
             loop {
+                // Nothing more is read while a close is owed: the channel that
+                // has no room for it would have none for the next.
+                if !s.owed_close.settled(sys, s.net_out) {
+                    break;
+                }
                 let poll = (sys.channel_poll)(s.net_in, 0x01);
                 if poll <= 0 || (poll as u32 & 0x01) == 0 {
                     break;
@@ -784,7 +787,7 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
         }
 
         // 5. Send pump.
-        if s.conn_id != 0 && s.req_sent < s.req_len {
+        if s.conn_id != NO_CONN && s.req_sent < s.req_len {
             // CMD_SEND payload is `[conn_id:2 LE][data…]`.
             let max_chunk = NET_BUF - NET_FRAME_HDR - CONN_ID_LEN;
             while s.req_sent < s.req_len {
@@ -844,7 +847,9 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
             && matches!(s.phase, DISCONNECTED | READY)
         {
             close_conn(s);
-            return StepReturn::Done;
+            if s.owed_close.settled(sys, s.net_out) {
+                return StepReturn::Done;
+            }
         }
         StepReturn::Continue
     }

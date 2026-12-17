@@ -1,0 +1,166 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="920" height="560" viewBox="0 0 920 560"
+     role="img" aria-labelledby="t d"
+     font-family="-apple-system, BlinkMacSystemFont, Segoe UI, Helvetica, Arial, sans-serif">
+  <title id="t">One node of a replicated lattice graph</title>
+  <desc id="d">Clients reach the protocol anchors: Redis and Memcached, etcd, SQL through the relational executor, documents, and CQL, models and metrics. Every anchor, and the change feed, sends the same KV request envelope to the request router and gets a KV response back. The router sends writes as proposals to clustor: the gateway passes them to consensus, which appends them to durability, exchanges raft traffic with the other nodes through peer_router, and hands committed entries, in log order, to the state worker. The router sends reads straight to the state worker, which answers every command. The state worker keeps its store in memory or on disk, and feeds the watch, lease and TTL modules. In a graph without clustor the router sends writes straight to the worker, which keeps its own command log.</desc>
+  <style>
+    /* Diagram palette. Every diagram paints its own white background (.bg), so it reads the same
+       on any page and in any viewer. Text is one neutral ink; each box's border is a deeper shade
+       of its own fill; colour otherwise lives in fills, lines and marks. */
+
+    .bg    { fill: #ffffff; }
+
+    /* Text */
+    .band, .lab, .labr, .name, .corename, .head, .headl, .headr, .sub, .note, .cell,
+    .key, .keyr, .tag, .tagl, .chip, .btn, .btnl, .targets { fill: #1f2328; }
+    .band, .lab, .labr { font-size: 11px; letter-spacing: 2.2px; }
+    .band  { text-anchor: middle; }
+    .lab   { text-anchor: start; }
+    .labr  { text-anchor: end; }
+    .name, .corename { font-size: 14px; font-weight: 600; letter-spacing: .5px; text-anchor: middle; }
+    .head, .headl, .headr { font-size: 12.5px; font-weight: 600; }
+    .head  { text-anchor: middle; }
+    .headl { text-anchor: start; }
+    .headr { text-anchor: end; font-weight: 400; }
+    .sub   { font-size: 11.5px; text-anchor: middle; }
+    .note  { font-size: 12px; text-anchor: middle; }
+    .cell  { font-size: 12.5px; text-anchor: middle; }
+    .key, .keyr { font-size: 12px; }
+    .key   { text-anchor: start; }
+    .keyr  { text-anchor: end; }
+    .tag, .tagl { font-size: 11px; }
+    .tag   { text-anchor: middle; }
+    .tagl  { text-anchor: start; }
+    .chip  { font-size: 10.5px; font-weight: 600; letter-spacing: 1px; text-anchor: middle; }
+    .btn, .btnl { font-size: 12.5px; font-weight: 600; text-anchor: middle; }
+    .targets { font-size: 12px; text-anchor: middle; }
+    .mono, .targets { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+
+    /* Primary: neutrals and the accent */
+    .box   { fill: #ffffff; stroke: #8c959f; }
+    .core  { fill: #eaf5ff; stroke: #54aeff; }
+    .frame { fill: none; stroke: #1f2328; stroke-width: 1.4; }
+    .plat  { fill: none; stroke: #1f2328; stroke-dasharray: 4 3; }
+    .wire  { fill: none; stroke: #6e7781; stroke-width: 1.4; }
+    .live  { fill: none; stroke: #0969da; stroke-width: 1.4; stroke-dasharray: 5 4; }
+    .fail  { fill: none; stroke: #6e7781; stroke-width: 1.4; stroke-dasharray: 5 4; }
+    .rule  { fill: none; stroke: #d1d9e0; }
+    .lead  { fill: none; stroke: #afb8c1; }
+    .gut   { fill: #8c959f; }
+    .add   { fill: #eaeef2; }
+    .dot   { fill: #8c959f; }
+    .dotl  { fill: #0969da; }
+    .ring  { fill: none; stroke: #6e7781; stroke-width: 1.2; }
+    .arrow { fill: #6e7781; }
+    .arrowl { fill: #0969da; }
+
+    /* Secondary: hues for colour-coding categories. -box is a tinted fill with a matching edge;
+       -soft is a paler box that nests inside its -box; -line is a stroke, combined with .wire,
+       .live or .frame; -mark fills dots, gutters and arrowheads. */
+    .teal-box   { fill: #d3f0e9; stroke: #4ac2ae; } .teal-soft   { fill: #f3fbf9; stroke: #4ac2ae; } .teal-line   { stroke: #13897b; } .teal-mark   { fill: #13897b; }
+    .green-box  { fill: #d7f2de; stroke: #4ac26b; } .green-soft  { fill: #f4fbf6; stroke: #4ac26b; } .green-line  { stroke: #1a7f37; } .green-mark  { fill: #1a7f37; }
+    .amber-box  { fill: #fbefc0; stroke: #d4a72c; } .amber-soft  { fill: #fefbec; stroke: #d4a72c; } .amber-line  { stroke: #9a6700; } .amber-mark  { fill: #9a6700; }
+    .orange-box { fill: #fbe4d2; stroke: #fb8f44; } .orange-soft { fill: #fef8f2; stroke: #fb8f44; } .orange-line { stroke: #bc4c00; } .orange-mark { fill: #bc4c00; }
+    .red-box    { fill: #fbdcda; stroke: #ff8182; } .red-soft    { fill: #fef6f5; stroke: #ff8182; } .red-line    { stroke: #cf222e; } .red-mark    { fill: #cf222e; }
+    .pink-box   { fill: #f9dcec; stroke: #ff80c8; } .pink-soft   { fill: #fef6fa; stroke: #ff80c8; } .pink-line   { stroke: #bf3989; } .pink-mark   { fill: #bf3989; }
+    .purple-box { fill: #e9e0fb; stroke: #c297ff; } .purple-soft { fill: #f9f6fe; stroke: #c297ff; } .purple-line { stroke: #8250df; } .purple-mark { fill: #8250df; }
+
+    /* High contrast: darker ink, edges and lines; fills unchanged. */
+    @media (prefers-contrast: more) {
+      .band, .lab, .labr, .name, .corename, .head, .headl, .headr, .sub, .note, .cell,
+      .key, .keyr, .tag, .tagl, .chip, .btn, .btnl, .targets { fill: #000000; }
+      .box, .core, .frame, .plat, .wire, .fail, .ring, .lead,
+      .teal-box, .green-box, .amber-box, .orange-box, .red-box, .pink-box, .purple-box,
+      .teal-soft, .green-soft, .amber-soft, .orange-soft, .red-soft, .pink-soft, .purple-soft { stroke: #24292f; }
+      .live  { stroke: #023b95; }
+      .rule  { stroke: #59636e; }
+      .gut, .dot, .arrow { fill: #24292f; }
+      .dotl, .arrowl { fill: #023b95; }
+    }
+  </style>
+  <rect class="bg" width="100%" height="100%"/>
+  <defs>
+    <marker id="a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path class="arrow" d="M0 1 L9 5 L0 9 z"/></marker>
+    <marker id="al" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path class="arrowl" d="M0 1 L9 5 L0 9 z"/></marker>
+    <marker id="as" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="arrow" d="M0 1 L9 5 L0 9 z"/></marker>
+  </defs>
+  <rect class="frame" x="40" y="40" width="206" height="400" rx="12"/>
+  <text class="lab" x="58" y="64">ROUTER CLIENTS</text>
+  <rect class="box" x="58" y="78" width="170" height="50" rx="6"/>
+  <text class="name" x="143" y="99.5">KEY-VALUE</text>
+  <text class="sub" x="143" y="117.5">Redis · Memcached</text>
+  <rect class="box" x="58" y="138" width="170" height="50" rx="6"/>
+  <text class="name" x="143" y="159.5">ETCD</text>
+  <text class="sub" x="143" y="177.5">KV · watch · lease</text>
+  <rect class="box" x="58" y="198" width="170" height="50" rx="6"/>
+  <text class="name" x="143" y="219.5">SQL</text>
+  <text class="sub" x="143" y="237.5">PostgreSQL · MySQL</text>
+  <rect class="box" x="58" y="258" width="170" height="50" rx="6"/>
+  <text class="name" x="143" y="279.5">DOCUMENTS</text>
+  <text class="sub" x="143" y="297.5">MongoDB · native</text>
+  <rect class="box" x="58" y="318" width="170" height="50" rx="6"/>
+  <text class="name" x="143" y="339.5">MORE ANCHORS</text>
+  <text class="sub" x="143" y="357.5">CQL · models · metrics</text>
+  <rect class="box" x="58" y="378" width="170" height="50" rx="6"/>
+  <text class="name" x="143" y="399.5">CHANGE FEED</text>
+  <text class="sub" x="143" y="417.5">cdc_pump · cdc_front</text>
+  <rect class="core" x="322" y="78" width="190" height="92" rx="6"/>
+  <text class="corename" x="417" y="112.5">REQUEST ROUTER</text>
+  <text class="sub" x="417" y="130.5">by key, to a partition</text>
+  <text class="sub" x="417" y="145.5">kv_request_router</text>
+  <rect class="core" x="322" y="300" width="190" height="92" rx="6"/>
+  <text class="corename" x="417" y="334.5">STATE WORKER</text>
+  <text class="sub" x="417" y="352.5">applies in log order</text>
+  <text class="sub" x="417" y="367.5">kv_state_worker</text>
+  <rect class="frame" x="600" y="40" width="280" height="400" rx="12"/>
+  <text class="lab" x="618" y="64">CLUSTOR</text>
+  <rect class="box" x="640" y="90" width="200" height="60" rx="6"/>
+  <text class="name" x="740" y="116.5">GATEWAY</text>
+  <text class="sub" x="740" y="134.5">admits proposals</text>
+  <rect class="box" x="640" y="206" width="200" height="60" rx="6"/>
+  <text class="name" x="740" y="232.5">CONSENSUS</text>
+  <text class="sub" x="740" y="250.5">raft · commit · apply</text>
+  <rect class="box" x="640" y="352" width="92" height="60" rx="6"/>
+  <text class="name" x="686" y="378.5">WAL</text>
+  <text class="sub" x="686" y="396.5">durability</text>
+  <rect class="box" x="748" y="352" width="92" height="60" rx="6"/>
+  <text class="name" x="794" y="378.5">PEERS</text>
+  <text class="sub" x="794" y="396.5">peer_router</text>
+
+  <!-- requests and answers -->
+  <path class="wire" d="M246 106 L322 106" marker-end="url(#a)"/>
+  <text class="tag" x="284" y="98">request</text>
+  <path class="wire" d="M322 142 L246 142" marker-end="url(#a)"/>
+  <text class="tag" x="284" y="158">response</text>
+
+  <!-- writes -->
+  <path class="wire" d="M512 120 L640 120" marker-end="url(#a)"/>
+  <text class="tag" x="558" y="112">writes</text>
+  <path class="wire" d="M740 150 L740 206" marker-end="url(#a)"/>
+  <text class="tagl" x="748" y="182">proposals</text>
+  <path class="wire" d="M686 266 L686 352" marker-end="url(#a)" marker-start="url(#as)"/>
+  <path class="wire" d="M794 266 L794 352" marker-end="url(#a)" marker-start="url(#as)"/>
+  <text class="tagl" x="694" y="313">append · durable</text>
+  <text class="tagl" x="802" y="331">raft</text>
+  <path class="wire" d="M640 236 L560 236 L560 330 L512 330" marker-end="url(#a)"/>
+  <text class="tag" x="556" y="350">committed</text>
+  <text class="tag" x="556" y="364">entries</text>
+
+  <!-- reads -->
+  <path class="wire" d="M390 170 L390 300" marker-end="url(#a)"/>
+  <text class="keyr" x="382" y="239">reads</text>
+  <path class="wire" d="M444 300 L444 170" marker-end="url(#a)"/>
+  <text class="key" x="452" y="239">answers</text>
+
+  <!-- state and its consumers -->
+  <rect class="box" x="322" y="470" width="190" height="50" rx="6"/>
+  <text class="name" x="417" y="491.5">STORE</text>
+  <text class="sub" x="417" y="509.5">memory, or ordered disk runs</text>
+  <path class="wire" d="M417 392 L417 470" marker-end="url(#a)" marker-start="url(#as)"/>
+  <rect class="box" x="40" y="470" width="206" height="50" rx="6"/>
+  <text class="name" x="143" y="491.5">WATCH · LEASE · TTL</text>
+  <text class="sub" x="143" y="509.5">events and expiry</text>
+  <path class="wire" d="M340 392 L340 430 L286 430 L286 495 L246 495" marker-end="url(#a)"/>
+  <text class="note" x="740" y="492">Without clustor, writes go straight to the</text>
+  <text class="note" x="740" y="510">worker, which keeps its own command log.</text>
+</svg>

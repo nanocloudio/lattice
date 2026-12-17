@@ -339,6 +339,19 @@ impl<'a> Index<'a> {
     }
 }
 
+/// An index asked for, against the one of its name
+/// ([`Descriptor::existing_index`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Existing {
+    Absent,
+    /// The same definition, ready for readers.
+    Ready,
+    /// The same definition, its build not finished: no reader uses it.
+    Unfinished(u32),
+    /// Another definition.
+    Differs,
+}
+
 /// An index entry's body: `[id:u32][flags][state][nlen][name][n]{paths}`.
 pub fn encode_index(
     out: &mut [u8],
@@ -587,6 +600,25 @@ impl<'a> Descriptor<'a> {
     pub fn revision_path(&self) -> Option<(u8, Path<'a>)> {
         let b = self.first(TAG_REVISION_PATH)?;
         Some((*b.first()?, Path::parse(b.get(1..)?).ok()?))
+    }
+
+    /// What the collection already holds under the name of `wanted`.
+    pub fn existing_index(&self, wanted: &Index<'_>) -> Existing {
+        let Some(have) = self.indexes().find(|i| i.name == wanted.name) else {
+            return Existing::Absent;
+        };
+        let same = have.flags == wanted.flags
+            && have
+                .paths()
+                .map(|p| p.bytes())
+                .eq(wanted.paths().map(|p| p.bytes()));
+        if !same {
+            Existing::Differs
+        } else if have.ready() {
+            Existing::Ready
+        } else {
+            Existing::Unfinished(have.id)
+        }
     }
 
     /// The collection's secondary indexes.

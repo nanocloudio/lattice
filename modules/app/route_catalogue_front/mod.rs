@@ -58,7 +58,7 @@ pub mod route_catalogue;
 #[path = "../../common/route_catalogue_front.rs"]
 pub mod route_catalogue_front;
 use route_catalogue_front::exchange::RECORD_MAX;
-use route_catalogue_front::{Front, FrontIo};
+use route_catalogue_front::{Front, FrontIo, STORE_TIMEOUT_MS};
 
 #[path = "../../common/wire.rs"]
 pub mod wire;
@@ -102,7 +102,6 @@ struct FrontState {
     response_out: i32,
     kv_in: i32,
     kv_out: i32,
-    metrics_out: i32,
     kv_inbox: Inbox,
     draining: u8,
     proto: u8,
@@ -111,6 +110,8 @@ struct FrontState {
     /// front's epoch it was sent under.
     in_flight: u64,
     in_flight_epoch: u32,
+    /// When it was sent.
+    in_flight_ms: u64,
     last_metrics_ms: u64,
     outbox: ExchangeOutbox,
     front: Front,
@@ -136,6 +137,8 @@ struct ShellIo<'a> {
     corr: &'a mut u64,
     in_flight: &'a mut u64,
     in_flight_epoch: &'a mut u32,
+    in_flight_ms: &'a mut u64,
+    now: u64,
     /// The front's epoch while it steps: the request it sends for.
     epoch: u32,
     frame: &'a mut [u8; KV_OUT_MAX],
@@ -171,6 +174,7 @@ impl FrontIo for ShellIo<'_> {
         if ok {
             *self.in_flight = corr;
             *self.in_flight_epoch = self.epoch;
+            *self.in_flight_ms = self.now;
         }
         ok
     }
@@ -206,13 +210,13 @@ pub extern "C" fn module_new(
         s.response_out = out_chan;
         s.kv_in = dev_channel_port(sys, 0, 1);
         s.kv_out = dev_channel_port(sys, 1, 1);
-        s.metrics_out = dev_channel_port(sys, 1, 2);
         s.kv_inbox = Inbox::new();
         s.draining = 0;
         s.proto = 1;
         s.corr = 0;
         s.in_flight = 0;
         s.in_flight_epoch = 0;
+        s.in_flight_ms = 0;
         s.last_metrics_ms = 0;
         s.outbox = ExchangeOutbox::new();
         s.front.reset();
@@ -310,6 +314,18 @@ unsafe fn read_answers(s: &mut FrontState) {
     }
 }
 
+/// Stop waiting for an answer past its deadline: the store slot is free
+/// again, and the request it was sent for, if still held, is answered so.
+fn expire_answer(s: &mut FrontState, now: u64) {
+    if s.in_flight == 0 || now.saturating_sub(s.in_flight_ms) < STORE_TIMEOUT_MS {
+        return;
+    }
+    s.in_flight = 0;
+    if s.in_flight_epoch == s.front.epoch() {
+        s.front.on_kv_timeout();
+    }
+}
+
 #[no_mangle]
 #[link_section = ".text.module_step"]
 pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
@@ -327,6 +343,7 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
         // 2. Requests in, the router's answer in, the next store request out.
         read_requests(s, now);
         read_answers(s);
+        expire_answer(s, now);
         {
             let epoch = s.front.epoch();
             let FrontState {
@@ -335,6 +352,7 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
                 corr,
                 in_flight,
                 in_flight_epoch,
+                in_flight_ms,
                 kv_frame,
                 front,
                 ..
@@ -346,6 +364,8 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
                 corr,
                 in_flight,
                 in_flight_epoch,
+                in_flight_ms,
+                now,
                 epoch,
                 frame: kv_frame,
             };
@@ -354,11 +374,10 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
         flush_records(s);
 
         // 3. Metrics on a wall-clock cadence.
-        if s.metrics_out >= 0 && now.saturating_sub(s.last_metrics_ms) >= METRICS_EVERY_MS {
+        if now.saturating_sub(s.last_metrics_ms) >= METRICS_EVERY_MS {
             s.last_metrics_ms = now;
             telemetry::emit_counters(
                 sys,
-                s.metrics_out,
                 &[
                     s.front.m_activated,
                     s.front.m_refused,

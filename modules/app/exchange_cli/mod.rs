@@ -121,6 +121,9 @@ struct CliState {
     /// records (`input[items_at..items_end]`) with the request-body credit
     /// the provider has granted for them.
     framed: u8,
+    /// Where the items after the inline one begin: a re-issued request
+    /// sends them all again.
+    items_from: u16,
     items_at: u16,
     items_end: u16,
     req_credit: u32,
@@ -247,6 +250,7 @@ pub extern "C" fn module_new(
         s.bodies = 0;
         s.regrant = 0;
         s.framed = 0;
+        s.items_from = 0;
         s.items_at = 0;
         s.items_end = 0;
         s.req_credit = 0;
@@ -517,16 +521,15 @@ fn stage_request(s: &mut CliState, body_len: usize) {
             stage_line(s, http::status::BAD_REQUEST, msg.len());
             return;
         };
-        s.items_at = next as u16;
+        s.items_from = next as u16;
         s.items_end = body_len as u16;
         let more = if next < body_len { ex::flag::MORE } else { 0 };
         (at, len, more)
     } else {
-        s.items_at = 0;
+        s.items_from = 0;
         s.items_end = 0;
         (0, body_len, 0)
     };
-    s.req_credit = 0;
     let head = ex::RequestHead {
         id: s.id,
         flags,
@@ -716,6 +719,12 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
             && (sys.channel_write)(s.request_out, s.req.as_ptr(), s.req_len as usize) > 0
         {
             s.phase = 2;
+            // The provider starts this exchange afresh, the first time and
+            // at a re-issue alike: no item of it was read, no credit is
+            // granted yet, and none is owed back.
+            s.items_at = s.items_from;
+            s.req_credit = 0;
+            s.regrant = 0;
         }
         // A framed request's next item, as the provider's credit admits it.
         while s.phase == 2 && s.items_at < s.items_end && s.down == 0 {

@@ -38,6 +38,7 @@ pub mod sql_exec;
 pub use sql_exec::relational;
 
 use relational::{LogicalType, Value};
+use sql_exec::sql_core::float_text;
 
 /// `SSLRequest`'s magic protocol version (1234 << 16 | 5679).
 pub const SSL_REQUEST_CODE: i32 = 80_877_103;
@@ -605,8 +606,8 @@ pub fn render_value(ty: LogicalType, v: Value<'_>, out: &mut [u8]) -> Option<usi
         Value::SmallInt(x) => itoa(i64::from(x), out),
         Value::Int(x) => itoa(i64::from(x), out),
         Value::BigInt(x) => itoa(x, out),
-        Value::Float(x) => render_f64(f64::from(x), out),
-        Value::Double(x) => render_f64(x, out),
+        Value::Float(x) => render_float(f64::from(x), float_text::f32_text(x, out), out),
+        Value::Double(x) => render_float(x, float_text::f64_text(x, out), out),
         Value::Text(b) => {
             if out.len() < b.len() {
                 return None;
@@ -700,46 +701,18 @@ fn render_decimal(unscaled: i128, scale: u8, out: &mut [u8]) -> Option<usize> {
     Some(at)
 }
 
-/// Render a float. Deliberately plain: integral values print without a
-/// point, others get a fixed six fractional digits. Not
-/// shortest-round-trip — that needs a correct dtoa, and an approximate
-/// one would print a value the client could not read back exactly.
-fn render_f64(x: f64, out: &mut [u8]) -> Option<usize> {
+/// A float as the shortest decimal that reads back as it: `text` is
+/// `None` for the values no decimal names.
+fn render_float(x: f64, text: Option<usize>, out: &mut [u8]) -> Option<usize> {
     if x.is_nan() {
-        return write_str(b"NaN", out);
+        write_str(b"NaN", out)
+    } else if x == f64::INFINITY {
+        write_str(b"Infinity", out)
+    } else if x == f64::NEG_INFINITY {
+        write_str(b"-Infinity", out)
+    } else {
+        text
     }
-    if x == f64::INFINITY {
-        return write_str(b"Infinity", out);
-    }
-    if x == f64::NEG_INFINITY {
-        return write_str(b"-Infinity", out);
-    }
-    let neg = x < 0.0;
-    let a = if neg { -x } else { x };
-    let int_part = a as u64;
-    let mut frac = a - int_part as f64;
-    let mut at = 0usize;
-    if neg {
-        *out.get_mut(0)? = b'-';
-        at = 1;
-    }
-    at += itoa(int_part as i64, out.get_mut(at..)?)?;
-    if frac == 0.0 {
-        return Some(at);
-    }
-    *out.get_mut(at)? = b'.';
-    at += 1;
-    for _ in 0..6 {
-        frac *= 10.0;
-        let d = frac as u64;
-        *out.get_mut(at)? = b'0' + (d % 10) as u8;
-        at += 1;
-        frac -= d as f64;
-        if frac == 0.0 {
-            break;
-        }
-    }
-    Some(at)
 }
 
 fn write_str(s: &[u8], out: &mut [u8]) -> Option<usize> {
@@ -830,6 +803,9 @@ pub fn sqlstate(code: u8) -> &'static [u8] {
         x::ERR_BUSY => b"53300",
         // Statement watchdog fired: query canceled by the server.
         x::ERR_TIMEOUT => b"57014",
+        // Transaction rollback: class 40.
+        x::ERR_SERIALIZATION => b"40001",
+        x::ERR_OUTCOME_UNKNOWN => b"40003",
         // Internal / data-corrupted: class XX.
         x::ERR_CORRUPT => b"XX001",
         x::ERR_STORE => b"58030",
@@ -865,6 +841,8 @@ pub fn error_message(code: u8) -> &'static [u8] {
         x::ERR_DUPLICATE_KEY => b"duplicate key value violates primary key",
         x::ERR_CORRUPT => b"stored object could not be decoded",
         x::ERR_TIMEOUT => b"statement timed out waiting for storage",
+        x::ERR_SERIALIZATION => b"could not serialize access due to a concurrent transaction",
+        x::ERR_OUTCOME_UNKNOWN => b"the write was not confirmed and may have been applied",
         _ => b"internal error",
     }
 }

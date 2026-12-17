@@ -17,8 +17,7 @@
 //!   code + body back into RESP wire format.
 //!
 //! What stays in the anchor: per-slot session state (protocol version
-//! negotiated via HELLO, MULTI queueing, PUBSUB count, AUTH flag,
-//! SELECT db_index) and the NET_CMD_* TCP state machine. Those are
+//! negotiated via HELLO, PUBSUB count, AUTH flag, SELECT db_index) and the NET_CMD_* TCP state machine. Those are
 //! genuinely stateful per connection; the codec is stateless.
 
 #[path = "types.rs"]
@@ -60,7 +59,7 @@ pub const TS_BUCKET_MS: u64 = 3_600_000;
 /// FNV-1a 64. MUST stay byte-identical to `kv_store::fnv1a64` and
 /// `partition_map::fnv1a64` (same duplication discipline, same
 /// reason: this contract file must not depend on a provider file).
-fn fnv1a64(bytes: &[u8]) -> u64 {
+pub fn fnv1a64(bytes: &[u8]) -> u64 {
     let mut h: u64 = 0xcbf29ce484222325;
     for &b in bytes {
         h ^= b as u64;
@@ -546,6 +545,11 @@ pub fn build_op_body(recv: &[u8], cmd: &[u8], argv: &Argv, body: &mut [u8]) -> B
         if argv.count < 2 {
             return Built::BadArgs(b"ERR wrong number of arguments for 'exists'");
         }
+        // The op counts one key; a caller with several sends one op for
+        // each and adds the counts up.
+        if argv.count > 2 {
+            return Built::BadArgs(b"ERR EXISTS takes one key here");
+        }
         let mut at = 0;
         if !put_key(body, &mut at, argv.arg(recv, 1)) {
             return Built::BadArgs(b"ERR key too long");
@@ -687,11 +691,15 @@ pub fn build_op_body(recv: &[u8], cmd: &[u8], argv: &Argv, body: &mut [u8]) -> B
                 if n <= 0 {
                     return Built::BadArgs(b"ERR invalid expire time in 'set' command");
                 }
-                expiry_ms = if is_seconds {
-                    (n as u64) * 1000
+                let ms = if is_seconds {
+                    n.checked_mul(1000)
                 } else {
-                    n as u64
+                    Some(n)
                 };
+                let Some(ms) = ms else {
+                    return Built::BadArgs(b"ERR invalid expire time in 'set' command");
+                };
+                expiry_ms = ms as u64;
                 i += 2;
             } else {
                 return Built::BadArgs(b"ERR syntax error");
@@ -891,9 +899,10 @@ pub fn build_op_body(recv: &[u8], cmd: &[u8], argv: &Argv, body: &mut [u8]) -> B
                 }
                 i += 2;
             } else if eq_ascii_ci(opt, b"MATCH") && (i as usize) + 1 < argv.count as usize {
+                // Applied to the page as it is answered (`scan_pattern`).
                 i += 2;
             } else {
-                i += 1;
+                return Built::BadArgs(b"ERR syntax error");
             }
         }
         let mut at = 0;
@@ -908,6 +917,10 @@ pub fn build_op_body(recv: &[u8], cmd: &[u8], argv: &Argv, body: &mut [u8]) -> B
     }
 
     if eq_ascii_ci(cmd, b"KEYS") {
+        if argv.count != 2 {
+            return Built::BadArgs(b"ERR wrong number of arguments for 'keys'");
+        }
+        // The first page: the caller asks on from the cursor it answers.
         let mut at = 0;
         if !put_u64(body, &mut at, 0) || !put_u16(body, &mut at, u16::MAX) {
             return Built::BadArgs(b"ERR keys body too large");
@@ -930,7 +943,169 @@ pub fn build_op_body(recv: &[u8], cmd: &[u8], argv: &Argv, body: &mut [u8]) -> B
     Built::Unknown
 }
 
+/// The pattern a `SCAN … MATCH` or `KEYS` filters its keys by; `None` for
+/// any other command, and for a SCAN that gives none.
+pub fn scan_pattern<'a>(recv: &'a [u8], cmd: &[u8], argv: &Argv) -> Option<&'a [u8]> {
+    if eq_ascii_ci(cmd, b"KEYS") {
+        return Some(argv.arg(recv, 1));
+    }
+    if !eq_ascii_ci(cmd, b"SCAN") {
+        return None;
+    }
+    // Options come in pairs after the cursor; the last MATCH holds.
+    let mut pattern = None;
+    let mut i = 2usize;
+    while i + 1 < argv.count as usize {
+        if eq_ascii_ci(argv.arg(recv, i), b"MATCH") {
+            pattern = Some(argv.arg(recv, i + 1));
+        }
+        i += 2;
+    }
+    pattern
+}
+
+/// The eight little-endian bytes of `body` at `at`, as a `u64`.
+fn rd_u64(body: &[u8], at: usize) -> Option<u64> {
+    let mut b = [0u8; 8];
+    b.copy_from_slice(body.get(at..at + 8)?);
+    Some(u64::from_le_bytes(b))
+}
+
+/// Append to `out` the keys of a `KV_RESULT_SCAN_CURSOR` body that `keep`
+/// takes, each a RESP bulk string: the body's cursor and how many were
+/// appended. `None`: the body is malformed, or `out` has no room for one.
+pub fn filter_scan(
+    body: &[u8],
+    keep: impl Fn(&[u8]) -> bool,
+    out: &mut [u8],
+    out_len: &mut usize,
+) -> Option<(u64, usize)> {
+    let cursor = rd_u64(body, 0)?;
+    let count = u16::from_le_bytes([*body.get(8)?, *body.get(9)?]);
+    let mut at = 10usize;
+    let mut kept = 0usize;
+    for _ in 0..count {
+        let l = body.get(at..at + 4)?;
+        let len = u32::from_le_bytes([l[0], l[1], l[2], l[3]]) as usize;
+        at += 4;
+        let key = body.get(at..at + len)?;
+        at += len;
+        if keep(key) {
+            if !enc_bulk(out, out_len, key) {
+                return None;
+            }
+            kept += 1;
+        }
+    }
+    Some((cursor, kept))
+}
+
+/// Whether an unauthenticated connection of a password-protected server
+/// may run `cmd`: the commands that authenticate it, or end it.
+pub fn allowed_unauthenticated(cmd: &[u8]) -> bool {
+    eq_ascii_ci(cmd, b"AUTH")
+        || eq_ascii_ci(cmd, b"HELLO")
+        || eq_ascii_ci(cmd, b"QUIT")
+        || eq_ascii_ci(cmd, b"RESET")
+}
+
 // ── Reply formatter ───────────────────────────────────────────────────
+
+/// What a command's reply means where the store's answer alone does not
+/// say: the same `KV_RESULT_OK` with no body is a stored write, an empty
+/// value read, or no previous value.
+#[repr(u8)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ReplyShape {
+    /// As [`encode_kv_reply`] renders it.
+    Plain = 0,
+    /// A value read (GET): always a bulk string, an empty one included.
+    Value = 1,
+    /// The value a write found (GETSET, SET … GET), replaced or not, nil
+    /// when there was none: the store answers `[present:u8][value…]`.
+    Previous = 2,
+    /// Whether the write happened (SETNX): 1 or 0.
+    Written = 3,
+}
+
+impl ReplyShape {
+    /// The shape of the reply to `cmd`.
+    pub fn of(recv: &[u8], cmd: &[u8], argv: &Argv) -> Self {
+        if eq_ascii_ci(cmd, b"GET") {
+            return Self::Value;
+        }
+        if eq_ascii_ci(cmd, b"GETSET") {
+            return Self::Previous;
+        }
+        if eq_ascii_ci(cmd, b"SETNX") {
+            return Self::Written;
+        }
+        if eq_ascii_ci(cmd, b"SET") {
+            let mut i = 3usize;
+            while i < argv.count as usize {
+                let opt = argv.arg(recv, i);
+                if eq_ascii_ci(opt, b"GET") {
+                    return Self::Previous;
+                }
+                // EX / PX take a number.
+                let pair = eq_ascii_ci(opt, b"EX") || eq_ascii_ci(opt, b"PX");
+                i += if pair { 2 } else { 1 };
+            }
+        }
+        Self::Plain
+    }
+
+    pub fn from_u8(v: u8) -> Self {
+        if v == Self::Value as u8 {
+            Self::Value
+        } else if v == Self::Previous as u8 {
+            Self::Previous
+        } else if v == Self::Written as u8 {
+            Self::Written
+        } else {
+            Self::Plain
+        }
+    }
+}
+
+/// The reply to a command of shape `shape`.
+pub fn encode_reply_as(
+    shape: ReplyShape,
+    send_buf: &mut [u8],
+    send_len: &mut usize,
+    result: u8,
+    body: &[u8],
+) {
+    if result == KV_RESULT_OK {
+        if shape == ReplyShape::Value {
+            let _ = enc_bulk(send_buf, send_len, body);
+            return;
+        }
+        if shape == ReplyShape::Previous {
+            let _ = match body.split_first() {
+                Some((1, value)) => enc_bulk(send_buf, send_len, value),
+                _ => enc_null_bulk(send_buf, send_len),
+            };
+            return;
+        }
+        if shape == ReplyShape::Written {
+            let _ = enc_integer(send_buf, send_len, 1);
+            return;
+        }
+    }
+    if result == KV_RESULT_CAS_FAILED && shape == ReplyShape::Written {
+        let _ = enc_integer(send_buf, send_len, 0);
+        return;
+    }
+    // SET … NX GET over a key that exists: the value that stopped it.
+    if result == KV_RESULT_CAS_FAILED && shape == ReplyShape::Previous {
+        if let Some((1, value)) = body.split_first() {
+            let _ = enc_bulk(send_buf, send_len, value);
+            return;
+        }
+    }
+    encode_kv_reply(send_buf, send_len, result, body);
+}
 
 /// Translate a `KV_RESULT_*` code + body into RESP wire format,
 /// appending to the caller-provided send buffer.

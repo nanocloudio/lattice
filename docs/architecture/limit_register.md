@@ -55,15 +55,14 @@ row fails.
 | In-memory keys per store | Capacity | `MAX_KEYS` | modules/common/kv_store.rs | 1024 | Rejects a new key; updates to existing keys remain possible. This bounds both raw-memory mode and each replicated memory-state worker. |
 | Document id key | Semantic | `MAX_DOCUMENT_ID_KEY` | modules/common/models.rs | 1024 | A policy: MongoDB's historical index-key limit; Kubernetes' longest object id (namespace + name) is about a third of it. A longer id is refused before a key is built. |
 | In-memory physical-key slot | Shape | `MAX_KEY_LEN` | modules/common/kv_store.rs | 2584 | Derived: the 12-byte identity, a keyspace, and the longest model key (a document index entry at `MAX_DOCUMENT_ID_KEY`, worst-case escaped); a contract test holds it to the derivation. A longer composed key is rejected; what one replicated write carries is the consensus entry's bound. |
+| Command key | Shape | `MAX_COMMAND_KEY` | modules/common/kv_store.rs | — | Derived: `MAX_KEY_LEN` less the 12-byte identity. A longer key is absent to every read and refused `KV_RESULT_TOO_LARGE` by every write, on either store. |
+| Undo log per op | Capacity | `UNDO_BYTES` | modules/common/kv_store.rs | — | `512 * 1024` bytes of before-images the memory store keeps so a refused op leaves nothing; an op that writes over more is refused whole (`KV_RESULT_TOO_LARGE`). |
 | In-memory value bytes | Shape | `MAX_VALUE_LEN` | modules/common/kv_store.rs | 4096 | Rejects the operation. |
 | State-worker scratch | Capacity | `SCRATCH_BUF_SIZE` | modules/app/kv_state_worker/mod.rs | 8192 | A command frame whose payload is longer is discarded whole (never half-read) and counted; an over-budget memory snapshot export is refused, the WAL remaining authoritative. |
-| App-snapshot body | Shape | `SNAPSHOT_BODY_MAX` | modules/app/kv_state_worker/mod.rs | — | Derived as 8164 bytes (`SCRATCH_BUF_SIZE - APP_SNAPSHOT_HDR`); Clustor streams the body to its snapshot in 4 KiB chunks with no body cap of its own, so this is the bound. A memory store's whole-state snapshot is one body within it; a span copy streams as a run of bodies, each within it, so a span of any size moves. |
 | Worker answer body | Shape | `RESULT_BODY_MAX` | modules/app/kv_state_worker/mod.rs | — | The smaller of `APPLIED_BODY_MAX` and `KV_RESPONSE_BODY_MAX` (8132 bytes): the store answers into exactly what reaches the caller, so no answer is built that would go unsent; a byte-bound page (`KV_OP_RANGE_SCAN`) comes back short of its `limit` instead. |
 | Applied-answer room | Shape | `APPLIED_BODY_MAX` | modules/app/kv_state_worker/mod.rs | — | Derived as `SCRATCH_BUF_SIZE` less the `MSG_KV_APPLIED` envelope (8151 bytes): the room an answer has leaving the worker. |
 | KV response body | Shape | `KV_RESPONSE_BODY_MAX` | modules/common/wire.rs | — | Derived as `FRAME_PAYLOAD_MAX` less the response head and fence tail (8132 bytes): one `MSG_KV_RESPONSE` frame's body. A caller reading KV responses into `ENVELOPE_HDR + FRAME_PAYLOAD_MAX` takes every answer whole. |
-| Span request bound | Shape | `SPAN_BOUND_MAX` | modules/app/kv_state_worker/mod.rs | 256 | The longest start or end key a span request carries; a longer one is not served, and the requesting driver's settle timeout ends that move. |
 | Parked watch session frame | Shape | `WATCH_PARK_MAX` | modules/app/etcd_edge_anchor/mod.rs | 128 | The largest session frame the etcd anchor holds back while a registry's output is still in transit to it (an `EXPORT_BEGIN`); a larger one is handled at once, and the handoff's cursor check refuses it if output is missing. |
-| Snapshot chunk | Pacing | `SNAPSHOT_CHUNK_MAX` | modules/app/kv_state_worker/mod.rs | 4096 | Streams another chunk; does not cap total disk-state size. |
 | Disk provider user key | Shape | `MAX_USER_KEY` | modules/common/disk_store.rs | 2584 | Equal to `kv_store::MAX_KEY_LEN` (a contract test holds them together). |
 | Encoded disk key | Shape | `MAX_ENCODED_KEY` | modules/common/disk_store.rs | — | Derived: `internal_key::encoded_max_len(MAX_USER_KEY)`. Rejects keys whose escaped/on-disk representation cannot fit. |
 | Disk value record | Shape | `MAX_VALUE_LEN` | modules/common/disk_store.rs | — | Derived as 4150 bytes to include metadata around the 4096-byte public value. |
@@ -78,6 +77,9 @@ row fails.
 | Version-scan entry shrink | Shape | `VERSIONS_TRANSCODE_SLACK` | modules/common/kv_store.rs | 6 | The least a reply entry is smaller than its raw record; the engine sizes each store request by it, so a record the store hands over always fits the page (an overflow record is stashed against the held ordinal, so the cursor never runs ahead of the caller). |
 | Held command frame | Shape | `HELD_FRAME_MAX` | modules/app/kv_state_worker/mod.rs | 1024 | A pausable command larger than this is not held (counted): it gets no answer, the caller's timeout answers it, and a re-issue of the same scan fails the same way. Only `KV_OP_SCAN_VERSIONS` pauses; its frame fits while its two keys total at most 958 bytes. |
 | Command-log answer room | Shape | `CLOG_OUT_MAX` | modules/app/kv_state_worker/mod.rs | 65536 | The largest answer room an op is applied with (a store-provider call's); a logged op replays with the room it first had, capped here. |
+| Held answers | Capacity | `REPLY_STASH_BYTES` | modules/app/kv_state_worker/mod.rs | — | Derived as 3 × `SCRATCH_BUF_SIZE` (24 KiB): answers waiting for the batch's log sync, or for room on `responses`. A batch takes no further command once less than one `SCRATCH_BUF_SIZE` is left; the commands wait on their channel. |
+| Events of one command | Shape | `EVENTS_OF_ONE_COMMAND` | modules/app/kv_state_worker/mod.rs | — | Derived as 2 × `JOURNAL_BYTES`: the most the events one command journals can take once framed. |
+| Held change events | Capacity | `EVENTS_OUT_BYTES` | modules/app/kv_state_worker/mod.rs | — | Derived as `EVENTS_OF_ONE_COMMAND + JOURNAL_BYTES`: change events waiting for the log sync or for room on `mutations_out`. While less than one command's worth is free, no command that could journal is taken; an event is never dropped. |
 | Imported host-log record | Shape | `IMPORT_RECORD_MAX` | modules/app/kv_state_worker/mod.rs | 3149824 | One record of a fluxor host `store.log` being imported (`kv_state_worker_store`): the largest object (3 MiB) and its key. A larger record stops the import and quarantines the store rather than skip it. |
 | Held single-store write answers | Format bound | `LOCAL_ANSWERS` | modules/common/store_provider.rs | 1024 | The most single-store write answers (and request identities) the provider can index: each is a record made from the worker's heap as a caller's write waits on its log record, kept under `(caller, request bytes)` until collected, until that caller's next different write is taken, or for `IDLE_STEPS` steps unasked. The heap, not this figure, is the working ceiling: spent, a new write is not taken (`IN_PROGRESS`, taken when asked again once one goes) — another caller's answer is never dropped — and a new caller's identity replaces the least recently asked (an identity let go costs one hash on its next ask). |
 | Store read slots | Format bound | `SLOTS` | modules/common/store_provider.rs | 4096 | The most `GET`-opened read slots the provider can index (a slot's index is what the provider answers, below `SUB_BAND`). Each slot is made from the worker's heap as a read opens and reused once closed; spent heap refuses the open `NO_MEMORY`. |
@@ -118,6 +120,15 @@ row fails.
 | Open run descriptors | Capacity | `SLOTS` | modules/common/fd_cache.rs | 5 | Evicts the least-recently-used descriptor; data remains on disk. This can dominate cold-read latency. |
 | Filesystem store path | Shape | `PATH_MAX` | modules/common/fs_run_storage.rs | 145 | Bounds the internally encoded store/run path: a named store directory (`DIR_MAX`), `/`, and an 8.3 name. |
 | Named store directory | Shape | `DIR_MAX` | modules/common/fs_run_storage.rs | 128 | A worker's `store_dir`; a longer one refuses construction. |
+| Data-file write descriptors | Capacity | `DATA_SLOTS` | modules/common/fs_run_storage.rs | 2 | Runs and manifests written at once (a flush beside a paused merge); a third would take a slot whose file is fenced. |
+| Write descriptors | Capacity | `WRITE_SLOTS` | modules/common/fs_run_storage.rs | — | Derived: `DATA_SLOTS` and one for the command log. |
+| Command-log segments | Capacity | `SEGMENTS` | modules/common/command_log.rs | 64 | Segments held until a published flush covers them. With all held a write waits for a flush, which the log has been asking for since `FLUSH_SEGMENTS`. |
+| Command-log flush request | Pacing | `FLUSH_SEGMENTS` | modules/common/command_log.rs | 4 | Segments held before the log asks the store to flush, bounding what a restart replays. |
+| Command-log segment | Pacing | `SEGMENT_BYTES` | modules/common/command_log.rs | — | Typed `u64`, `16 << 20`: a segment past it is closed at the next record. |
+| Command-log op body | Shape | `BODY_MAX` | modules/common/command_log.rs | 65536 | The largest body a channel frame carries; a longer op is refused. |
+| Command-log payload | Shape | `PAYLOAD_MAX` | modules/common/command_log.rs | — | Derived: a record's fixed fields and `BODY_MAX`. |
+| Command-log record | Shape | `STAGED_MAX` | modules/common/command_log.rs | — | Derived: a record head and `PAYLOAD_MAX`. |
+| Command-log spare | Shape | `SPARE_BYTES` | modules/common/command_log.rs | — | Derived: a segment header and `STAGED_MAX`, the bytes the next segment holds before a record may need them. A device without room for it refuses writes (`KV_RESULT_QUOTA`) and serves reads. |
 | Replica command | Shape | `MAX_COMMAND_BYTES` | modules/common/replica_facade.rs | 4096 | Declared, not enforced: the replicated command bound that applies is `wire::CONSENSUS_PROPOSAL_BODY_MAX` (2040), inside Clustor's 2048-byte WAL entry. |
 | Replica response | Shape | `MAX_RESPONSE_BYTES` | modules/common/replica_facade.rs | 4096 | Declared, not enforced: the KV response bound that applies is `wire::KV_RESPONSE_BODY_MAX`. |
 | Replica watch event | Shape | `MAX_WATCH_EVENT_BYTES` | modules/common/replica_facade.rs | 4096 | Declared, not enforced: the watch event bound that applies is `WATCH_EVENT_MAX`. |
@@ -147,33 +158,47 @@ filesystem capacity and the finite memtable/run pipeline.
 | Commands waiting for a worker | Capacity | `KV_STASH_SLOTS` | modules/app/kv_request_router/mod.rs | 4 | A command the worker's channel has no room for waits, in order; while any waits no new pass of requests is taken, so backpressure reaches the anchors. Past it (a later ingress in the same pass, or a held request's replay) the op is refused `KV_RESULT_QUOTA` (busy), never dropped silently. |
 | Working notices per renewal | Capacity | `TOLD_PER_NOTICE` | modules/app/kv_request_router/mod.rs | 32 | In-graph callers (SQL and data surface, on `compute_out`) told `MSG_KV_PENDING` when a worker reports `MSG_KV_WORKING`: more than wait on one store at once in any composition, each executor having one exchange in flight. Every direct op on that partition is renewed in the router regardless; a caller past the 32nd hears nothing from that notice, so its own wedge timer may answer it before the store does. A notice the channel has no room for is skipped the same way; the next (one a second while the store works) carries it. |
 | Waiting command frame | Shape | `KV_STASH_FRAME` | modules/app/kv_request_router/mod.rs | — | Derived: the largest command the router builds and a partition tag. |
-| Linearizable-read slots | Semantic | `LIN_READ_SLOTS` | modules/app/kv_request_router/mod.rs | 32 | Full (or with the fence write backpressured), a linearizable read is served from the snapshot path unfenced: the requested guarantee is silently weakened, so strict linearizability holds only while fewer than 32 fenced reads are in flight. |
-| Linearizable-read response bytes | Shape | `LIN_READ_BUF` | modules/app/kv_request_router/mod.rs | 300 | A fenced GET whose command exceeds 300 bytes (a key over about 270 bytes) is served unfenced from the snapshot path. |
+| Linearizable-read slots | Semantic | `LIN_READ_SLOTS` | modules/app/kv_request_router/mod.rs | 32 | Full, a further linearizable read stays on its ingress until a slot frees (a held one, in its connection's hold slot); it is never served unfenced. |
+| Fenced command bytes | Shape | `LIN_READ_BUF` | modules/app/kv_request_router/mod.rs | — | Derived: the largest command the router takes and its partition tag, so every read the router serves can be fenced. |
 | Held session-order requests | Capacity | `HOLD_SLOTS` | modules/app/kv_request_router/mod.rs | 48 | Requests parked behind their connection's in-flight fence or path change, replayed in order. Full (or a request over `HOLD_BUF`, 1088 bytes), the request is answered `KV_RESULT_LIN_BOUND` (the protocol's unavailability error), never reordered. |
-| Cross-partition intent helps | Capacity | `HELP_SLOTS` | modules/app/kv_request_router/mod.rs | 8 | Helps that move a reader past a cross-partition transaction intent left by a dead coordinator. Full, a help is not started; the blocked reader's retry may start it once one frees. |
+| Intent helps | Capacity | `HELP_SLOTS` | modules/app/kv_request_router/mod.rs | 8 | Helps that move a reader past a transaction intent left by a dead coordinator. Full, the one waiting longest is given up for the new one; with none waiting the new one is not started. Either starts again at the blocked reader's retry. |
 | Read-release payload | Shape | `READ_RELEASE_PAYLOAD_MAX` | modules/app/kv_request_router/mod.rs | 64 | The largest payload taken on `read_release_in` (a read grant, an internal reject or a write ack, all under 20 bytes); a longer envelope is discarded whole and counted. |
 | Gateway response frame | Shape | `GATEWAY_RESPONSE_FRAME` | modules/app/kv_request_router/mod.rs | 256 | The largest envelope on `gateway_reject_in`, the gateway's own response frame; every reject it sends is taken whole. |
-| Intent-help key | Shape | `HELP_KEY_MAX` | modules/app/kv_request_router/mod.rs | 64 | A blocking key longer than this is not helped; its intent resolves through its coordinator or a same-partition reader. |
+| Intent-help key | Shape | `HELP_KEY_MAX` | modules/app/kv_request_router/mod.rs | 256 | A blocking key longer than this is not helped; its intent resolves through its coordinator. |
 | Encoded range-map parameter | Shape | `RANGE_MAP_PARAM_MAX` | modules/app/kv_request_router/mod.rs | 2048 | The decoded `range_map` init param (4096 hex characters); a larger one refuses module construction. Runtime map updates are bounded by `MAP_UPDATE_DRAIN_BUF` and dropped whole (counted) past it. |
 | Tracked ranges for router metrics | Observability | `MAX_TRACKED_RANGES` | modules/app/kv_request_router/mod.rs | 8 | Additional ranges still route but lose per-range telemetry. The same eight slots (partition id modulo 8) hold each partition's applied index for the read fence, which is sound while partition ids stay below 8, as `partition_demux` enforces. |
 | Hot-key telemetry slots | Observability | `HOT_KEY_SLOTS` | modules/app/kv_request_router/mod.rs | 4 | Evicts/aggregates observations; requests are unaffected. |
 | Lifecycle ranges per operation | Shape | `MAX_LIFECYCLE_RANGES` | modules/common/range_lifecycle.rs | 2 | Bounds split/merge lifecycle payloads; a change over more ranges is not representable as one operation. |
 | Nodes in a relocation survey | Topology | `MAX_NODES` | modules/common/placement.rs | 32 | Distinct leaseholder nodes beyond the table are left out of the load tally; an untallied node cannot be recommended as busiest or quietest. |
 | Rebalancer range-map parameter | Shape | `RANGE_MAP_PARAM_MAX` | modules/app/rebalancer/mod.rs | 2048 | Rejects an oversized encoded map. |
-| Elastic-split span bound | Shape | `KEY_MAX` | modules/app/elastic_split_driver/mod.rs | 256 | Rejects a longer span boundary key. |
-| Elastic-split cutover map | Shape | `MAP_MAX` | modules/app/elastic_split_driver/mod.rs | 2048 | Rejects an oversized encoded cutover map. |
-| Courier frame | Shape | `FRAME_MAX` | modules/app/span_courier/mod.rs | 8192 | A larger envelope cannot cross; the stream drops whole and the downstream install aborts on the gap (fail closed, counted). |
-| Courier pre-dial pending bytes | Capacity | `PEND_BUF` | modules/app/span_courier/mod.rs | 16384 | Overflow before the dial completes drops the pending stream whole; the install aborts on the gap. |
-| Courier reassembly buffer | Capacity | `RASM_BUF` | modules/app/span_courier/mod.rs | — | Derived as `2 * FRAME_MAX` (16384). Overflow drops the inbound stream whole; the install aborts on the gap. |
+| Ranges per rebalancer survey | Topology | `RB_MAX_RANGES` | modules/app/rebalancer/mod.rs | 16 | Ranges past it are neither counted nor advised on. |
+| Committed map for a move | Shape | `MAP_FRAME_MAX` | modules/common/range_move.rs | 2048 | An encoded map above it is not taken. The map and the move's record are also committed in one command (`COMMAND_MAX`), so a split that would grow the map past about 1,900 bytes is refused before it starts. |
+| Move command | Shape | `COMMAND_MAX` | modules/common/range_move.rs | 1990 | One consensus command less its heads. A copied page is cut to it; a record above it goes in parts. |
+| Records per copied page | Pacing | `PAGE_RECORDS_MAX` | modules/common/span_move.rs | — | Typed `u16`, 64. The next page starts after the last record carried. |
+| Records dropped per command | Pacing | `DROP_MAX` | modules/common/span_move.rs | — | Typed `u16`, 32. The answer says more remain and the command is sent again. |
+| Spans a partition gave up or is taking | Topology | `GATE_ENTRIES_MAX` | modules/common/span_move.rs | 32 | Adjoining spans join. A move that would need one more is refused and the source keeps serving. |
+| Span bound | Shape | `BOUND_MAX` | modules/common/span_move.rs | 256 | The map's own bound (`MAX_KEY_BOUND_LEN`); a longer one is refused. |
+| Parts of one command | Shape | `PARTS_MAX` | modules/common/span_wire.rs | — | Typed `u8`, 8. Holds the largest record the store takes; a command of more parts is refused. |
+| Part of one command | Shape | `PART_BYTES_MAX` | modules/common/span_wire.rs | 1900 | A command past one consensus command is cut into `KV_OP_PART`s of this many bytes. |
+| Command sent in parts | Shape | `PART_OP_MAX` | modules/common/span_wire.rs | — | Derived: a page of one record of the longest key and value; a longer one is refused. |
+| Moved record key | Shape | `KEY_MAX` | modules/common/span_wire.rs | 2584 | The store's own bound (`MAX_KEY_LEN`), identity included. |
+| Moved record value | Shape | `VALUE_MAX` | modules/common/span_wire.rs | 4096 | The store's own bound (`MAX_VALUE_LEN`). |
+| Copied page | Shape | `PAGE_MAX` | modules/common/range_move.rs | — | Derived: `COMMAND_MAX` less the page's own head; the next page starts after it. |
+| Gate record | Shape | `GATE_TABLE_MAX` | modules/common/span_move.rs | 2048 | The stored form of the spans above; a gate that would outgrow it is refused and the source keeps serving. |
 | Dial authority | Shape | `AUTHORITY_MAX` | modules/common/authority.rs | 64 | A longer `host[:port]` refuses construction of the connector; a name is never truncated into a different name. |
+| Unresolved transactions per partition | Capacity | `TXN_FLOORS_MAX` | modules/common/kv_store.rs | 64 | Transactions with staged writes on one partition at once. A prepare past it stages nothing and is answered `KV_RESULT_QUOTA`; the coordinator asks again until its decision deadline. |
 | Transaction participants | Topology | `MAX_PARTICIPANTS` | modules/common/txn.rs | 8 | Rejects a wider transaction. |
-| Coordinator participants | Topology | `PARTICIPANTS` | modules/app/txn_coordinator/mod.rs | 2 | Participants the coordinator declares, or splits a submitted transaction into. The decision machine takes `MAX_PARTICIPANTS`, but the router's two `MAX_PARTITION_PORTS` are all a graph can address, and a third would name a partition with no port. A submitted `KV_OP_TXN` with more rows than this (or index entries beside its rows) reports `TXN_SUBMIT_ERROR` and stages nothing: declined, never mis-split. |
+| Coordinator participants | Topology | `PARTICIPANTS` | modules/app/txn_coordinator/mod.rs | 2 | Participants the coordinator declares, or splits a submitted transaction into. The decision machine takes `MAX_PARTICIPANTS`, but the router's two `MAX_PARTITION_PORTS` are all a graph can address, and a third would name a partition with no port. A submitted `KV_OP_TXN` with more rows than this (or index entries beside its rows) reports `TXN_SUBMIT_UNSUPPORTED` and stages nothing: declined, never mis-split. |
 | Transaction operand | Shape | `OPERAND_MAX` | modules/app/txn_coordinator/mod.rs | 64 | Rejects an oversized coordinator operand. |
+| Keys a transaction record names | Shape | `TXN_KEYS_MAX` | modules/common/txn.rs | 512 | Bytes of them, each with a 2-byte length: all the keys the transaction stages, or the record names none and only its own coordinator can finish it. The coordinator's two `OPERAND_MAX` keys always fit. |
+| Finished records awaiting deletion | Capacity | `SETTLE_MAX` | modules/app/txn_coordinator/mod.rs | 8 | With no room the next is left to the sweep, which deletes it once it is past its lifetime. |
+| Transaction sweep page | Shape | `PAGE_MAX` | modules/common/txn_sweep.rs | 8192 | The longest answer a store gives, so a page always fits. |
+| Transaction sweep page records | Pacing | `PAGE_RECORDS` | modules/common/txn_sweep.rs | — | Typed `u16`, 4. The walk goes on with the next page; it makes one request at a time. |
 | Timestamp-allocation holds | Capacity | `HOLD_CAPACITY` | modules/app/timestamp_allocator/mod.rs | 32 | Requests held while an advance commits, in order; full, a request is refused `REJECT_QUEUE_FULL`. |
 
 `TxnLimits::DEFAULT` in `modules/common/txn.rs` holds the transaction policy as
 fields rather than constants: 1024 keys, 1 MiB total bytes, 128 read spans, 8
-participants, 30 s lifetime, 1 s heartbeat, 4096 intents per range, 8 retries,
+participants, `TXN_LIFETIME_MS` lifetime, 1 s heartbeat, 4096 intents per range, 8 retries,
 and 4 priority pushes. It is what `bounds_check` applies, which the contract
 tests exercise; no module applies it on a running graph, where the bounds that
 hold are `MAX_PARTICIPANTS` (the record's own) and `PARTICIPANTS`.
@@ -186,7 +211,7 @@ hold are `MAX_PARTICIPANTS` (the record's own) and `PARTICIPANTS`.
 | Watch key | Shape | `WATCH_KEY_MAX` | modules/common/watch_hub.rs | 256 | Every profile: a 256-byte key is watched whole, held, exported and replayed uncut (`contract_key_profiles`). Rejects a watch whose key and range end together exceed it (`KeyTooLarge`); the etcd anchor refuses before it, at `WATCH_SPAN_MAX`. Narrower than the 2584-byte store key. |
 | Replay plan key | Shape | `PLAN_KEY_MAX` | modules/common/watch_replay.rs | 256 | A backfill plan's key and range end each: `WATCH_KEY_MAX` (`contract_key_profiles` holds them equal). A plan carrying a longer one fails to parse, and the fanout counts it unserviceable (`replays_unserviceable`) without serving any span. |
 | Replay scan body | Shape | `SCAN_BODY_MAX` | modules/common/watch_replay.rs | — | Derived: a `KV_OP_SCAN_VERSIONS` body over a plan's span at `PLAN_KEY_MAX` (the single-key end one byte longer), with its revisions, cursor and limit. |
-| Leases | Capacity | `MAX_LEASES` | modules/app/lease_manager/mod.rs | 256 | One lease per session, held at its session slot; a session at the bound is refused by the session layer, and a second grant on a session that holds one is answered GONE (the etcd anchor's allocation failure). |
+| Leases | Capacity | `MAX_LEASES` | modules/app/lease_manager/mod.rs | 256 | One lease per session, held at its session slot; a session at the bound is refused by the session layer, and a second grant on a session that holds one is answered GONE (the etcd anchor answers ResourceExhausted). |
 | Sessionless leases | Capacity | `SESSIONLESS_LEASES` | modules/app/lease_manager/mod.rs | 256 | Client-supplied leases granted without a session, kept apart from the session slots; a grant with every one taken is answered GONE, never dropped. |
 | Lease table | Capacity | `LEASE_TABLE` | modules/app/lease_manager/mod.rs | — | Derived: `MAX_LEASES + SESSIONLESS_LEASES` (512), every lease the manager holds; its expiry queue is the same size, one deadline per lease, so it never fills. |
 | TTL scheduling queue | Capacity | `QUEUE_CAP` | modules/app/ttl_scheduler/mod.rs | 1024 | Full, the queue keeps the soonest deadlines: the one expiring last is given up and counted (`overflowed`). A given-up KV deadline is owed a memory-store table sweep, run when the earliest and again when the latest given-up deadline passes, so each such record is reclaimed by then; reads never see an expired record either way, and the disk store reclaims through compaction. Lease deadlines here mirror `lease_manager`'s, which expires the lease itself. |
@@ -206,11 +231,15 @@ hold are `MAX_PARTICIPANTS` (the record's own) and `PARTICIPANTS`.
 | Retention claims | Capacity | `MAX_RETENTION_CLAIMS` | modules/common/db_ops.rs | 64 | A floor computation (`effective_floor`) given more claims refuses whole (`TooManyClaims`) and the floor does not advance. |
 | Backup ranges | Topology | `MAX_BACKUP_RANGES` | modules/common/db_ops.rs | — | Derived as `range_lifecycle::MAX_RANGES` (64), so one manifest names every range of a map. |
 | Successor cursors | Capacity | `MAX_SUCCESSOR_CURSORS` | modules/common/db_ops.rs | 2 | Rejects another concurrent successor scan. |
-| Backup key | Shape | `KEY_MAX` | modules/app/backup_coordinator/mod.rs | 128 | Bounds the coordinator's own manifest and artifact keys. Backed-up keys are held up to 512 bytes; a longer one faults the backup (`range page corrupt`). |
-| Backup page buffer | Capacity | `PAGE_BUF` | modules/app/backup_coordinator/mod.rs | 3584 | One artifact page: `KV_OP_RESTORE` records (key, value and metadata), as many as fit; the next record starts the next page, and one record larger than a page faults the backup (`record larger than a page`). A restore sends a page as one `KV_OP_RESTORE` (its 18-byte head and the page fit one request body). |
+| Backup key | Shape | `KEY_MAX` | modules/app/backup_coordinator/mod.rs | 128 | Bounds the coordinator's own manifest and artifact keys. |
+| Backup artifact | Shape | `ARTIFACT_MAX` | modules/common/backup_stream.rs | 1900 | The snapshot's records are cut into artifacts of this many bytes, within a record or not, so one PUT of an artifact fits a consensus command. |
+| Restore command | Shape | `COMMAND_MAX` | modules/common/backup_stream.rs | 1990 | One consensus command less its heads. A record that does not fit one goes in parts (`KV_OP_PART`). |
+| Backed-up key | Shape | `USER_KEY_MAX` | modules/common/backup_stream.rs | — | Derived: the store's longest key less its identity, so every key is carried. |
+| Backed-up record | Shape | `RECORD_MAX` | modules/common/backup_stream.rs | — | Derived: the longest key and value the store holds, with their restore meta. |
+| Backup stream buffer | Shape | `STREAM_MAX` | modules/common/backup_stream.rs | — | Derived: one artifact and one record; the next page is read once they are taken. |
 | Unacknowledged CDC batches | Capacity | `UNACKED_CAP` | modules/common/cdc_feed.rs | 16 | The in-flight window of publish exchanges; backpressures the feed until the sink answers 200. |
 | CDC publish request record | Shape | `PUBLISH_RECORD_MAX` | modules/common/cdc_feed.rs | — | The request HEAD, the ordering key and the worst-case envelope; fits one exchange record, so an event is never split. |
-| CDC key | Shape | `KEY_MAX` | modules/common/cdc_feed.rs | 256 | An event whose key exceeds it cannot be published (its sink message key does not fit); the feed re-reads that page and stalls at the event rather than skip it. |
+| CDC key | Shape | `KEY_MAX` | modules/common/cdc_feed.rs | 256 | An event whose key exceeds it cannot be published (its sink message key does not fit); the feed goes WEDGED at the event rather than skip it. |
 | CDC wire key | Shape | `CDC_MAX_KEY_LEN` | modules/common/cdc_wire.rs | 2584 | Any key the store holds; encoder/decoder reject rather than truncate. |
 | Chunk | Shape | `CHUNK_MAX` | modules/common/kv_chunks.rs | 1970 | Derived (a contract test holds it): the largest payload one replicated `KV_OP_PUT_CHUNK` carries — the 2040-byte proposal body less the entry tag, the 35-byte command head and the op's hash and length. Nothing that travels is larger. |
 | Large values per request | Shape | `MAX_LARGE_PER_REQUEST` | modules/common/kv_large.rs | 64 | A TXN with more large values is refused before any chunk is sent; one document insert batch is at most `doc_exec::MAX_INSERT_DOCS` (64). |
@@ -239,12 +268,15 @@ hold are `MAX_PARTICIPANTS` (the record's own) and `PARTICIPANTS`.
 | Native client requests | Capacity | `MAX_INFLIGHT` | modules/app/lattice_data_client/mod.rs | 128 | A request past it is answered `KV_RESULT_QUOTA` locally, never sent. |
 | Redis connections | Capacity | `MAX_CONNS` | modules/app/redis_edge_anchor/mod.rs | 64 | Drops/refuses excess accepts. |
 | Redis subscriptions per connection | Capacity | `MAX_SUBS` | modules/app/redis_edge_anchor/mod.rs | 16 | The subscription count the worker-less local acknowledgement reports (a graph with no pub/sub worker), saturating; no subscription is refused. |
-| Redis reply depth per connection | Capacity | `RO_DEPTH` | modules/app/redis_edge_anchor/mod.rs | 256 | Replies in flight in one connection's reorder ring. The command loop forwards a whole receive burst before any reply drains, so the ring holds the pipeline, not just its out-of-order tail: a 4 KiB receive buffer is about 128 minimal commands, and 256 matches the router's `MAX_INFLIGHT`. A client pipelining deeper is closed (fail closed), never buffered without bound or answered out of order. |
-| Redis PUBLISH fan-outs awaiting counts | Semantic | `PUB_PENDING` | modules/app/redis_edge_anchor/mod.rs | 16 | PUBLISHes whose receiver counts the anchor is still summing across the pub/sub workers. Full, the message is still delivered (it was already written to the workers) but the publisher is answered `:0` rather than its receiver count, so it is never left hanging; a PUBLISH no worker took is answered `-BUSY pubsub worker backpressured`. |
+| Redis reply depth per connection | Capacity | `RO_DEPTH` | modules/app/redis_edge_anchor/mod.rs | 256 | Replies owed in one connection's reorder ring. With no room for another (entries, or `RO_ARENA` bytes for the replies owed) the commands behind wait in `recv_buf`, unrun, until replies leave; a client whose pipeline then overruns `RECV_BUF_SIZE` is answered `-ERR receive buffer full` after the replies before it, and closed. |
+| Redis gathered answers | Capacity | `GATHERS` | modules/app/redis_edge_anchor/mod.rs | 16 | Commands at once whose answer adds up several exchanges' counts: a PUBLISH (each pub/sub worker's receivers) and an EXISTS of several keys. With every one taken the command is refused before anything is sent: `-BUSY too many commands in flight, retry`. |
+| Redis scans at once | Capacity | `SCAN_JOBS` | modules/app/redis_edge_anchor/mod.rs | 4 | `KEYS` and `SCAN … MATCH` commands in flight; one more answers `-BUSY too many scans in flight, retry`. |
+| Redis match pattern | Shape | `PATTERN_MAX` | modules/app/redis_edge_anchor/mod.rs | 256 | A longer `KEYS`/`MATCH` pattern answers `-ERR pattern too long`. |
+| Redis pub/sub control frame | Shape | `CTRL_MAX` | modules/app/redis_edge_anchor/mod.rs | — | Derived from `MAX_ARGS` names at their bound, so every SUBSCRIBE the parser admits fits; a longer name is refused before it. |
 | Redis large-value expansions at once | Capacity | `RLG_SESSIONS` | modules/app/redis_edge_anchor/mod.rs | 4 | Answers holding a large value expanded through the large-value layer together (GET, MGET, GETSET). One that finds every session busy is parked in arrival order in `PARK_BYTES` (32 KiB) and takes the next free session; with the park full it answers `-BUSY large values backlogged, retry`. It also sizes the reorder arena (`RO_ARENA`). |
 | Memcached stream connections | Capacity | `MAX_CONNS` | modules/app/memcached_stream_anchor/mod.rs | 64 | Drops/refuses excess accepts. |
-| Memcached stream requests | Capacity | `MAX_INFLIGHT` | modules/app/memcached_stream_anchor/mod.rs | 256 | Answers `SERVER_ERROR backpressure`. |
-| Memcached datagram requests | Capacity | `MAX_INFLIGHT` | modules/app/memcached_datagram_anchor/mod.rs | 512 | The request datagram is dropped unanswered; the client's retransmit is the retry. |
+| Memcached stream requests | Capacity | `MAX_INFLIGHT` | modules/app/memcached_stream_anchor/mod.rs | 256 | Keys of `get`s in flight over every connection. With none free the next key waits in its connection's `recv_buf`. |
+| Memcached datagram requests | Capacity | `MAX_INFLIGHT` | modules/app/memcached_datagram_anchor/mod.rs | 512 | With every entry taken the oldest request is given up for the new one: its client timed out long before the others, and its late answer is dropped. |
 | Memcached datagram reply slots | Capacity | `TX_SLOTS` | modules/app/memcached_datagram_anchor/mod.rs | 4 | Replies whose datagrams the provider channel could not take at once, parked and sent on in order over the next steps. With every slot parked, the rest of a reply is dropped (counted `reply_dropped`); the client times out and asks again (memcached UDP retransmits nothing). |
 | Memcached datagram large reads | Capacity | `LG_SESSIONS` | modules/app/memcached_datagram_anchor/mod.rs | 4 | GETs answered by a manifest, their chunks fetched at once. A GET that finds every one busy answers `SERVER_ERROR too many large reads in flight`; asked again, it reads whole. |
 | Memcached datagram read stall | Pacing | `LG_STALL_MS` | modules/app/memcached_datagram_anchor/mod.rs | — | Typed `u64`, 5 s. A large read with no answer in this long is abandoned unanswered: its client has long since timed out and asked again. |
@@ -253,12 +285,16 @@ hold are `MAX_PARTICIPANTS` (the record's own) and `PARTICIPANTS`.
 | Memcached datagram set body | Shape | `PUT_BODY_MAX` | modules/app/memcached_datagram_anchor/mod.rs | — | Derived as `RECV_BUF + 16`: the PUT built from one request datagram. A `set` value past one data chunk (`kv_chunks::DATA_MAX`) answers `SERVER_ERROR object too large for cache`: a request is one datagram, the chunk upload is TCP's. |
 | Memcached UDP datagram | Shape | `UDP_DATAGRAM_MAX` | modules/common/memcached_codec.rs | 1400 | memcached's `UDP_MAX_PAYLOAD_SIZE`, frame header included: a reply is cut into datagrams of at most this, numbered `seq 0..total` under the request's id. |
 | Memcached UDP datagram data | Shape | `UDP_DATA_MAX` | modules/common/memcached_codec.rs | — | Derived as `UDP_DATAGRAM_MAX - UDP_FRAME_HEADER`: reply bytes per datagram. |
-| Memcached command tokens | Shape | `MAX_TOKENS` | modules/common/memcached_codec.rs | 32 | Rejects a command with more tokens. |
+| Memcached command tokens | Shape | `MAX_TOKENS` | modules/common/memcached_codec.rs | 8 | Tokens a command line is cut into; every command but `get`/`gets`, whose keys are walked one at a time without a bound on their number, has fewer. The tokens past it are not read. |
+| Memcached key | Shape | `MEMCACHED_KEY_MAX` | modules/common/memcached_codec.rs | 250 | memcached's own bound; a longer key answers `CLIENT_ERROR bad command line format`. |
+| Memcached relative exptime | Semantic | `EXPTIME_RELATIVE_MAX` | modules/common/memcached_codec.rs | — | Typed `i64`, 30 days in seconds, memcached's own rule: an `exptime` up to it counts from now, a larger one is a Unix time. |
 | etcd connections | Capacity | `MAX_CONNS` | modules/app/etcd_edge_anchor/mod.rs | 64 | Drops/refuses excess accepts. |
-| etcd streams per connection | Capacity | `MAX_STREAMS_PER_CONN` | modules/app/etcd_edge_anchor/mod.rs | 8 | Advertised as `SETTINGS_MAX_CONCURRENT_STREAMS`; a client opening one more is sent GOAWAY (PROTOCOL_ERROR) and closed. |
+| etcd streams per connection | Capacity | `MAX_STREAMS_PER_CONN` | modules/app/etcd_edge_anchor/mod.rs | 8 | Advertised as `SETTINGS_MAX_CONCURRENT_STREAMS`; one more is refused alone (RST_STREAM, REFUSED_STREAM: the client may retry it), the connection carries on. |
 | etcd stream body | Shape | `STREAM_BODY_MAX` | modules/app/etcd_edge_anchor/mod.rs | — | Derived as `kv_large::VALUE_MAX + 512`: a Put of a value at the point protocols' bound under a 256-byte key. A larger request is refused as etcd refuses one ("request is too large"); the connection stays up. |
 | etcd watches per stream | Capacity | `WATCHES_PER_STREAM` | modules/app/etcd_edge_anchor/mod.rs | 8 | Refuses another watch on the stream (created and canceled at once). |
-| ended leases awaiting key deletion | Capacity | `LEASE_END_QUEUE` | modules/app/etcd_edge_anchor/mod.rs | 32 | Leaves further `MSG_LEASE_REVOKE`s queued on the channel until a deletion completes. |
+| etcd watch sessions | Capacity | `WATCH_SESSIONS` | modules/app/etcd_edge_anchor/mod.rs | 64 | Watches the anchor fronts over every connection. One more is created and canceled at once, "etcdserver: too many requests". |
+| etcd lease sessions | Capacity | `LEASE_SESSIONS` | modules/app/etcd_edge_anchor/mod.rs | 128 | Leases the anchor fronts. A LeaseGrant past it answers ResourceExhausted, "etcdserver: too many requests". |
+| ended leases awaiting key deletion | Capacity | `LEASE_END_QUEUE` | modules/app/etcd_edge_anchor/mod.rs | 32 | Leases whose keys are being deleted, all at once, each retried until the deletion lands. Full, a LeaseRevoke is refused (ResourceExhausted) and further expiries (`MSG_LEASE_REVOKE`) wait on their channel. |
 | etcd alarms held at once | Capacity | `ALARMS_MAX` | modules/app/etcd_edge_anchor/mod.rs | 4 | A further ACTIVATE is answered but not held. |
 | etcd response message | Capacity | `RESP_OUT_MAX` | modules/app/etcd_edge_anchor/mod.rs | 16000 | One encoded gRPC response in one DATA frame; the store's answer (at most 8 KiB) always fits. |
 | etcd auth tokens held | Capacity | `TOKENS_MAX` | modules/app/etcd_edge_anchor/mod.rs | 64 | A new token replaces the one nearest to lapsing. |
@@ -279,20 +315,32 @@ hold are `MAX_PARTICIPANTS` (the record's own) and `PARTICIPANTS`.
 | etcd watch event value | Shape | `WATCH_VALUE_MAX` | modules/app/etcd_edge_anchor/mod.rs | — | Derived: a large value (and the value it replaced) fetched for a watch event, two of them and a key fitting one encoded response; a larger one cancels the watch with the reason, never a clipped value. |
 | Point-protocol value | Shape | `VALUE_MAX` | modules/common/kv_large.rs | 8192 | The largest value the redis, memcached and etcd edges (and the KV front) write and read back whole — the store keeps any value as chunks, so this is the point protocols' object policy, one bound for every edge. A larger write is refused before any chunk is sent (`ERR value too large`, `SERVER_ERROR object too large for cache`, etcd 3 "request is too large"); a larger stored value read through an edge is answered too large, never cut. |
 | Redis reply rendering | Shape | `RENDER_MAX` | modules/app/redis_edge_anchor/mod.rs | — | Derived as twice the larger of `wire::KV_RESPONSE_BODY_MAX` and `RLG_OUT`, plus 64: RESP framing at most doubles a length-prefixed element, so a store answer at its bound (a page of keys, an expanded large value) renders whole, never cut mid-array. |
-| Redis inline headroom | Shape | `INLINE_ROOM` | modules/app/redis_edge_anchor/mod.rs | 1024 | Room a reply streamed in pieces leaves in `send_buf` for an inline reply written before the ring takes it. |
 | etcd watch event values together | Shape | `WATCH_VALUES_MAX` | modules/app/etcd_edge_anchor/mod.rs | — | Derived as `RESP_OUT_MAX - STORE_KEY_MAX - 512`: an event's value and the value it replaced together, with a key, in one encoded response; an event past it cancels its watch with the reason, never a clipped value. |
 | etcd net send | Pacing | `NET_CHUNK` | modules/app/etcd_edge_anchor/mod.rs | 4096 | Bytes one NET send carries: a frame the net channel can always take whole; a longer response goes out over several sends. |
-| Memcached net send | Pacing | `NET_CHUNK` | modules/app/memcached_stream_anchor/mod.rs | 4096 | As the etcd anchor's: a longer reply goes out over several sends. |
-| Memcached large-value sessions | Capacity | `LG_SESSIONS` | modules/app/memcached_stream_anchor/mod.rs | 4 | Writes carried as chunks and reads expanded from them at once. A large write that finds every one busy (or its connection already in one) answers `SERVER_ERROR busy, retry`; a large read waits, held in its connection's order, for the next to free. |
-| Memcached session body | Shape | `LG_BODY` | modules/app/memcached_stream_anchor/mod.rs | — | Derived as `SCRATCH_BUF_SIZE - 64`: the storage command's op body a session carries. |
+| Memcached large-value sessions | Capacity | `LG_SESSIONS` | modules/app/memcached_stream_anchor/mod.rs | 4 | Large values read back at once. An answer that finds every session busy is parked and takes the next; with the park full it answers `SERVER_ERROR large values backlogged, retry`. |
+| Memcached op body | Shape | `BODY_MAX` | modules/app/memcached_stream_anchor/mod.rs | — | Derived from `MEMCACHED_KEY_MAX` and `kv_large::VALUE_MAX`: a storage command at both bounds. |
 | Memcached session answer | Shape | `LG_OUT` | modules/app/memcached_stream_anchor/mod.rs | — | Derived as `kv_large::VALUE_MAX + 256`: one expanded value at the bound. |
+| Memcached reply rendering | Shape | `RENDER_MAX` | modules/app/memcached_stream_anchor/mod.rs | — | Derived as `LG_OUT + MEMCACHED_KEY_MAX + GET_ANSWER_OVERHEAD`: the longest `VALUE` block and its `END`. |
+| Memcached pipeline depth | Capacity | `RING_DEPTH` | modules/app/memcached_stream_anchor/mod.rs | 64 | Commands one connection has in flight, one per key of a `get`. With no room the commands behind wait in `recv_buf`, unrun; a storage command's place is kept in order. |
+| Memcached reply stall | Pacing | `STALL_LIMIT` | modules/app/memcached_stream_anchor/mod.rs | — | Typed `u16`, 8,192 steps a connection's next reply may be awaited; past it the reply was lost and the connection is closed. |
 | Memcached session stall | Pacing | `LG_STALL_MS` | modules/app/memcached_stream_anchor/mod.rs | — | Typed `u64`, 30 s. A session with no answer in this long is abandoned; its command answers `SERVER_ERROR`. |
-| Memcached held answers | Capacity | `HOLD_BYTES` | modules/app/memcached_stream_anchor/mod.rs | 16384 | Answers a connection holds, in order, behind a command in a large-value session (or for room in `send_buf`). A connection whose answers outgrow it is closed: it could no longer be answered in order. |
-| Memcached held key | Shape | `KEY_HELD_MAX` | modules/app/memcached_stream_anchor/mod.rs | 250 | memcached's own key bound: what a held answer or a session keeps of a key. |
-| Memcached pipelined GET batches | Capacity | `GET_BATCHES` | modules/app/memcached_stream_anchor/mod.rs | 32 | `get`/`gets` batches one connection has in flight at once, each ending in its own `END`; a connection pipelining more is closed. |
 | Replicated write deadline | Pacing | `CONSENSUS_TIMEOUT_MS` | modules/app/kv_request_router/mod.rs | — | Typed `u64`, 12 s. A replicated write with no answer from the gateway in this long is answered `KV_RESULT_OUTCOME_UNKNOWN` (it may still commit). Past clustor's longest answer — the no-leader hold, 8 s — so the caller hears clustor's "not appended" when it is. |
+| Read-fence deadline | Pacing | `FENCE_TIMEOUT_MS` | modules/app/kv_request_router/mod.rs | — | Typed `u64`, 6.5 s. A linearizable read whose fence has no grant in this long is answered `KV_RESULT_LIN_BOUND` (ask again) and frees its slot. |
+| Stuck data peer | Pacing | `PEER_STUCK_MS` | modules/app/lattice_data_anchor/mod.rs | — | Typed `u64`, 1 s. Router replies wait on their channel for a peer to make room for its next response; past this the peer is closed, so the others are served. |
+| Transaction request deadline | Pacing | `ATTEMPT_TIMEOUT_MS` | modules/app/txn_coordinator/mod.rs | — | Typed `u64`, 15 s, past the router's longest deadline. A record or resolve unanswered this long is sent again; an unanswered prepare aborts its transaction. |
+| Transaction decision deadline | Pacing | `DECISION_TIMEOUT_MS` | modules/app/txn_coordinator/mod.rs | — | Typed `u64`, 30 s. A transaction with no decision in this long aborts through its record; one whose decision is being written is never turned. |
+| Transaction timestamp lease | Pacing | `LEASE_SIZE` | modules/app/txn_coordinator/mod.rs | — | Typed `u32`, 1024. Timestamps asked of `timestamp_allocator` at once; a transaction takes one, and the rest of a lease is dropped when the next comes. |
+| Timestamp lease low water | Pacing | `LEASE_LOW` | modules/app/txn_coordinator/mod.rs | — | Typed `u64`, 64. The next lease is asked for with fewer timestamps left. |
+| Timestamp lease retry | Pacing | `LEASE_RETRY_MS` | modules/app/txn_coordinator/mod.rs | — | Typed `u64`, 1 s between requests that went unanswered or were refused. |
+| Transaction timestamp wait | Pacing | `LEASE_WAIT_MS` | modules/app/txn_coordinator/mod.rs | — | Typed `u64`, 5 s. A submitted transaction with no timestamp by then is refused (`TXN_SUBMIT_REFUSED`), having staged nothing; a declared one goes on waiting. |
+| Timestamp-advance resend | Pacing | `ADVANCE_RESEND_MS` | modules/app/timestamp_allocator/mod.rs | — | Typed `u64`, 2 s. An advance uncommitted this long is proposed again, the same record; committing twice changes nothing. |
+| Transaction lifetime | Pacing | `TXN_LIFETIME_MS` | modules/common/txn.rs | — | Typed `u64`, 60 s of the committed clock from opening the record. Undecided past it, anyone may have the transaction aborted through its home range's log; a commit ordered first stands, one ordered after is refused. Longer than the coordinator's own deadlines. |
+| Transaction sweep | Pacing | `SWEEP_EVERY_MS` | modules/app/txn_coordinator/mod.rs | — | Typed `u64`, 10 s between passes over the transaction records, and from boot to the first. What a dead coordinator left is finished in the first pass after its `TXN_LIFETIME_MS`. |
+| Transaction sweep, more to do | Pacing | `SWEEP_AGAIN_MS` | modules/app/txn_coordinator/mod.rs | — | Typed `u64`, 1 s to the next pass after one that deleted records, which may have stepped over others. |
+| Intent-help patience | Pacing | `HELP_PATIENCE_MS` | modules/app/kv_request_router/mod.rs | — | Typed `u64`, 2 s. How long a help leaves an undecided transaction before asking its home for an abort. It only paces the asking: the home decides. |
 | Retention hold name | Shape | `RETAIN_NAME_MAX` | modules/common/types.rs | 64 | A longer `KV_OP_RETAIN` name is refused `KV_RESULT_INTERNAL`, nothing held. |
 | Retention holds swept per op | Capacity | `RETAIN_SWEEP` | modules/common/kv_store.rs | 4 | Lapsed hold records one `KV_OP_RETAIN` removes as it applies (a lapsed hold already holds nothing). |
+| Lease keys revoked per op | Pacing | `REVOKE_KEYS_MAX` | modules/common/kv_store.rs | — | Typed `u64`, 240: the keys one `KV_OP_LEASE_REVOKE` deletes, so its writes fit the disk memtable; the answer says more remain and the proposer asks again. |
 | Backup retention hold life | Pacing | `HOLD_TTL_MS` | modules/app/backup_coordinator/mod.rs | — | Typed `u64`, 60 s. The backup's hold lives this long on the store's clock unless renewed (every `HOLD_RENEW_MS`, a third of it, between pages): a coordinator that dies stops holding the store's history within it. |
 | etcd watch key + range | Shape | `WATCH_KEY_MAX` | modules/app/etcd_edge_anchor/mod.rs | 256 | Mirrors `watch_hub::WATCH_KEY_MAX` (`contract_key_profiles` holds them equal); the anchor admits `WATCH_SPAN_MAX`, which it caps. |
 | etcd watch span admitted | Shape | `WATCH_SPAN_MAX` | modules/app/etcd_edge_anchor/mod.rs | — | Derived: the smaller of `WATCH_KEY_MAX` and what the session's ingress hold (`session_anchor::HOLD_BYTES`, 320) takes behind its 3-byte envelope header and the 47-byte define head (270) — so 256 bytes of key and `range_end` together, the whole `WATCH_KEY_MAX`. A watch's define is forwarded the moment its session attaches and waits in that hold, so a longer span is refused (created and canceled), never watched cut and never answered created for a define the hold would drop. |
@@ -318,6 +366,7 @@ hold are `MAX_PARTICIPANTS` (the record's own) and `PARTICIPANTS`.
 | Time-series downsample buckets | Shape | `MAX_DS_BUCKETS` | modules/app/model_edge_anchor/mod.rs | 64 | Rejects a larger result request. |
 | Graph vertex id | Shape | `MAX_VERTEX_ID` | modules/app/model_edge_anchor/mod.rs | 32 | Rejects a longer vertex id (`ERR vertex id length`). |
 | Graph path hops | Shape | `MAX_PATH_HOPS` | modules/app/model_edge_anchor/mod.rs | — | Typed `u8`, value 16. Rejects a `GRAPH.PATH` asking for a deeper search (`ERR maxhops exceeds bound`). |
+| Hash value, list element | Shape | `MAX_ELEMENT` | modules/app/model_edge_anchor/mod.rs | 512 | Rejects a longer one when it is written; reads return any that was taken. |
 | Metrics connections | Capacity | `MAX_CONNS` | modules/app/prometheus_edge_anchor/mod.rs | 8 | Drops/refuses excess accepts. |
 | Metrics series per query | Capacity | `MAX_SERIES_Q` | modules/app/prometheus_edge_anchor/mod.rs | 32 | Refuses the query whole (`too many series`, HTTP 422) rather than answer from a truncated series set. |
 | Metrics query grid steps | Shape | `MAX_STEPS_Q` | modules/app/prometheus_edge_anchor/mod.rs | 128 | Rejects the query (`query grid too large`). |
@@ -357,6 +406,7 @@ application that swaps one for the other meets the same refusals.
 | KV front reply | Shape | `REPLY_MAX` | modules/common/kv_front_core.rs | 8192 | `redis_client`'s reply buffer: a longer reply is answered 502, never cut. |
 | KV front operation body | Shape | `OP_BODY_MAX` | modules/common/kv_front_core.rs | — | Derived: `COMMAND_MAX` and the operation's fixed fields; a body that would not fit is the connector's `ERR` refusal (400). |
 | KV front reply render | Shape | `REPLY_RENDER_MAX` | modules/common/kv_front_core.rs | — | Derived: twice `REPLY_MAX` and slack, room for any store answer framed as RESP before it is judged against `REPLY_MAX`. |
+| KV front matching keys | Capacity | `KEYS_MAX` | modules/common/kv_front_core.rs | — | Derived as `REPLY_RENDER_MAX - 64`: the keys a `KEYS` or `SCAN … MATCH` keeps, framed. Past it the command answers 400 `ERR the keys do not fit one reply: use SCAN with MATCH`, never a cut list. |
 | KV front target | Shape | `TARGET_MAX` | modules/app/kv_front/mod.rs | 64 | A longer target is refused 413; any non-empty one 400. |
 | KV front requests held | Capacity | `SLOTS` | modules/app/kv_front/mod.rs | 4 | As the SQL front's: four collected or queued besides the one being performed; full, request records are left unread, or a request opening while one is still collecting is answered 503. |
 | KV front marked request | Shape | `WORK_MAX` | modules/app/kv_front/mod.rs | — | Derived: `kv_large::mark_room(OP_BODY_MAX)`, the request as it goes out marked or rewritten, and each chunk exchange. |
@@ -418,9 +468,11 @@ application that swaps one for the other meets the same refusals.
 | Row bytes | Shape | `MAX_ROW_BYTES` | modules/common/relational.rs | 4096 | Rejects a larger row. |
 | Foreign-key probes | Shape | `MAX_FK_PROBES` | modules/common/relational.rs | 2 | A write needing more referential probes is refused (`OutOfBounds`). |
 | Sort rows | Capacity | `MAX_SORT_ROWS` | modules/app/relational_executor/mod.rs | 512 | Returns result-too-large; does not silently truncate. |
-| Table indexes | Shape | `MAX_TABLE_INDEXES` | modules/app/relational_executor/mod.rs | 4 | Rejects another index. |
+| Table indexes | Shape | `MAX_TABLE_INDEXES` | modules/app/relational_executor/mod.rs | 4 | `CREATE INDEX` refuses another one, as a write maintains every index it counts; a write to a table that has more is refused. |
 | Executor queue depth | Capacity | `QUEUE_DEPTH` | modules/app/relational_executor/mod.rs | 4 | Returns busy. |
-| SQL delete/update page | Pacing | `DELETE_PAGE` | modules/app/relational_executor/mod.rs | 32 | Rows a DELETE or UPDATE scans and writes per page, and keys one `KV_OP_DELETE` of a `DROP TABLE` removes: the per-transaction write cap, so a page never holds more rows than one write takes (UPDATE advances its cursor by the whole page, so a larger page would skip the rows past the cap unwritten). The statement goes on from the cursor with the next page; it is never refused for size. |
+| SQL write page | Pacing | `WRITE_PAGE` | modules/app/relational_executor/mod.rs | — | Typed `u16`, value 32. Rows a DELETE, an UPDATE or a DROP reads at a time; they are written in as many transactions as they need. The statement goes on with the next page and is never refused for size. |
+| SQL write page retries | Pacing | `MAX_PAGE_RETRIES` | modules/app/relational_executor/mod.rs | — | Typed `u8`, value 8. How often one statement reads a page again because another writer reached its rows first (past it the statement answers busy, with the rows of earlier pages written), and how often a SELECT starts over because the range map changed under its scan (past it the store's refusal is the answer). |
+| SQL sessions with state | Capacity | `MAX_SESSIONS` | modules/app/relational_executor/mod.rs | 16 | Connection slots of one connector whose `autocommit` setting is held, as many as a connector has; `SET autocommit` on a slot past them is refused. |
 | Aggregate items | Shape | `MAX_AGG_ITEMS` | modules/app/relational_executor/mod.rs | 8 | Rejects a wider aggregate. |
 | Aggregate groups | Capacity | `MAX_GROUPS` | modules/app/relational_executor/mod.rs | 32 | Returns result-too-large. |
 | Model id bytes | Shape | `MAX_MODEL_ID_LEN` | modules/common/models.rs | 48 | Rejects a longer identifier. |
@@ -498,7 +550,6 @@ primitives, not a drop-in database.
 | Principal name bytes | Shape | `PRINCIPAL_NAME_MAX` | modules/common/auth_table.rs | 32 | Rejects a longer name. |
 | Credential bytes | Shape | `CRED_MAX` | modules/common/auth_table.rs | 96 | Rejects a larger credential representation. |
 | Tenant quota buckets | Capacity | `MAX_TENANTS` | modules/common/quota_bucket.rs | 64 | A tenant past it gets no bucket: every request it makes is denied (fail closed), with no disconnect strike. |
-| Metrics rollup counters | Observability | `MAX_COUNTERS` | modules/common/metrics_rollup.rs | 32 | Allocation returns none, so additional protocol/op pairs are untracked; stored data is unaffected. |
 
 These are per module instance. Multi-tenant scale needs sharding/composition;
 raising them blindly increases fixed memory in every instance.
@@ -568,17 +619,14 @@ flight (the worker's `MSG_KV_WORKING`) rather than answered fail-closed.
 
 ## Known gaps
 
-1. A full `LIN_READ_SLOTS` table, an oversized fenced command
-   (`LIN_READ_BUF`) or a backpressured fence write serves a linearizable read
-   unfenced from the snapshot path.
-2. Lifecycle operations and transaction participants address at most the
+1. Lifecycle operations and transaction participants address at most the
    router's two partition ports.
-3. A memory store's snapshot is one 8164-byte body; a larger state relies on
+2. A memory store's snapshot is one 8164-byte body; a larger state relies on
    WAL replay.
-4. Limit discovery, pagination and retry signalling differ per protocol:
+3. Limit discovery, pagination and retry signalling differ per protocol:
    CQL has no paging state, Mongo cursors are four per anchor, and several
    anchors take narrower keys, results or connections than the core.
-5. The metrics surface has no OpenTelemetry (OTLP) ingest and no retention or
+4. The metrics surface has no OpenTelemetry (OTLP) ingest and no retention or
    cardinality controls.
 
 ## Maintenance contract
@@ -630,7 +678,7 @@ checked.
 | Recv Buf Size | Shape | `RECV_BUF_SIZE` | modules/app/etcd_edge_anchor/mod.rs | 20489 | One maximal HTTP/2 frame (16384 + 9) and the next frame's start; a larger frame or an overflow is GOAWAY (PROTOCOL_ERROR) and close. |
 | Recv Buf Size | Shape | `RECV_BUF_SIZE` | modules/app/lattice_data_anchor/mod.rs | — | Per-module frame/scratch buffer; an over-budget frame is refused, never truncated. |
 | Recv Buf Size | Shape | `RECV_BUF_SIZE` | modules/app/lattice_data_client/mod.rs | — | Per-module frame/scratch buffer; an over-budget frame is refused, never truncated. |
-| Recv Buf Size | Shape | `RECV_BUF_SIZE` | modules/app/memcached_stream_anchor/mod.rs | — | Derived as `kv_large::VALUE_MAX + 1024`: a storage command with a value at the bound arrives whole. A storage command declaring a larger value answers `SERVER_ERROR object too large for cache` and its data block is dropped as it arrives (the connection keeps answering); any other request that does not fit answers `SERVER_ERROR overflow` and the connection is closed. |
+| Recv Buf Size | Shape | `RECV_BUF_SIZE` | modules/app/memcached_stream_anchor/mod.rs | — | Derived as `kv_large::VALUE_MAX + 1024`: a storage command with a value at the bound arrives whole. A storage command declaring a larger value answers `SERVER_ERROR object too large for cache` and its data block is dropped as it arrives (the connection keeps answering); any other request that does not fit answers `SERVER_ERROR receive buffer full` and the connection is closed. |
 | Recv Buf Size | Shape | `RECV_BUF_SIZE` | modules/app/redis_edge_anchor/mod.rs | — | Derived as `kv_large::VALUE_MAX + 1024`: a command with a value at the bound arrives whole. A command that does not fit it answers `-ERR receive buffer full` and the connection is closed. |
 | Requirepass Max | Shape | `REQUIREPASS_MAX` | modules/app/redis_edge_anchor/mod.rs | 128 | A longer `requirepass` param refuses the anchor at construction (logged): a truncated secret would admit anyone knowing only its prefix. |
 | Scratch Buf Size | Shape | `SCRATCH_BUF_SIZE` | modules/app/etcd_edge_anchor/mod.rs | — | Per-module frame/scratch buffer; an over-budget frame is refused, never truncated. |
@@ -645,8 +693,8 @@ checked.
 | Registry scratch | Shape | `SCRATCH_BUF_SIZE` | modules/app/watch_registry/mod.rs | 8832 | The registry's envelope buffer: a watch event behind its watch id; an over-budget frame is refused, never truncated. |
 | Send Buf Size | Shape | `SEND_BUF_SIZE` | modules/app/etcd_edge_anchor/mod.rs | 32768 | A response that does not fit is answered gRPC RESOURCE_EXHAUSTED (8), never split. |
 | Send Buf Size | Shape | `SEND_BUF_SIZE` | modules/app/lattice_data_anchor/mod.rs | — | Per-module frame/scratch buffer; an over-budget frame is refused, never truncated. |
-| Send Buf Size | Shape | `SEND_BUF_SIZE` | modules/app/memcached_stream_anchor/mod.rs | — | Derived as `kv_large::VALUE_MAX + 1024`: a `VALUE` reply at the bound, its line and `END`. An answer that does not fit waits in the connection's hold (`HOLD_BYTES`) for the next flush, never cut. |
-| Send Buf Size | Shape | `SEND_BUF_SIZE` | modules/app/redis_edge_anchor/mod.rs | 4096 | A reply waits in the reorder arena until it fits; one longer than it goes out through it in pieces, head first (`INLINE_ROOM` left free each time), never dropped. |
+| Send Buf Size | Shape | `SEND_BUF_SIZE` | modules/app/memcached_stream_anchor/mod.rs | 4096 | Bytes one NET send carries, a frame the net channel can always take whole; a longer reply leaves through it in pieces, in order, never cut. |
+| Send Buf Size | Shape | `SEND_BUF_SIZE` | modules/app/redis_edge_anchor/mod.rs | 4096 | A reply waits in the reorder arena until it fits; one longer than it leaves through it in pieces, head first, never dropped. |
 | Store Id Max | Shape | `STORE_ID_MAX` | modules/common/fs_run_storage.rs | — | Typed `u8`, 9: the highest `store_id` the Linux layout names (`kv1/`…`kv9/`); a higher one refuses construction. |
 | Ts Request Size | Shape | `TS_REQUEST_SIZE` | modules/app/kv_state_worker/mod.rs | — | Commit timestamps one lease asks the allocator for (it may grant fewer), asked when fewer than `TS_LOW_WATER` remain. |
 | Watch Export Max | Shape | `WATCH_EXPORT_MAX` | modules/common/watch_hub.rs | — | Per-module frame/scratch buffer; an over-budget frame is refused, never truncated. |
@@ -665,8 +713,8 @@ checked.
 | Redis pub/sub sessions | Capacity | `PS_MAX` | modules/app/redis_edge_anchor/mod.rs | 64 | Pub/sub sessions the anchor fronts, one per subscribing connection (equal to `MAX_CONNS`); a SUBSCRIBE finding none free answers `-ERR no pub/sub session is free; try again later` and leaves the connection out of subscriber mode, and its next SUBSCRIBE tries again. |
 | Router refusal body | Shape | `REJECT_BODY_MAX` | modules/app/kv_request_router/mod.rs | 4 | Longest body a router refusal carries (the cross-domain redirect's domain id); every other refusal is empty. |
 | Scan Cursor Provider Max | Capacity | `SCAN_CURSOR_PROVIDER_MAX` | modules/common/partition_map.rs | — | Rejects work beyond this count. |
-| Txn Acc Max | Capacity | `TXN_ACC_MAX` | modules/app/relational_executor/mod.rs | 3600 | Rejects work beyond this count. |
-| Txn Body Max | Capacity | `TXN_BODY_MAX` | modules/app/relational_executor/mod.rs | 3800 | Rejects work beyond this count. |
+| SQL transaction body | Shape | `KV_BODY_MAX` | modules/common/kv_txn.rs | 4142 | What one KV request carries: a statement or an open transaction whose writes do not fit is refused when the row that overflows it arrives, and writes nothing. |
+| SQL transaction writes | Shape | `REGION_MAX` | modules/common/kv_txn.rs | — | Derived: `KV_BODY_MAX` less the body's three counts. |
 
 ### Module pacing budgets
 
@@ -693,7 +741,7 @@ checked.
 | Replay Page Limit | Pacing | `REPLAY_PAGE_LIMIT` | modules/app/watch_fanout/mod.rs | — | Bounds work per step; the held remainder is re-driven on the next tick. |
 | Ro Stall Limit | Pacing | `RO_STALL_LIMIT` | modules/app/redis_edge_anchor/mod.rs | — | Steps a connection's reply-reorder head may wait un-ready (a lost reply) before the connection's pending replies are dropped and it is closed (fail closed). |
 | Ttl Resume Budget | Pacing | `TTL_RESUME_BUDGET` | modules/app/kv_state_worker/mod.rs | 32 | Bounds work per step; the held remainder is re-driven on the next tick. |
-| Wedge Budget | Pacing | `WEDGE_BUDGET` | modules/common/cdc_feed.rs | — | Consecutive internal-error answers before the feed goes WEDGED (terminal; distinct from STALLED). |
+| Wedge Budget | Pacing | `WEDGE_BUDGET` | modules/common/cdc_feed.rs | — | 16 failures in a row of the store's reads, or of the checkpoint's writes, 100 ms to 5 s apart, before the feed goes WEDGED (terminal; distinct from STALLED). A refusal that means "not now" is not counted. |
 | Held read range ask | Pacing | `RANGE_ASK_MAX` | modules/common/held_read.rs | — | The most one `RANGE_GET` of a held whole-value read asks for; the read asks again for the rest, in the same step unless the store answers `RETRY` (then on a later one, same handle, same offset). |
 | Held read key | Shape | `KEY_MAX` | modules/common/held_read.rs | 255 | The longest key a held read's `GET` names: `handle::STORAGE_KEY_MAX`. A longer key is refused `INVALID` before anything is asked. |
 
@@ -721,15 +769,14 @@ into two registers.
 MAX_KEYS | modules/common/kv_store.rs | 1024
 MAX_DOCUMENT_ID_KEY | modules/common/models.rs | 1024
 MAX_KEY_LEN | modules/common/kv_store.rs | 2584
+MAX_COMMAND_KEY | modules/common/kv_store.rs | -
+UNDO_BYTES | modules/common/kv_store.rs | 512 * 1024
 MAX_VALUE_LEN | modules/common/kv_store.rs | 4096
 SCRATCH_BUF_SIZE | modules/app/kv_state_worker/mod.rs | 8192
-SNAPSHOT_BODY_MAX | modules/app/kv_state_worker/mod.rs | -
 RESULT_BODY_MAX | modules/app/kv_state_worker/mod.rs | -
 APPLIED_BODY_MAX | modules/app/kv_state_worker/mod.rs | -
 KV_RESPONSE_BODY_MAX | modules/common/wire.rs | -
-SPAN_BOUND_MAX | modules/app/kv_state_worker/mod.rs | 256
 WATCH_PARK_MAX | modules/app/etcd_edge_anchor/mod.rs | 128
-SNAPSHOT_CHUNK_MAX | modules/app/kv_state_worker/mod.rs | 4096
 MAX_USER_KEY | modules/common/disk_store.rs | 2584
 MAX_ENCODED_KEY | modules/common/disk_store.rs | -
 MAX_VALUE_LEN | modules/common/disk_store.rs | -
@@ -744,6 +791,9 @@ SCAN_PAGE_MAX | modules/common/disk_store.rs | 8192
 VERSIONS_TRANSCODE_SLACK | modules/common/kv_store.rs | 6
 HELD_FRAME_MAX | modules/app/kv_state_worker/mod.rs | 1024
 CLOG_OUT_MAX | modules/app/kv_state_worker/mod.rs | 65536
+REPLY_STASH_BYTES | modules/app/kv_state_worker/mod.rs | -
+EVENTS_OF_ONE_COMMAND | modules/app/kv_state_worker/mod.rs | -
+EVENTS_OUT_BYTES | modules/app/kv_state_worker/mod.rs | -
 IMPORT_RECORD_MAX | modules/app/kv_state_worker/mod.rs | 3149824
 LOCAL_ANSWERS | modules/common/store_provider.rs | 1024
 SLOTS | modules/common/store_provider.rs | 4096
@@ -786,6 +836,15 @@ MAX_LISTED_RUNS | modules/common/disk_store.rs | 1024
 SLOTS | modules/common/fd_cache.rs | 5
 PATH_MAX | modules/common/fs_run_storage.rs | 145
 DIR_MAX | modules/common/fs_run_storage.rs | 128
+DATA_SLOTS | modules/common/fs_run_storage.rs | 2
+WRITE_SLOTS | modules/common/fs_run_storage.rs | -
+SEGMENTS | modules/common/command_log.rs | 64
+FLUSH_SEGMENTS | modules/common/command_log.rs | 4
+SEGMENT_BYTES | modules/common/command_log.rs | 16 << 20
+BODY_MAX | modules/common/command_log.rs | 65536
+PAYLOAD_MAX | modules/common/command_log.rs | -
+STAGED_MAX | modules/common/command_log.rs | -
+SPARE_BYTES | modules/common/command_log.rs | -
 MAX_COMMAND_BYTES | modules/common/replica_facade.rs | 4096
 MAX_RESPONSE_BYTES | modules/common/replica_facade.rs | 4096
 MAX_WATCH_EVENT_BYTES | modules/common/replica_facade.rs | 4096
@@ -804,27 +863,41 @@ KV_STASH_SLOTS | modules/app/kv_request_router/mod.rs | 4
 TOLD_PER_NOTICE | modules/app/kv_request_router/mod.rs | 32
 KV_STASH_FRAME | modules/app/kv_request_router/mod.rs | -
 LIN_READ_SLOTS | modules/app/kv_request_router/mod.rs | 32
-LIN_READ_BUF | modules/app/kv_request_router/mod.rs | 300
+LIN_READ_BUF | modules/app/kv_request_router/mod.rs | -
 HOLD_SLOTS | modules/app/kv_request_router/mod.rs | 48
 HELP_SLOTS | modules/app/kv_request_router/mod.rs | 8
 READ_RELEASE_PAYLOAD_MAX | modules/app/kv_request_router/mod.rs | 64
 GATEWAY_RESPONSE_FRAME | modules/app/kv_request_router/mod.rs | 256
-HELP_KEY_MAX | modules/app/kv_request_router/mod.rs | 64
+HELP_KEY_MAX | modules/app/kv_request_router/mod.rs | 256
 RANGE_MAP_PARAM_MAX | modules/app/kv_request_router/mod.rs | 2048
 MAX_TRACKED_RANGES | modules/app/kv_request_router/mod.rs | 8
 HOT_KEY_SLOTS | modules/app/kv_request_router/mod.rs | 4
 MAX_LIFECYCLE_RANGES | modules/common/range_lifecycle.rs | 2
 MAX_NODES | modules/common/placement.rs | 32
 RANGE_MAP_PARAM_MAX | modules/app/rebalancer/mod.rs | 2048
-KEY_MAX | modules/app/elastic_split_driver/mod.rs | 256
-MAP_MAX | modules/app/elastic_split_driver/mod.rs | 2048
-FRAME_MAX | modules/app/span_courier/mod.rs | 8192
-PEND_BUF | modules/app/span_courier/mod.rs | 16384
-RASM_BUF | modules/app/span_courier/mod.rs | -
+RB_MAX_RANGES | modules/app/rebalancer/mod.rs | 16
+MAP_FRAME_MAX | modules/common/range_move.rs | 2048
+COMMAND_MAX | modules/common/range_move.rs | 1990
+PAGE_RECORDS_MAX | modules/common/span_move.rs | 64
+DROP_MAX | modules/common/span_move.rs | 32
+GATE_ENTRIES_MAX | modules/common/span_move.rs | 32
+BOUND_MAX | modules/common/span_move.rs | 256
+PARTS_MAX | modules/common/span_wire.rs | 8
+PART_BYTES_MAX | modules/common/span_wire.rs | 1900
+PART_OP_MAX | modules/common/span_wire.rs | -
+KEY_MAX | modules/common/span_wire.rs | 2584
+VALUE_MAX | modules/common/span_wire.rs | 4096
+PAGE_MAX | modules/common/range_move.rs | -
+GATE_TABLE_MAX | modules/common/span_move.rs | 2048
+TXN_FLOORS_MAX | modules/common/kv_store.rs | 64
 AUTHORITY_MAX | modules/common/authority.rs | 64
 MAX_PARTICIPANTS | modules/common/txn.rs | 8
 PARTICIPANTS | modules/app/txn_coordinator/mod.rs | 2
 OPERAND_MAX | modules/app/txn_coordinator/mod.rs | 64
+TXN_KEYS_MAX | modules/common/txn.rs | 512
+SETTLE_MAX | modules/app/txn_coordinator/mod.rs | 8
+PAGE_MAX | modules/common/txn_sweep.rs | 8192
+PAGE_RECORDS | modules/common/txn_sweep.rs | 4
 HOLD_CAPACITY | modules/app/timestamp_allocator/mod.rs | 32
 MAX_WATCHES | modules/common/watch_hub.rs | 1024 | pi5
 MAX_WATCHES | modules/common/watch_hub.rs | 64 | rp2350
@@ -861,7 +934,11 @@ MAX_RETENTION_CLAIMS | modules/common/db_ops.rs | 64
 MAX_BACKUP_RANGES | modules/common/db_ops.rs | -
 MAX_SUCCESSOR_CURSORS | modules/common/db_ops.rs | 2
 KEY_MAX | modules/app/backup_coordinator/mod.rs | 128
-PAGE_BUF | modules/app/backup_coordinator/mod.rs | 3584
+ARTIFACT_MAX | modules/common/backup_stream.rs | 1900
+COMMAND_MAX | modules/common/backup_stream.rs | 1990
+USER_KEY_MAX | modules/common/backup_stream.rs | -
+RECORD_MAX | modules/common/backup_stream.rs | -
+STREAM_MAX | modules/common/backup_stream.rs | -
 UNACKED_CAP | modules/common/cdc_feed.rs | 16
 PUBLISH_RECORD_MAX | modules/common/cdc_feed.rs | -
 KEY_MAX | modules/common/cdc_feed.rs | 256
@@ -889,16 +966,23 @@ MAX_INFLIGHT | modules/app/lattice_data_client/mod.rs | 128
 MAX_CONNS | modules/app/redis_edge_anchor/mod.rs | 64
 MAX_SUBS | modules/app/redis_edge_anchor/mod.rs | 16
 RO_DEPTH | modules/app/redis_edge_anchor/mod.rs | 256
-PUB_PENDING | modules/app/redis_edge_anchor/mod.rs | 16
+GATHERS | modules/app/redis_edge_anchor/mod.rs | 16
+SCAN_JOBS | modules/app/redis_edge_anchor/mod.rs | 4
+PATTERN_MAX | modules/app/redis_edge_anchor/mod.rs | 256
+CTRL_MAX | modules/app/redis_edge_anchor/mod.rs | -
 RLG_SESSIONS | modules/app/redis_edge_anchor/mod.rs | 4
 MAX_CONNS | modules/app/memcached_stream_anchor/mod.rs | 64
 MAX_INFLIGHT | modules/app/memcached_stream_anchor/mod.rs | 256
 MAX_INFLIGHT | modules/app/memcached_datagram_anchor/mod.rs | 512
-MAX_TOKENS | modules/common/memcached_codec.rs | 32
+MAX_TOKENS | modules/common/memcached_codec.rs | 8
+MEMCACHED_KEY_MAX | modules/common/memcached_codec.rs | 250
+EXPTIME_RELATIVE_MAX | modules/common/memcached_codec.rs | -
 MAX_CONNS | modules/app/etcd_edge_anchor/mod.rs | 64
 MAX_STREAMS_PER_CONN | modules/app/etcd_edge_anchor/mod.rs | 8
 STREAM_BODY_MAX | modules/app/etcd_edge_anchor/mod.rs | -
 WATCHES_PER_STREAM | modules/app/etcd_edge_anchor/mod.rs | 8
+WATCH_SESSIONS | modules/app/etcd_edge_anchor/mod.rs | 64
+LEASE_SESSIONS | modules/app/etcd_edge_anchor/mod.rs | 128
 LEASE_END_QUEUE | modules/app/etcd_edge_anchor/mod.rs | 32
 ALARMS_MAX | modules/app/etcd_edge_anchor/mod.rs | 4
 RESP_OUT_MAX | modules/app/etcd_edge_anchor/mod.rs | 16000
@@ -942,6 +1026,7 @@ MAX_K | modules/app/model_edge_anchor/mod.rs | 16
 MAX_DS_BUCKETS | modules/app/model_edge_anchor/mod.rs | 64
 MAX_VERTEX_ID | modules/app/model_edge_anchor/mod.rs | 32
 MAX_PATH_HOPS | modules/app/model_edge_anchor/mod.rs | -
+MAX_ELEMENT | modules/app/model_edge_anchor/mod.rs | 512
 MAX_CONNS | modules/app/prometheus_edge_anchor/mod.rs | 8
 MAX_SERIES_Q | modules/app/prometheus_edge_anchor/mod.rs | 32
 MAX_STEPS_Q | modules/app/prometheus_edge_anchor/mod.rs | 128
@@ -963,7 +1048,9 @@ MAX_FK_PROBES | modules/common/relational.rs | 2
 MAX_SORT_ROWS | modules/app/relational_executor/mod.rs | 512
 MAX_TABLE_INDEXES | modules/app/relational_executor/mod.rs | 4
 QUEUE_DEPTH | modules/app/relational_executor/mod.rs | 4
-DELETE_PAGE | modules/app/relational_executor/mod.rs | 32
+WRITE_PAGE | modules/app/relational_executor/mod.rs | -
+MAX_PAGE_RETRIES | modules/app/relational_executor/mod.rs | -
+MAX_SESSIONS | modules/app/relational_executor/mod.rs | 16
 MAX_AGG_ITEMS | modules/app/relational_executor/mod.rs | 8
 MAX_GROUPS | modules/app/relational_executor/mod.rs | 32
 MAX_MODEL_ID_LEN | modules/common/models.rs | 48
@@ -976,7 +1063,6 @@ MAX_PRINCIPALS | modules/common/auth_table.rs | 64
 PRINCIPAL_NAME_MAX | modules/common/auth_table.rs | 32
 CRED_MAX | modules/common/auth_table.rs | 96
 MAX_TENANTS | modules/common/quota_bucket.rs | 64
-MAX_COUNTERS | modules/common/metrics_rollup.rs | 32
 AGG_KEY_MAX | modules/app/relational_executor/mod.rs | 48
 CATALOG_NAME_KEY_MAX | modules/common/relational.rs | -
 CDC_ENVELOPE_MAX | modules/common/cdc_wire.rs | -
@@ -1016,7 +1102,7 @@ SCRATCH_BUF_SIZE | modules/app/watch_fanout/mod.rs | 8832
 SCRATCH_BUF_SIZE | modules/app/watch_registry/mod.rs | 8832
 SEND_BUF_SIZE | modules/app/etcd_edge_anchor/mod.rs | 32768
 SEND_BUF_SIZE | modules/app/lattice_data_anchor/mod.rs | -
-SEND_BUF_SIZE | modules/app/memcached_stream_anchor/mod.rs | -
+SEND_BUF_SIZE | modules/app/memcached_stream_anchor/mod.rs | 4096
 SEND_BUF_SIZE | modules/app/redis_edge_anchor/mod.rs | 4096
 STORE_ID_MAX | modules/common/fs_run_storage.rs | -
 TS_REQUEST_SIZE | modules/app/kv_state_worker/mod.rs | -
@@ -1031,8 +1117,8 @@ MAX_TXN_SLOTS | modules/app/relational_executor/mod.rs | 2
 PS_MAX | modules/app/redis_edge_anchor/mod.rs | 64
 REJECT_BODY_MAX | modules/app/kv_request_router/mod.rs | 4
 SCAN_CURSOR_PROVIDER_MAX | modules/common/partition_map.rs | -
-TXN_ACC_MAX | modules/app/relational_executor/mod.rs | 3600
-TXN_BODY_MAX | modules/app/relational_executor/mod.rs | 3800
+KV_BODY_MAX | modules/common/kv_txn.rs | 4142
+REGION_MAX | modules/common/kv_txn.rs | -
 DISK_COMPACT_STEP_CAP | modules/common/kv_store.rs | -
 DISK_FENCE_STALL_BUDGET | modules/app/kv_state_worker/mod.rs | -
 DISK_HARD_FAULT_BUDGET | modules/app/kv_state_worker/mod.rs | -
@@ -1124,6 +1210,7 @@ RESP_COMMAND_MAX | modules/common/kv_front_core.rs | 8192
 REPLY_MAX | modules/common/kv_front_core.rs | 8192
 OP_BODY_MAX | modules/common/kv_front_core.rs | -
 REPLY_RENDER_MAX | modules/common/kv_front_core.rs | -
+KEYS_MAX | modules/common/kv_front_core.rs | -
 TARGET_MAX | modules/app/kv_front/mod.rs | 64
 SLOTS | modules/app/kv_front/mod.rs | 4
 WORK_MAX | modules/app/kv_front/mod.rs | -
@@ -1171,20 +1258,32 @@ REQUEST_MAX | modules/app/exchange_cli/mod.rs | -
 STREAM_MAX | modules/app/exchange_cli/mod.rs | -
 VALUE_MAX | modules/common/kv_large.rs | 8192
 RENDER_MAX | modules/app/redis_edge_anchor/mod.rs | -
-INLINE_ROOM | modules/app/redis_edge_anchor/mod.rs | 1024
 WATCH_VALUES_MAX | modules/app/etcd_edge_anchor/mod.rs | -
 NET_CHUNK | modules/app/etcd_edge_anchor/mod.rs | 4096
-NET_CHUNK | modules/app/memcached_stream_anchor/mod.rs | 4096
 LG_SESSIONS | modules/app/memcached_stream_anchor/mod.rs | 4
-LG_BODY | modules/app/memcached_stream_anchor/mod.rs | -
+BODY_MAX | modules/app/memcached_stream_anchor/mod.rs | -
 LG_OUT | modules/app/memcached_stream_anchor/mod.rs | -
+RENDER_MAX | modules/app/memcached_stream_anchor/mod.rs | -
+RING_DEPTH | modules/app/memcached_stream_anchor/mod.rs | 64
+STALL_LIMIT | modules/app/memcached_stream_anchor/mod.rs | -
 LG_STALL_MS | modules/app/memcached_stream_anchor/mod.rs | 30_000
-HOLD_BYTES | modules/app/memcached_stream_anchor/mod.rs | 16384
-KEY_HELD_MAX | modules/app/memcached_stream_anchor/mod.rs | 250
-GET_BATCHES | modules/app/memcached_stream_anchor/mod.rs | 32
 CONSENSUS_TIMEOUT_MS | modules/app/kv_request_router/mod.rs | 12_000
+FENCE_TIMEOUT_MS | modules/app/kv_request_router/mod.rs | 6_500
+PEER_STUCK_MS | modules/app/lattice_data_anchor/mod.rs | 1_000
+ATTEMPT_TIMEOUT_MS | modules/app/txn_coordinator/mod.rs | 15_000
+DECISION_TIMEOUT_MS | modules/app/txn_coordinator/mod.rs | 30_000
+LEASE_SIZE | modules/app/txn_coordinator/mod.rs | 1024
+LEASE_LOW | modules/app/txn_coordinator/mod.rs | 64
+LEASE_RETRY_MS | modules/app/txn_coordinator/mod.rs | 1_000
+LEASE_WAIT_MS | modules/app/txn_coordinator/mod.rs | 5_000
+ADVANCE_RESEND_MS | modules/app/timestamp_allocator/mod.rs | 2_000
+TXN_LIFETIME_MS | modules/common/txn.rs | 60_000
+SWEEP_EVERY_MS | modules/app/txn_coordinator/mod.rs | 10_000
+SWEEP_AGAIN_MS | modules/app/txn_coordinator/mod.rs | 1_000
+HELP_PATIENCE_MS | modules/app/kv_request_router/mod.rs | 2_000
 RETAIN_NAME_MAX | modules/common/types.rs | 64
 RETAIN_SWEEP | modules/common/kv_store.rs | 4
+REVOKE_KEYS_MAX | modules/common/kv_store.rs | 240
 HOLD_TTL_MS | modules/app/backup_coordinator/mod.rs | 60_000
 TX_SLOTS | modules/app/memcached_datagram_anchor/mod.rs | 4
 LG_SESSIONS | modules/app/memcached_datagram_anchor/mod.rs | 4
@@ -1209,6 +1308,7 @@ NUM_MAX | modules/common/doc_exec.rs | a mutation sub-operation (take the maximu
 P_WATCH_SIZE | modules/app/document_executor/mod.rs | a phase (the watch's sizing pass), not a bound
 KVS_MORE_LIMIT | modules/common/types.rs | an answer's `more` code (matches lie past the request's limit), not a bound
 PREV_WINDOW | modules/app/watch_fanout/mod.rs | a tag (a replayed event's prev_kv is the window frame `prev_ref` names, beside PREV_NONE and PREV_STORED), not a bound
+INITIAL_WINDOW_SIZE | modules/app/etcd_edge_anchor/mod.rs | HTTP/2's identifier of a setting (0x4), not a bound
 AGG_MAX | modules/app/relational_executor/mod.rs | the MAX aggregate function's tag, not a bound
 CLAIM_SOURCE_COUNT | modules/common/db_ops.rs | the number of `ClaimSource` kinds (eight, sizing the per-source floor state); a byte naming no kind decodes as none, so nothing can exceed it — a count, not a bound
 ```

@@ -83,15 +83,11 @@ direction = "output"
 content_type = "OctetStream"
 buffer_size = 16384
 
-[[ports]]
-name = "metrics"
-direction = "output"
-content_type = "OctetStream"
-
 # MSG_TXN_SUBMIT to txn_coordinator.submit_in when a batch spans ranges.
 # Output index 4; wired only in a two-range relational graph.
 [[ports]]
 name = "txn_submit_out"
+index = 4
 direction = "output"
 content_type = "OctetStream"
 buffer_size = 16384

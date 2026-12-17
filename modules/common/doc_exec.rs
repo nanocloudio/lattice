@@ -17,14 +17,14 @@
 //! ## `MSG_DOC_REQUEST` (0xC9)
 //!
 //! ```text
-//! [corr:u64][dialect:u8][tenant:u32][conn:u8][op:u8][flags:u8]
+//! [corr:u64][dialect:u8][tenant:u32][conn:u32][op:u8][flags:u8]
 //! {[field:u8][len:u32][body]}…
 //! ```
 //!
 //! ## `MSG_DOC_RESPONSE` (0xF0)
 //!
 //! ```text
-//! [corr:u64][conn:u8][outcome:u8][flags:u8][revision:u64]
+//! [corr:u64][conn:u32][outcome:u8][flags:u8][revision:u64]
 //! {[field:u8][len:u32][body]}…
 //! ```
 //!
@@ -91,8 +91,18 @@ use doc_tree::{Path, Value};
 
 // ── Envelope ──────────────────────────────────────────────────────────
 
-pub const DOC_REQUEST_HEAD: usize = 8 + 1 + 4 + 1 + 1 + 1;
-pub const DOC_RESPONSE_HEAD: usize = 8 + 1 + 1 + 1 + 8;
+/// Where a request's head holds its connection, operation and flags.
+pub const REQUEST_CONN_AT: usize = 8 + 1 + 4;
+pub const REQUEST_OP_AT: usize = REQUEST_CONN_AT + 4;
+pub const REQUEST_FLAGS_AT: usize = REQUEST_OP_AT + 1;
+pub const DOC_REQUEST_HEAD: usize = REQUEST_FLAGS_AT + 1;
+/// Where a response's head holds its connection, outcome, flags and
+/// revision.
+pub const RESPONSE_CONN_AT: usize = 8;
+pub const RESPONSE_OUTCOME_AT: usize = RESPONSE_CONN_AT + 4;
+pub const RESPONSE_FLAGS_AT: usize = RESPONSE_OUTCOME_AT + 1;
+pub const RESPONSE_REVISION_AT: usize = RESPONSE_FLAGS_AT + 1;
+pub const DOC_RESPONSE_HEAD: usize = RESPONSE_REVISION_AT + 8;
 /// Largest request payload: one channel frame (the SDK's
 /// `CHANNEL_BUFFER_SIZE`, 8192, which is also a cross-core slot) less
 /// the envelope's 3-byte header. Nothing larger crosses an edge.
@@ -131,6 +141,10 @@ pub const OP_INDEX_CREATE: u8 = 16;
 /// Drop the index `FIELD_INDEX_NAME` and its entries.
 pub const OP_INDEX_DROP: u8 = 17;
 const OP_LAST: u8 = OP_INDEX_DROP;
+/// Not an operation: the connection the head names is gone, and what it
+/// followed goes with it. A bare head ([`encode_session_end`]) that
+/// nothing answers, and that no request decodes to.
+pub const OP_SESSION_END: u8 = 18;
 
 /// Compute and answer; store nothing.
 pub const FLAG_DRY_RUN: u8 = 0x01;
@@ -220,8 +234,8 @@ pub const OUT_TOO_LARGE: u8 = 6;
 /// A read or watch from a revision the store has compacted.
 pub const OUT_COMPACTED: u8 = 7;
 pub const OUT_BUSY: u8 = 8;
-/// The store did not answer, or refused for a reason that is not the
-/// client's.
+/// The store refused for a reason that is not the client's, a leaderless
+/// one among them. Nothing was applied: trying again is safe.
 pub const OUT_UNAVAILABLE: u8 = 9;
 pub const OUT_NO_COLLECTION: u8 = 10;
 /// A stored record failed to decode.
@@ -230,6 +244,9 @@ pub const OUT_TIMEOUT: u8 = 12;
 /// A malformed request (an unknown op, field or flag; a bad tree).
 pub const OUT_MALFORMED: u8 = 13;
 pub const OUT_COLLECTION_EXISTS: u8 = 14;
+/// The store took the write and cannot say whether it was applied, so
+/// trying again may apply it twice.
+pub const OUT_UNKNOWN: u8 = 15;
 
 /// A continuation follows; the answer is partial.
 pub const RFLAG_MORE: u8 = 0x01;
@@ -724,6 +741,37 @@ impl<'a> Directives<'a> {
     }
 }
 
+// ── Connections ───────────────────────────────────────────────────────
+
+/// The connection a head holds at `at` ([`REQUEST_CONN_AT`],
+/// [`RESPONSE_CONN_AT`]). The connector numbers its connections and never
+/// gives a number twice: an answer can come back long after its client
+/// left, and a number the next client shared would deliver it there. A
+/// requester with no connections states 0.
+pub fn conn_at(p: &[u8], at: usize) -> Option<u32> {
+    Some(u32::from_le_bytes(p.get(at..at + 4)?.try_into().ok()?))
+}
+
+/// The end of connection `conn_id` ([`OP_SESSION_END`]).
+pub fn encode_session_end(conn_id: u32) -> [u8; DOC_REQUEST_HEAD] {
+    let mut out = [0u8; DOC_REQUEST_HEAD];
+    let mut at = REQUEST_CONN_AT;
+    for b in conn_id.to_le_bytes() {
+        out[at] = b;
+        at += 1;
+    }
+    out[REQUEST_OP_AT] = OP_SESSION_END;
+    out
+}
+
+/// The connection whose end `p` states; `None` for a request.
+pub fn session_ended(p: &[u8]) -> Option<u32> {
+    if p.len() != DOC_REQUEST_HEAD || p[REQUEST_OP_AT] != OP_SESSION_END {
+        return None;
+    }
+    conn_at(p, REQUEST_CONN_AT)
+}
+
 // ── Requests ──────────────────────────────────────────────────────────
 
 /// A decoded, validated `MSG_DOC_REQUEST`.
@@ -732,7 +780,7 @@ pub struct DocRequest<'a> {
     pub corr_id: u64,
     pub dialect: u8,
     pub tenant_id: u32,
-    pub conn_id: u8,
+    pub conn_id: u32,
     pub op: u8,
     pub flags: u8,
     fields: &'a [u8],
@@ -752,8 +800,8 @@ impl<'a> DocRequest<'a> {
         if p.len() < DOC_REQUEST_HEAD || p.len() > max {
             return None;
         }
-        let op = p[14];
-        let flags = p[15];
+        let op = p[REQUEST_OP_AT];
+        let flags = p[REQUEST_FLAGS_AT];
         if op == 0 || op > OP_LAST || flags & !FLAGS_KNOWN != 0 {
             return None;
         }
@@ -792,7 +840,7 @@ impl<'a> DocRequest<'a> {
             corr_id: rd_u64(p, 0)?,
             dialect: p[8],
             tenant_id: rd_u32(p, 9)?,
-            conn_id: p[13],
+            conn_id: conn_at(p, REQUEST_CONN_AT)?,
             op,
             flags,
             fields,
@@ -986,7 +1034,7 @@ impl<'a> FieldWriter<'a> {
         corr_id: u64,
         dialect: u8,
         tenant_id: u32,
-        conn_id: u8,
+        conn_id: u32,
         op: u8,
         flags: u8,
     ) -> Option<Self> {
@@ -994,7 +1042,8 @@ impl<'a> FieldWriter<'a> {
         w.put(&corr_id.to_le_bytes())?;
         w.put(&[dialect])?;
         w.put(&tenant_id.to_le_bytes())?;
-        w.put(&[conn_id, op, flags])?;
+        w.put(&conn_id.to_le_bytes())?;
+        w.put(&[op, flags])?;
         Some(w)
     }
 
@@ -1002,14 +1051,15 @@ impl<'a> FieldWriter<'a> {
     pub fn response(
         out: &'a mut [u8],
         corr_id: u64,
-        conn_id: u8,
+        conn_id: u32,
         outcome: u8,
         flags: u8,
         revision: u64,
     ) -> Option<Self> {
         let mut w = FieldWriter { out, pos: 0 };
         w.put(&corr_id.to_le_bytes())?;
-        w.put(&[conn_id, outcome, flags])?;
+        w.put(&conn_id.to_le_bytes())?;
+        w.put(&[outcome, flags])?;
         w.put(&revision.to_le_bytes())?;
         Some(w)
     }
@@ -1036,7 +1086,7 @@ impl<'a> FieldWriter<'a> {
 
     /// Rewrite a response's outcome and flags after the fields.
     pub fn set_outcome(&mut self, outcome: u8, flags: u8) {
-        if let Some(d) = self.out.get_mut(9..11) {
+        if let Some(d) = self.out.get_mut(RESPONSE_OUTCOME_AT..RESPONSE_REVISION_AT) {
             d[0] = outcome;
             d[1] = flags;
         }
@@ -1053,7 +1103,7 @@ impl<'a> FieldWriter<'a> {
 #[derive(Clone, Copy, Debug)]
 pub struct DocResponse<'a> {
     pub corr_id: u64,
-    pub conn_id: u8,
+    pub conn_id: u32,
     pub outcome: u8,
     pub flags: u8,
     pub revision: u64,
@@ -1101,10 +1151,10 @@ impl<'a> DocResponse<'a> {
         }
         Some(DocResponse {
             corr_id: rd_u64(p, 0)?,
-            conn_id: p[8],
-            outcome: p[9],
-            flags: p[10],
-            revision: rd_u64(p, 11)?,
+            conn_id: conn_at(p, RESPONSE_CONN_AT)?,
+            outcome: p[RESPONSE_OUTCOME_AT],
+            flags: p[RESPONSE_FLAGS_AT],
+            revision: rd_u64(p, RESPONSE_REVISION_AT)?,
             fields,
         })
     }

@@ -25,7 +25,7 @@ mod types;
 #[path = "../../../modules/common/kv_large.rs"]
 mod kv_large;
 
-use command_log::{CommandLog, Replay, PAYLOAD_MAX};
+use command_log::{CommandLog, PAYLOAD_MAX};
 use kv_large::{Expander, Need};
 use kv_store::disk_store::run_storage::{FileKind, RunStorage, StorageError};
 use kv_store::disk_store::{DiskState, DiskStore};
@@ -155,7 +155,6 @@ struct Store {
     state: Box<DiskState>,
     storage: DirStorage,
     revision: u64,
-    floor: u64,
 }
 
 impl Store {
@@ -174,7 +173,6 @@ impl Store {
             state,
             storage: DirStorage { dir },
             revision: 0,
-            floor: 0,
         };
         {
             let mut ds = DiskStore::new(&mut s.state, &mut s.storage);
@@ -183,32 +181,35 @@ impl Store {
             }
             ds.recover().map_err(|e| format!("recover: {e:?}"))?;
         }
-        s.floor = s.state.highest_revision;
-        s.revision = s.floor;
-        // The command log's tail, replayed as the worker replays it.
+        // The command log's tail, replayed as the worker replays it: what
+        // follows the position the runs hold everything through.
+        let durable = s.state.durable;
+        s.revision = durable.revision;
+        let corrupt = |e| format!("command log: {e:?}");
         let mut log = CommandLog::new();
-        match log.recover(&mut s.storage, s.floor) {
-            Ok(None) => {}
-            Ok(Some(start)) => {
-                s.revision = start;
-                let mut rp = Replay::new();
-                let mut buf = vec![0u8; PAYLOAD_MAX];
-                let mut out = vec![0u8; 65536];
-                while let Some(r) = rp
-                    .next(&log, &s.storage, &mut buf)
-                    .map_err(|e| format!("command log: {e:?}"))?
-                {
-                    let room = (r.room as usize).min(out.len());
-                    let policy = ReadPolicy {
-                        consistency: r.consistency,
-                        read_timestamp: 0,
-                    };
-                    let (op, body, now, ts, id) =
-                        (r.op, r.body.to_vec(), r.now_ms, r.commit_ts, r.identity);
-                    s.apply_as(op, &body, &mut out[..room], now, ts, id, policy);
-                }
+        let mut at = log
+            .recover(&mut s.storage, durable.index)
+            .map_err(corrupt)?;
+        let mut buf = vec![0u8; PAYLOAD_MAX];
+        let mut out = vec![0u8; 65536];
+        while let Some((index, r)) = at.next(&log, &s.storage, &mut buf).map_err(corrupt)? {
+            if index <= durable.index {
+                continue;
             }
-            Err(e) => return Err(format!("command log: {e:?}")),
+            let room = (r.room as usize).min(out.len());
+            let policy = ReadPolicy {
+                consistency: r.consistency,
+                read_timestamp: 0,
+            };
+            s.apply_as(
+                r.op,
+                r.body,
+                &mut out[..room],
+                r.now_ms,
+                r.commit_ts,
+                r.identity,
+                policy,
+            );
         }
         Ok(s)
     }
@@ -224,7 +225,7 @@ impl Store {
         policy: ReadPolicy,
     ) -> (u8, usize) {
         let store = DiskStore::new(&mut self.state, &mut self.storage);
-        let mut mat = DiskMaterializer::new(store, self.revision, self.floor);
+        let mut mat = DiskMaterializer::new(store, self.revision);
         mat.set_key_identity(t, d, k);
         mat.set_commit_ts(commit_ts);
         let r = apply_mat_ctx(&mut mat, op, body, out, now_ms, policy);

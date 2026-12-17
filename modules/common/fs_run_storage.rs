@@ -30,9 +30,10 @@
 //!
 //! ## Write slots and fences
 //!
-//! Writes go through two cached write descriptors: one for the store's
-//! data files (runs, manifests) and one for the command log, so a log
-//! append in the middle of a flush never closes the run's descriptor. That
+//! Writes go through cached write descriptors: two for the store's data
+//! files (runs, manifests), so a flush beside a paused merge leaves the
+//! merge's run open, and one for the command log, so a log append in the
+//! middle of either never closes its descriptor. That
 //! matters for durability, not only for speed: a fence (`FSYNC`, or an
 //! `FSYNC_SUBMIT` ticket) covers the writes made through ITS descriptor —
 //! a ticket is valid only on the descriptor that produced it — and `CLOSE`
@@ -141,7 +142,7 @@ const FS_FENCE_PENDING: i32 = 1;
 // an open-by-path probe. The kernel's no-provider reply is `UNKNOWN_OP`, so the
 // ambiguity is harmless.
 use crate::abi::registry::answer::{
-    BUSY, IN_PROGRESS, IO_FAILED, NOT_FOUND, NO_DEVICE, RETRY, TOO_MANY_OPEN, UNKNOWN_OP,
+    BUSY, IN_PROGRESS, IO_FAILED, NOT_FOUND, NO_DEVICE, NO_SPACE, RETRY, TOO_MANY_OPEN, UNKNOWN_OP,
 };
 
 /// An `FS_OPEN` answer that means "the file does not exist".
@@ -191,10 +192,13 @@ pub const STORE_ID_MAX: u8 = 9;
 /// our names are 12 bytes so this holds dozens per batch.
 const READDIR_BUF: usize = 512;
 
-/// The write slot data files (runs, manifests) use; the command log has
-/// the other one, so its appends never close a run part-way through.
-const SLOT_DATA: usize = 0;
-const SLOT_LOG: usize = 1;
+/// The write slots data files (runs, manifests) share: two, because a flush
+/// may run beside a paused merge, and each is part-way through a run of its
+/// own ([`FsRunStorage::slot_for`]). The command log has one to itself, so
+/// its appends never close either.
+const DATA_SLOTS: usize = 2;
+const SLOT_LOG: usize = DATA_SLOTS;
+const WRITE_SLOTS: usize = DATA_SLOTS + 1;
 
 /// One cached write-side fd. Flush/compact write many appends to one
 /// file back-to-back; caching the open fd (plus the append cursor)
@@ -342,10 +346,10 @@ pub struct FsRunStorage {
     dir: [u8; DIR_MAX],
     /// FS_CAPS probe: 0 = not probed, else `bits | PROBED`.
     caps_probe: u32,
-    /// Write descriptors: [`SLOT_DATA`], [`SLOT_LOG`].
-    slots: [WriteSlot; 2],
-    /// Files whose fences can no longer be proven, per slot.
-    lost: [Lost; 2],
+    /// Write descriptors: [`DATA_SLOTS`] for data files, then [`SLOT_LOG`].
+    slots: [WriteSlot; WRITE_SLOTS],
+    /// Files whose fences can no longer be proven: the last each slot lost.
+    lost: [Lost; WRITE_SLOTS],
     /// The provider operation part-way (`IN_PROGRESS`, or an
     /// `OPEN_CREATE` that answered `RETRY` after the probe said missing).
     inflight: Inflight,
@@ -407,13 +411,13 @@ impl FsRunStorage {
         self.store_id = store_id;
         self.dir_len = 0;
         self.caps_probe = 0;
-        self.slots = [WriteSlot::empty(); 2];
+        self.slots = [WriteSlot::empty(); WRITE_SLOTS];
         self.lost = [Lost {
             valid: 0,
             kind: 0,
             _pad: 0,
             id: 0,
-        }; 2];
+        }; WRITE_SLOTS];
         self.inflight = Inflight::none();
         self.last_answer = Cell::new(0);
         self.last_fault = Cell::new(LocalFault::None);
@@ -487,6 +491,16 @@ impl FsRunStorage {
     fn again<T>(&self, rc: i32) -> Result<T, StorageError> {
         self.note(rc);
         self.agains.set(self.agains.get().wrapping_add(1));
+        if rc == TOO_MANY_OPEN {
+            // The table may be full of this backend's own cached readers:
+            // one goes each time, so the call asked again finds room.
+            let mut c = self.read_fds.get();
+            let victim = c.evict_lru();
+            self.read_fds.set(c);
+            if let Some(fd) = victim {
+                self.close_fd(fd);
+            }
+        }
         Err(StorageError::Again)
     }
 
@@ -559,6 +573,16 @@ impl FsRunStorage {
     fn note(&self, answer: i32) {
         self.last_answer.set(answer);
         self.last_fault.set(LocalFault::None);
+    }
+
+    /// The provider refused to open or write a file: `NoSpace`, or a fault.
+    fn refused(&self, answer: i32) -> StorageError {
+        self.note(answer);
+        if answer == NO_SPACE {
+            StorageError::NoSpace
+        } else {
+            StorageError::IoFault
+        }
     }
 
     /// Record a failure found here: no provider answer is latched.
@@ -806,33 +830,30 @@ impl FsRunStorage {
         }
     }
 
-    /// Close slot `i` because its file is being replaced or removed: the
-    /// file's old bytes need no fence any more.
-    fn forget_slot_file(&mut self, i: usize, code: u8, id: u32) {
-        if self.slots.get(i).is_some_and(|w| w.holds(code, id)) {
-            if let Some(w) = self.slots.get_mut(i) {
+    /// A file is being replaced or removed: its old bytes need no fence any
+    /// more, and its write descriptor closes.
+    fn forget_file(&mut self, code: u8, id: u32) {
+        for i in 0..WRITE_SLOTS {
+            if let Some(w) = self.slots.get_mut(i).filter(|w| w.holds(code, id)) {
                 w.unfenced = 0;
                 w.ticket_open = 0;
-            }
-            self.close_slot(i);
-        }
-        if let Some(l) = self.lost.get_mut(i) {
-            if l.valid != 0 && l.kind == code && l.id == id {
-                l.valid = 0;
+                self.close_slot(i);
             }
         }
+        self.take_lost(code, id);
     }
 
     /// Was this file's fence lost with a closed descriptor? Clears it:
     /// the caller is told once, and fails closed on it.
-    fn take_lost(&mut self, i: usize, code: u8, id: u32) -> bool {
-        match self.lost.get_mut(i) {
-            Some(l) if l.valid != 0 && l.kind == code && l.id == id => {
+    fn take_lost(&mut self, code: u8, id: u32) -> bool {
+        let mut was = false;
+        for l in &mut self.lost {
+            if l.valid != 0 && l.kind == code && l.id == id {
                 l.valid = 0;
-                true
+                was = true;
             }
-            _ => false,
         }
+        was
     }
 
     /// A fence on slot `i` failed: close it with its file LOST, so no
@@ -849,7 +870,7 @@ impl FsRunStorage {
     /// birth path). `Ok` = slot `i` holds it with its length known.
     fn open_for_write(&mut self, kind: FileKind, id: u32) -> Result<usize, StorageError> {
         let code = kind_code(kind);
-        let i = slot_of(kind);
+        let i = self.slot_for(kind, id);
         let held = self.slots.get(i).is_some_and(|w| w.holds(code, id));
         if !held {
             self.close_slot(i);
@@ -889,8 +910,7 @@ impl FsRunStorage {
             }
             self.inflight_clear(me);
             if fd < 0 {
-                self.note(fd);
-                return Err(StorageError::IoFault);
+                return Err(self.refused(fd));
             }
             if let Some(w) = self.slots.get_mut(i) {
                 *w = WriteSlot::empty();
@@ -938,6 +958,43 @@ impl FsRunStorage {
         Ok(i)
     }
 
+    /// A fence on slot `i` is durable: a `ticket`'s, or a whole barrier's.
+    /// A run is written once, so its descriptor goes with its last fence;
+    /// a manifest slot and the log are written again.
+    fn fenced(&mut self, i: usize, ticket: bool) {
+        let Some(w) = self.slots.get_mut(i) else {
+            return;
+        };
+        if ticket {
+            w.ticket_open = 0;
+        } else {
+            w.unfenced = 0;
+        }
+        if w.kind == kind_code(FileKind::Run) && w.unfenced == 0 && w.ticket_open == 0 {
+            self.close_slot(i);
+        }
+    }
+
+    /// The write slot `(kind, id)` uses: the one that holds it, else — for a
+    /// data file — one whose file is finished with: empty, or with every
+    /// byte fenced. With both part-way the first gives way, and its file's
+    /// fence is lost: the store never writes three at once.
+    fn slot_for(&self, kind: FileKind, id: u32) -> usize {
+        if matches!(kind, FileKind::Log) {
+            return SLOT_LOG;
+        }
+        let code = kind_code(kind);
+        let data = self.slots.get(..DATA_SLOTS).unwrap_or(&[]);
+        data.iter()
+            .position(|w| w.holds(code, id))
+            .or_else(|| data.iter().position(|w| w.fd < 0))
+            .or_else(|| {
+                data.iter()
+                    .position(|w| w.unfenced == 0 && w.ticket_open == 0 && w.pend_len == 0)
+            })
+            .unwrap_or(0)
+    }
+
     fn inflight_is(&self, me: Inflight) -> bool {
         self.inflight.op == me.op && self.inflight.kind == me.kind && self.inflight.id == me.id
     }
@@ -964,21 +1021,13 @@ fn kind_code(kind: FileKind) -> u8 {
     }
 }
 
-/// The write slot a kind's files use.
-fn slot_of(kind: FileKind) -> usize {
-    match kind {
-        FileKind::Log => SLOT_LOG,
-        FileKind::Run | FileKind::Manifest => SLOT_DATA,
-    }
-}
-
 impl RunStorage for FsRunStorage {
     fn create(&mut self, kind: FileKind, id: u32) -> Result<(), StorageError> {
         // A create at this id means the bytes behind it are new.
         self.read_fd_drop(kind, id);
         self.require_write_tier()?;
         let code = kind_code(kind);
-        let i = slot_of(kind);
+        let i = self.slot_for(kind, id);
         // A create the provider has taken (`IN_PROGRESS`), or whose
         // OPEN_CREATE answered `RETRY` once the probe had said the file
         // is missing, is asked again as it is: another lookup in between
@@ -1007,7 +1056,7 @@ impl RunStorage for FsRunStorage {
             }
         }
         // The slot is about to hold this new file.
-        self.forget_slot_file(i, code, id);
+        self.forget_file(code, id);
         self.close_slot(i);
         self.make_room_for_writer();
         let mut path = [0u8; PATH_MAX];
@@ -1035,8 +1084,7 @@ impl RunStorage for FsRunStorage {
         }
         self.inflight_clear(me);
         if fd < 0 {
-            self.note(fd);
-            return Err(StorageError::IoFault);
+            return Err(self.refused(fd));
         }
         if let Some(w) = self.slots.get_mut(i) {
             *w = WriteSlot::empty();
@@ -1066,7 +1114,7 @@ impl RunStorage for FsRunStorage {
     fn fsync(&mut self, kind: FileKind, id: u32) -> Result<(), StorageError> {
         self.require_write_tier()?;
         let code = kind_code(kind);
-        if self.take_lost(slot_of(kind), code, id) {
+        if self.take_lost(code, id) {
             self.note_local(LocalFault::FenceLost);
             return Err(StorageError::NotDurable);
         }
@@ -1106,9 +1154,7 @@ impl RunStorage for FsRunStorage {
             self.fence_failed(i);
             return Err(StorageError::NotDurable);
         }
-        if let Some(w) = self.slots.get_mut(i) {
-            w.unfenced = 0;
-        }
+        self.fenced(i, false);
         self.note(0);
         Ok(())
     }
@@ -1176,7 +1222,7 @@ impl RunStorage for FsRunStorage {
             return Ok(0);
         }
         let code = kind_code(kind);
-        if self.take_lost(slot_of(kind), code, id) {
+        if self.take_lost(code, id) {
             self.note_local(LocalFault::FenceLost);
             return Err(StorageError::NotDurable);
         }
@@ -1225,12 +1271,12 @@ impl RunStorage for FsRunStorage {
             return Ok(FsyncState::Durable);
         }
         let code = kind_code(kind);
-        let i = slot_of(kind);
+        let i = self.slot_for(kind, id);
         // A ticket is valid only on the descriptor that produced it. If
         // that descriptor is gone, nothing can prove the fence: fail
         // closed (never a false durable, never a poll on another fd).
         if !self.slots.get(i).is_some_and(|w| w.holds(code, id)) {
-            self.take_lost(i, code, id);
+            self.take_lost(code, id);
             self.note_local(LocalFault::FenceLost);
             return Err(StorageError::NotDurable);
         }
@@ -1251,9 +1297,7 @@ impl RunStorage for FsRunStorage {
         };
         match rc {
             FS_FENCE_DURABLE => {
-                if let Some(w) = self.slots.get_mut(i) {
-                    w.ticket_open = 0;
-                }
+                self.fenced(i, true);
                 self.note(0);
                 Ok(FsyncState::Durable)
             }
@@ -1384,7 +1428,7 @@ impl RunStorage for FsRunStorage {
         let code = kind_code(kind);
         // The file is going: its descriptor closes and its bytes need no
         // fence (its name goes with them).
-        self.forget_slot_file(slot_of(kind), code, id);
+        self.forget_file(code, id);
         // BEFORE the unlink, for two reasons: run ids are reused after
         // compaction retires a run, so a surviving descriptor would
         // later read another run's bytes; and the provider returns
@@ -1678,6 +1722,12 @@ impl FsRunStorage {
                 // provider's; the same write asked again continues.
                 self.note_pending(i, start, len, done, print);
                 return self.again(if moved == 0 { RETRY } else { moved });
+            }
+            if moved == NO_SPACE {
+                // What did move is kept: asked again, the write goes on
+                // from there once the device has room.
+                self.note_pending(i, start, len, done, print);
+                return Err(self.refused(moved));
             }
             if moved < 0 {
                 // A torn tail the caller treats as unusable until

@@ -1,0 +1,152 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="920" height="306" viewBox="0 0 920 306"
+     role="img" aria-labelledby="t d"
+     font-family="-apple-system, BlinkMacSystemFont, Segoe UI, Helvetica, Arial, sans-serif">
+  <title id="t">The CdcEvent envelope</title>
+  <desc id="d">Fields in order, little-endian: format u16 at byte 0, kind u8 at 2, flags u8 at 3, feed_id u64 at 4, table_id u32 at 12, key_len u16 at 16 and the key at 18; then commit_ts u64, range_id u64, range_generation u32, revision u64, value_len u32 and the value. feed_id, table_id, key and commit_ts are the event's identity. Kind is 1 put, 2 delete, 3 resolved, 4 backfill complete, 5 topology.</desc>
+  <style>
+    /* Diagram palette. Every diagram paints its own white background (.bg), so it reads the same
+       on any page and in any viewer. Text is one neutral ink; each box's border is a deeper shade
+       of its own fill; colour otherwise lives in fills, lines and marks. */
+
+    .bg    { fill: #ffffff; }
+
+    /* Text */
+    .band, .lab, .labr, .name, .corename, .head, .headl, .headr, .sub, .note, .cell,
+    .key, .keyr, .tag, .tagl, .chip, .btn, .btnl, .targets { fill: #1f2328; }
+    .band, .lab, .labr { font-size: 11px; letter-spacing: 2.2px; }
+    .band  { text-anchor: middle; }
+    .lab   { text-anchor: start; }
+    .labr  { text-anchor: end; }
+    .name, .corename { font-size: 14px; font-weight: 600; letter-spacing: .5px; text-anchor: middle; }
+    .head, .headl, .headr { font-size: 12.5px; font-weight: 600; }
+    .head  { text-anchor: middle; }
+    .headl { text-anchor: start; }
+    .headr { text-anchor: end; font-weight: 400; }
+    .sub   { font-size: 11.5px; text-anchor: middle; }
+    .note  { font-size: 12px; text-anchor: middle; }
+    .cell  { font-size: 12.5px; text-anchor: middle; }
+    .key, .keyr { font-size: 12px; }
+    .key   { text-anchor: start; }
+    .keyr  { text-anchor: end; }
+    .tag, .tagl { font-size: 11px; }
+    .tag   { text-anchor: middle; }
+    .tagl  { text-anchor: start; }
+    .chip  { font-size: 10.5px; font-weight: 600; letter-spacing: 1px; text-anchor: middle; }
+    .btn, .btnl { font-size: 12.5px; font-weight: 600; text-anchor: middle; }
+    .targets { font-size: 12px; text-anchor: middle; }
+    .mono, .targets { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+
+    /* Primary: neutrals and the accent */
+    .box   { fill: #ffffff; stroke: #8c959f; }
+    .core  { fill: #eaf5ff; stroke: #54aeff; }
+    .frame { fill: none; stroke: #1f2328; stroke-width: 1.4; }
+    .plat  { fill: none; stroke: #1f2328; stroke-dasharray: 4 3; }
+    .wire  { fill: none; stroke: #6e7781; stroke-width: 1.4; }
+    .live  { fill: none; stroke: #0969da; stroke-width: 1.4; stroke-dasharray: 5 4; }
+    .fail  { fill: none; stroke: #6e7781; stroke-width: 1.4; stroke-dasharray: 5 4; }
+    .rule  { fill: none; stroke: #d1d9e0; }
+    .lead  { fill: none; stroke: #afb8c1; }
+    .gut   { fill: #8c959f; }
+    .add   { fill: #eaeef2; }
+    .dot   { fill: #8c959f; }
+    .dotl  { fill: #0969da; }
+    .ring  { fill: none; stroke: #6e7781; stroke-width: 1.2; }
+    .arrow { fill: #6e7781; }
+    .arrowl { fill: #0969da; }
+
+    /* Secondary: hues for colour-coding categories. -box is a tinted fill with a matching edge;
+       -soft is a paler box that nests inside its -box; -line is a stroke, combined with .wire,
+       .live or .frame; -mark fills dots, gutters and arrowheads. */
+    .teal-box   { fill: #d3f0e9; stroke: #4ac2ae; } .teal-soft   { fill: #f3fbf9; stroke: #4ac2ae; } .teal-line   { stroke: #13897b; } .teal-mark   { fill: #13897b; }
+    .green-box  { fill: #d7f2de; stroke: #4ac26b; } .green-soft  { fill: #f4fbf6; stroke: #4ac26b; } .green-line  { stroke: #1a7f37; } .green-mark  { fill: #1a7f37; }
+    .amber-box  { fill: #fbefc0; stroke: #d4a72c; } .amber-soft  { fill: #fefbec; stroke: #d4a72c; } .amber-line  { stroke: #9a6700; } .amber-mark  { fill: #9a6700; }
+    .orange-box { fill: #fbe4d2; stroke: #fb8f44; } .orange-soft { fill: #fef8f2; stroke: #fb8f44; } .orange-line { stroke: #bc4c00; } .orange-mark { fill: #bc4c00; }
+    .red-box    { fill: #fbdcda; stroke: #ff8182; } .red-soft    { fill: #fef6f5; stroke: #ff8182; } .red-line    { stroke: #cf222e; } .red-mark    { fill: #cf222e; }
+    .pink-box   { fill: #f9dcec; stroke: #ff80c8; } .pink-soft   { fill: #fef6fa; stroke: #ff80c8; } .pink-line   { stroke: #bf3989; } .pink-mark   { fill: #bf3989; }
+    .purple-box { fill: #e9e0fb; stroke: #c297ff; } .purple-soft { fill: #f9f6fe; stroke: #c297ff; } .purple-line { stroke: #8250df; } .purple-mark { fill: #8250df; }
+
+    /* High contrast: darker ink, edges and lines; fills unchanged. */
+    @media (prefers-contrast: more) {
+      .band, .lab, .labr, .name, .corename, .head, .headl, .headr, .sub, .note, .cell,
+      .key, .keyr, .tag, .tagl, .chip, .btn, .btnl, .targets { fill: #000000; }
+      .box, .core, .frame, .plat, .wire, .fail, .ring, .lead,
+      .teal-box, .green-box, .amber-box, .orange-box, .red-box, .pink-box, .purple-box,
+      .teal-soft, .green-soft, .amber-soft, .orange-soft, .red-soft, .pink-soft, .purple-soft { stroke: #24292f; }
+      .live  { stroke: #023b95; }
+      .rule  { stroke: #59636e; }
+      .gut, .dot, .arrow { fill: #24292f; }
+      .dotl, .arrowl { fill: #023b95; }
+    }
+  </style>
+  <rect class="bg" width="100%" height="100%"/>
+  <defs>
+    <marker id="a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path class="arrow" d="M0 1 L9 5 L0 9 z"/></marker>
+    <marker id="al" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path class="arrowl" d="M0 1 L9 5 L0 9 z"/></marker>
+  </defs>
+  <text class="lab" x="40" y="40">EVENT</text>
+  <text class="headr" x="880" y="40">shaded fields are the event’s identity</text>
+  <line class="rule" x1="40" y1="50" x2="880" y2="50"/>
+  <rect class="box" x="40" y="64" width="100.8" height="50" rx="0"/>
+  <text class="head" x="90.4" y="85">format</text>
+  <text class="cell mono" x="90.4" y="103">u16</text>
+  <text class="tagl mono" x="42" y="128">0</text>
+  <rect class="box" x="140.8" y="64" width="75.6" height="50" rx="0"/>
+  <text class="head" x="178.6" y="85">kind</text>
+  <text class="cell mono" x="178.6" y="103">u8</text>
+  <text class="tagl mono" x="142.8" y="128">2</text>
+  <rect class="box" x="216.4" y="64" width="75.6" height="50" rx="0"/>
+  <text class="head" x="254.2" y="85">flags</text>
+  <text class="cell mono" x="254.2" y="103">u8</text>
+  <text class="tagl mono" x="218.4" y="128">3</text>
+  <rect class="core" x="292" y="64" width="126" height="50" rx="0"/>
+  <text class="head" x="355" y="85">feed_id</text>
+  <text class="cell mono" x="355" y="103">u64</text>
+  <text class="tagl mono" x="294" y="128">4</text>
+  <rect class="core" x="418" y="64" width="126" height="50" rx="0"/>
+  <text class="head" x="481" y="85">table_id</text>
+  <text class="cell mono" x="481" y="103">u32</text>
+  <text class="tagl mono" x="420" y="128">12</text>
+  <rect class="box" x="544" y="64" width="109.2" height="50" rx="0"/>
+  <text class="head" x="598.6" y="85">key_len</text>
+  <text class="cell mono" x="598.6" y="103">u16</text>
+  <text class="tagl mono" x="546" y="128">16</text>
+  <rect class="core" x="653.2" y="64" width="226.8" height="50" rx="0"/>
+  <text class="head" x="766.6" y="85">key</text>
+  <text class="cell mono" x="766.6" y="103">key_len bytes</text>
+  <text class="tagl mono" x="655.2" y="128">18</text>
+  <rect class="core" x="40" y="142" width="134.4" height="50" rx="0"/>
+  <text class="head" x="107.2" y="163">commit_ts</text>
+  <text class="cell mono" x="107.2" y="181">u64</text>
+  <rect class="box" x="174.4" y="142" width="109.2" height="50" rx="0"/>
+  <text class="head" x="229" y="163">range_id</text>
+  <text class="cell mono" x="229" y="181">u64</text>
+  <rect class="box" x="283.6" y="142" width="168" height="50" rx="0"/>
+  <text class="head" x="367.6" y="163">range_generation</text>
+  <text class="cell mono" x="367.6" y="181">u32</text>
+  <rect class="box" x="451.6" y="142" width="109.2" height="50" rx="0"/>
+  <text class="head" x="506.2" y="163">revision</text>
+  <text class="cell mono" x="506.2" y="181">u64</text>
+  <rect class="box" x="560.8" y="142" width="117.6" height="50" rx="0"/>
+  <text class="head" x="619.6" y="163">value_len</text>
+  <text class="cell mono" x="619.6" y="181">u32</text>
+  <rect class="box" x="678.4" y="142" width="201.6" height="50" rx="0"/>
+  <text class="head" x="779.2" y="163">value</text>
+  <text class="cell mono" x="779.2" y="181">value_len bytes</text>
+  <text class="lab" x="40" y="226">KIND</text>
+  <line class="rule" x1="40" y1="236" x2="880" y2="236"/>
+  <rect class="box" x="40" y="250" width="28" height="26" rx="5"/>
+  <text class="cell mono" x="54" y="268">1</text>
+  <text class="key" x="78" y="268">put</text>
+  <rect class="box" x="150" y="250" width="28" height="26" rx="5"/>
+  <text class="cell mono" x="164" y="268">2</text>
+  <text class="key" x="188" y="268">delete</text>
+  <rect class="box" x="280" y="250" width="28" height="26" rx="5"/>
+  <text class="cell mono" x="294" y="268">3</text>
+  <text class="key" x="318" y="268">resolved(T)</text>
+  <rect class="box" x="440" y="250" width="28" height="26" rx="5"/>
+  <text class="cell mono" x="454" y="268">4</text>
+  <text class="key" x="478" y="268">backfill complete</text>
+  <rect class="box" x="640" y="250" width="28" height="26" rx="5"/>
+  <text class="cell mono" x="654" y="268">5</text>
+  <text class="key" x="678" y="268">topology</text>
+</svg>

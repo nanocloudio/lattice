@@ -100,25 +100,27 @@ pub mod telemetry;
 #[path = "../../common/data_surface.rs"]
 pub mod data_surface;
 
+#[path = "../../common/conn_close.rs"]
+pub mod conn_close;
+use conn_close::OwedClose;
+
 #[path = "../../common/envelope.rs"]
 pub mod envelope;
-use envelope::{read_envelope, Inbox, ENVELOPE_HDR};
+use envelope::{read_envelope, Chan, Inbox, ENVELOPE_HDR};
 
 use abi::contracts::net::net_proto::{
-    conn_id, CMD_BIND as NET_CMD_BIND, CMD_CLOSE as NET_CMD_CLOSE, CMD_SEND as NET_CMD_SEND,
-    CONN_ID_LEN, MSG_ACCEPTED as NET_MSG_ACCEPTED, MSG_BOUND as NET_MSG_BOUND,
-    MSG_CLOSED as NET_MSG_CLOSED, MSG_DATA as NET_MSG_DATA, MSG_ERROR as NET_MSG_ERROR,
+    conn_id, CMD_BIND as NET_CMD_BIND, CMD_SEND as NET_CMD_SEND, CONN_ID_LEN,
+    MSG_ACCEPTED as NET_MSG_ACCEPTED, MSG_BOUND as NET_MSG_BOUND, MSG_CLOSED as NET_MSG_CLOSED,
+    MSG_DATA as NET_MSG_DATA, MSG_ERROR as NET_MSG_ERROR,
 };
 
 use data_surface::{
     adapter_requirement, admit_request, decode_request_frame, encode_response_frame, DataOp,
     DataRequest, DataResponse, DataRetryClass, Durability, FenceSource, ObservedFences, Outcome,
-    SourceFence, DATA_FRAME_MAX_PAYLOAD, REQUEST_FRAME_HEADER_LEN, RESPONSE_FRAME_HEADER_LEN,
+    SourceFence, DATA_FRAME_MAX_PAYLOAD, REQUEST_FRAME_HEADER_LEN, RESPONSE_FRAME_MAX_LEN,
 };
 use types::{
-    KV_OP_APPEND, KV_OP_CAS, KV_OP_DECR, KV_OP_DELETE, KV_OP_FLUSH, KV_OP_INCR, KV_OP_MSET,
-    KV_OP_PREPEND, KV_OP_PUT, KV_OP_TARGETED, KV_OP_TXN, KV_OP_TXN_PREPARE, KV_OP_TXN_RECORD,
-    KV_OP_TXN_RESOLVE, KV_RESULT_ARRAY, KV_RESULT_CAS_FAILED, KV_RESULT_COMPACTED,
+    KV_OP_TARGETED, KV_RESULT_ARRAY, KV_RESULT_CAS_FAILED, KV_RESULT_COMPACTED,
     KV_RESULT_CROSS_DOMAIN, KV_RESULT_CROSS_RANGE, KV_RESULT_DIRTY_EPOCH, KV_RESULT_EXISTS,
     KV_RESULT_INTEGER, KV_RESULT_INTERNAL, KV_RESULT_KVS, KV_RESULT_LIN_BOUND, KV_RESULT_NOT_FOUND,
     KV_RESULT_OK, KV_RESULT_QUOTA, KV_RESULT_RANGE, KV_RESULT_SCAN_CURSOR, KV_RESULT_TOO_LARGE,
@@ -141,12 +143,17 @@ const RECV_BUF_SIZE: usize = REQUEST_FRAME_HEADER_LEN + DATA_FRAME_MAX_PAYLOAD +
 
 /// Per-slot send buffer. Sized for several maximal responses queued
 /// behind one flush.
-const SEND_BUF_SIZE: usize = (RESPONSE_FRAME_HEADER_LEN + DATA_FRAME_MAX_PAYLOAD) * 2 + 256;
+const SEND_BUF_SIZE: usize = RESPONSE_FRAME_MAX_LEN * 2 + 256;
 
 const SCRATCH_BUF_SIZE: usize = RECV_BUF_SIZE + 64;
 
 /// In-flight requests awaiting a router reply, across all connections.
 const MAX_INFLIGHT: usize = 128;
+
+/// How long the router's replies may wait for one peer to make room for its
+/// next response. Shorter waits are a burst; past it the peer is stuck, and
+/// every other peer's replies wait behind it.
+const PEER_STUCK_MS: u64 = 1_000;
 
 const DEFAULT_LISTEN_PORT: u16 = 7432;
 
@@ -184,6 +191,9 @@ enum SlotPhase {
 struct Slot {
     conn_id: u16,
     phase: SlotPhase,
+    /// The peer finished sending and may still be reading: the slot closes
+    /// once every request has been answered.
+    finished: bool,
     recv_len: usize,
     send_len: usize,
     recv_buf: [u8; RECV_BUF_SIZE],
@@ -210,7 +220,6 @@ struct AnchorState {
     net_out: i32,
     kv_in: i32,
     kv_out: i32,
-    metrics_out: i32,
     /// Each input's envelope reading (`common/envelope.rs`).
     net_inbox: Inbox,
     kv_inbox: Inbox,
@@ -219,6 +228,10 @@ struct AnchorState {
     server_conn_id: u16,
     listen_port: u16,
     next_corr: u64,
+    /// Since when the next reply has waited for its peer, 0 while none does.
+    kv_blocked_ms: u64,
+    /// The close `net_out` had no room for.
+    owed_close: OwedClose,
 
     slots: [Slot; MAX_CONNS],
     inflight: [Inflight; MAX_INFLIGHT],
@@ -242,16 +255,18 @@ impl AnchorState {
         self.net_out = -1;
         self.kv_in = -1;
         self.kv_out = -1;
-        self.metrics_out = -1;
         self.net_inbox = Inbox::new();
         self.kv_inbox = Inbox::new();
         self.phase = AnchorPhase::Init;
         self.server_conn_id = SLOT_FREE;
         self.listen_port = DEFAULT_LISTEN_PORT;
         self.next_corr = 1;
+        self.kv_blocked_ms = 0;
+        self.owed_close = OwedClose::new();
         for i in 0..MAX_CONNS {
             self.slots[i].conn_id = SLOT_FREE;
             self.slots[i].phase = SlotPhase::Open;
+            self.slots[i].finished = false;
             self.slots[i].recv_len = 0;
             self.slots[i].send_len = 0;
         }
@@ -284,6 +299,7 @@ impl AnchorState {
         let i = (0..MAX_CONNS).find(|&i| self.slots[i].conn_id == SLOT_FREE)?;
         self.slots[i].conn_id = conn_id;
         self.slots[i].phase = SlotPhase::Open;
+        self.slots[i].finished = false;
         self.slots[i].recv_len = 0;
         self.slots[i].send_len = 0;
         Some(i)
@@ -293,6 +309,7 @@ impl AnchorState {
         let conn_id = self.slots[idx].conn_id;
         self.slots[idx].conn_id = SLOT_FREE;
         self.slots[idx].phase = SlotPhase::Open;
+        self.slots[idx].finished = false;
         self.slots[idx].recv_len = 0;
         self.slots[idx].send_len = 0;
         // Drop this connection's in-flight entries. Their replies will
@@ -388,31 +405,6 @@ const fn op_disposition(op: DataOp) -> Disposition {
         | DataOp::SubscribeCatalog
         | DataOp::Cancel => Disposition::Unsupported,
     }
-}
-
-/// Does this canonical KV opcode change durable state?
-///
-/// Used for one check: a non-mutating `DataOp` must not arrive carrying
-/// a mutating KV opcode. The two halves of a frame are supplied by the
-/// same peer, so agreement between them is precisely what a confused or
-/// hostile client could get wrong, and admission is where it is caught.
-const fn kv_op_mutates(kv_op: u8) -> bool {
-    matches!(
-        kv_op,
-        KV_OP_PUT
-            | KV_OP_DELETE
-            | KV_OP_CAS
-            | KV_OP_INCR
-            | KV_OP_DECR
-            | KV_OP_APPEND
-            | KV_OP_PREPEND
-            | KV_OP_MSET
-            | KV_OP_FLUSH
-            | KV_OP_TXN
-            | KV_OP_TXN_PREPARE
-            | KV_OP_TXN_RESOLVE
-            | KV_OP_TXN_RECORD
-    )
 }
 
 /// Map a canonical KV result to a surface outcome.
@@ -568,31 +560,24 @@ const fn no_fences() -> ObservedFences {
 
 // ── Response emission ─────────────────────────────────────────────────
 
-/// Queue a response frame on the slot's send buffer.
-fn emit_response(
-    anchor: &mut AnchorState,
-    slot_idx: usize,
-    response: &DataResponse,
-    kv_result: u8,
-    payload: &[u8],
-) -> bool {
-    let mut frame = [0u8; RESPONSE_FRAME_HEADER_LEN + 512];
-    let n = match encode_response_frame(response, kv_result, payload, &mut frame) {
-        Some(n) => n,
-        None => return false,
-    };
-    let slot = &mut anchor.slots[slot_idx];
-    if slot.send_len + n > SEND_BUF_SIZE {
-        // The peer is not draining. Closing is the only bounded
-        // option: buffering further would make this module's memory a
-        // function of the peer's behaviour.
-        slot.phase = SlotPhase::Closing;
-        return false;
+impl Slot {
+    /// Queue a response frame.
+    fn queue(&mut self, response: &DataResponse, kv_result: u8, payload: &[u8]) {
+        let at = self.send_len;
+        match encode_response_frame(response, kv_result, payload, &mut self.send_buf[at..]) {
+            Some(n) => self.send_len = at + n,
+            // The peer is not draining. Closing is the only bounded
+            // option: buffering further would make this module's memory a
+            // function of the peer's behaviour.
+            None => self.give_up(),
+        }
     }
-    let at = slot.send_len;
-    slot.send_buf[at..at + n].copy_from_slice(&frame[..n]);
-    slot.send_len = at + n;
-    true
+
+    /// Close the connection without what it has not taken.
+    fn give_up(&mut self) {
+        self.send_len = 0;
+        self.phase = SlotPhase::Closing;
+    }
 }
 
 /// Emit a refusal carrying `class`. Refusals have no canonical
@@ -613,7 +598,7 @@ fn refuse(
         catalog_generation: 0,
         continuation: None,
     };
-    let _ = emit_response(anchor, slot_idx, &response, KV_RESULT_OK, &[]);
+    anchor.slots[slot_idx].queue(&response, KV_RESULT_OK, &[]);
 }
 
 // ── Frame handling ────────────────────────────────────────────────────
@@ -654,7 +639,7 @@ fn handle_frame(anchor: &mut AnchorState, slot_idx: usize, frame: &[u8]) {
     // The two halves of the frame come from the same peer, so their
     // agreement is what a confused peer gets wrong. A read that arrives
     // carrying a mutating opcode is refused rather than executed.
-    if !request.op.is_mutation() && kv_op_mutates(kv_op) {
+    if !request.op.is_mutation() && types::kv_op_is_write(kv_op) {
         anchor.m_admission_refusals = anchor.m_admission_refusals.wrapping_add(1);
         refuse(
             anchor,
@@ -705,7 +690,7 @@ fn handle_frame(anchor: &mut AnchorState, slot_idx: usize, frame: &[u8]) {
                 catalog_generation: 0,
                 continuation: None,
             };
-            let _ = emit_response(anchor, slot_idx, &response, KV_RESULT_OK, &[]);
+            anchor.slots[slot_idx].queue(&response, KV_RESULT_OK, &[]);
         }
         Disposition::Forward => {
             forward(anchor, slot_idx, &request, kv_op, decoded.payload);
@@ -860,43 +845,74 @@ unsafe fn poll_kv_in(anchor: &mut AnchorState) -> bool {
     true
 }
 
+/// Answer one reply's peer. False when no reply is there to take, or the
+/// next one's peer has no room for it yet: it stays on the channel, which
+/// the router sees, rather than being read and lost.
 unsafe fn handle_kv_response(anchor: &mut AnchorState) -> bool {
-    let sys = anchor.syscalls;
-    let Some((msg_type, payload_len)) = read_envelope(
-        &mut anchor.kv_inbox,
-        &*sys,
-        anchor.kv_in,
-        &mut anchor.scratch,
-    ) else {
+    let mut src = Chan {
+        sys: &*anchor.syscalls,
+        handle: anchor.kv_in,
+    };
+    let Some((msg_type, payload_len)) = anchor.kv_inbox.peek(&mut src, &mut anchor.scratch) else {
         return false;
     };
-    if msg_type != MSG_KV_RESPONSE {
+    if msg_type == MSG_KV_RESPONSE {
+        let peer = wire::KvResponseHead::decode(&anchor.scratch[ENVELOPE_HDR..][..payload_len])
+            .and_then(|rh| {
+                let f = anchor
+                    .inflight
+                    .iter()
+                    .find(|f| f.in_use && f.corr_id == rh.corr_id)?;
+                anchor.find_slot(f.conn_id)
+            });
+        let full = peer.filter(|&i| {
+            let slot = &anchor.slots[i];
+            slot.phase == SlotPhase::Open && SEND_BUF_SIZE - slot.send_len < RESPONSE_FRAME_MAX_LEN
+        });
+        if let Some(i) = full {
+            let now = dev_millis(&*anchor.syscalls).max(1);
+            if anchor.kv_blocked_ms == 0 {
+                anchor.kv_blocked_ms = now;
+            }
+            if now.wrapping_sub(anchor.kv_blocked_ms) < PEER_STUCK_MS {
+                return false;
+            }
+            anchor.slots[i].give_up();
+        }
+    }
+    anchor.kv_blocked_ms = 0;
+    if !anchor
+        .kv_inbox
+        .take(&mut src, payload_len, &mut anchor.scratch)
+    {
         return false;
     }
-    // Head + fence-tail layouts owned by wire::KvResponseHead / FenceTail.
-    if payload_len < wire::KvResponseHead::LEN {
-        return false;
+    if msg_type == MSG_KV_RESPONSE {
+        answer_peer(anchor, payload_len);
     }
+    true
+}
 
-    let Some(rh) = wire::KvResponseHead::decode(&anchor.scratch[..payload_len]) else {
-        return false;
+/// Turn the reply in `scratch` into its peer's response frame. One with no
+/// fence tail is dropped: the tail is not optional, and answering without it
+/// would hand the caller a fence-shaped hole it could not tell from a real
+/// zero.
+fn answer_peer(anchor: &mut AnchorState, payload_len: usize) {
+    let reply = &anchor.scratch[ENVELOPE_HDR..ENVELOPE_HDR + payload_len];
+    let Some(rh) = wire::KvResponseHead::decode(reply) else {
+        return;
     };
     let corr = rh.corr_id;
     let result = rh.result;
     let revision = rh.revision;
     let body_len = rh.body_len as usize;
     let body_off = wire::KvResponseHead::LEN;
-    // The fence tail is not optional. A router that does not send one
-    // is not an older router to be tolerated — it is a router this
-    // build cannot build a fenced response from, and treating its
-    // replies as unfenced would answer callers with a fence-shaped
-    // hole they have no way to distinguish from a real zero.
     let tail_off = body_off + body_len;
-    if tail_off + wire::FenceTail::LEN > payload_len {
-        return false;
-    }
-    let Some(ft) = wire::FenceTail::decode(&anchor.scratch[tail_off..]) else {
-        return false;
+    let (Some(body), Some(ft)) = (
+        reply.get(body_off..tail_off),
+        reply.get(tail_off..).and_then(wire::FenceTail::decode),
+    ) else {
+        return;
     };
     let (applied_index, applied_term, source_id, durability, catalog_generation) = (
         ft.applied_index,
@@ -908,19 +924,29 @@ unsafe fn handle_kv_response(anchor: &mut AnchorState) -> bool {
 
     // A reply with no entry is a late arrival for a connection that has
     // since gone away. Dropping it is correct — nothing is waiting.
-    let Some((conn_id, request_id, session_id)) = anchor.take_inflight(corr) else {
-        return true;
+    let Some(entry) = anchor
+        .inflight
+        .iter_mut()
+        .find(|f| f.in_use && f.corr_id == corr)
+    else {
+        return;
     };
-    let Some(slot_idx) = anchor.find_slot(conn_id) else {
-        return true;
+    entry.in_use = false;
+    let (conn_id, request_id, session_id) = (entry.conn_id, entry.request_id, entry.session_id);
+    let Some(slot) = anchor
+        .slots
+        .iter_mut()
+        .find(|s| s.conn_id == conn_id && s.phase == SlotPhase::Open)
+    else {
+        return;
     };
 
-    // Copy the body out of scratch before borrowing the slot mutably.
-    let mut body = [0u8; DATA_FRAME_MAX_PAYLOAD];
-    let blen = body_len.min(DATA_FRAME_MAX_PAYLOAD);
-    body[..blen].copy_from_slice(&anchor.scratch[body_off..body_off + blen]);
-
-    let (outcome, retry) = map_result(result);
+    let (outcome, retry) = if body_len > DATA_FRAME_MAX_PAYLOAD {
+        // Longer than a frame carries. Cut to fit, it would read as whole.
+        (Outcome::Refused, Some(DataRetryClass::Malformed))
+    } else {
+        map_result(result)
+    };
     // A refusal observed nothing, so it reports nothing. An answer
     // reports what the tail said — and if the tail is unreadable the
     // answer is withdrawn rather than served fenceless, because a
@@ -956,15 +982,23 @@ unsafe fn handle_kv_response(anchor: &mut AnchorState) -> bool {
     // is the difference between "wrong domain" and "wrong domain, go to
     // N".
     let payload: &[u8] = if outcome == Outcome::Ok || result == KV_RESULT_CROSS_DOMAIN {
-        &body[..blen]
+        body
     } else {
         &[]
     };
-    let _ = emit_response(anchor, slot_idx, &response, result, payload);
-    true
+    slot.queue(&response, result, payload);
 }
 
 // ── NET side ──────────────────────────────────────────────────────────
+
+/// Free slot `idx` and give its connection's id back.
+unsafe fn release(anchor: &mut AnchorState, idx: usize) {
+    let id = anchor.slots[idx].conn_id;
+    anchor.free_slot(idx);
+    anchor
+        .owed_close
+        .close(&*anchor.syscalls, anchor.net_out, id);
+}
 
 unsafe fn poll_net_in(anchor: &mut AnchorState) -> bool {
     if anchor.net_in < 0 {
@@ -977,6 +1011,9 @@ unsafe fn poll_net_in(anchor: &mut AnchorState) -> bool {
     const PER_TICK_NET_BUDGET: u32 = 32;
     let mut processed: u32 = 0;
     while processed < PER_TICK_NET_BUDGET {
+        if !anchor.owed_close.settled(&*sys, anchor.net_out) {
+            return false;
+        }
         let poll = ((*sys).channel_poll)(anchor.net_in, POLL_IN);
         if poll <= 0 || (poll as u32) & POLL_IN == 0 {
             return false;
@@ -1030,7 +1067,7 @@ unsafe fn dispatch_net_frame(anchor: &mut AnchorState, msg_type: u8, payload: &[
             if payload.len() >= CONN_ID_LEN {
                 let new_id = conn_id(payload);
                 if anchor.alloc_slot(new_id).is_none() {
-                    let _ = net_send_close_pic(anchor, new_id);
+                    anchor.owed_close.close(&*sys, anchor.net_out, new_id);
                     dev_log(&*sys, 2, b"[data_anc] slots full".as_ptr(), 21);
                 }
             }
@@ -1047,7 +1084,11 @@ unsafe fn dispatch_net_frame(anchor: &mut AnchorState, msg_type: u8, payload: &[
             if payload.len() >= CONN_ID_LEN {
                 let conn_id = conn_id(payload);
                 if let Some(idx) = anchor.find_slot(conn_id) {
-                    anchor.free_slot(idx);
+                    if conn_close::peer_finished(payload) {
+                        anchor.slots[idx].finished = true;
+                    } else {
+                        release(anchor, idx);
+                    }
                 }
             }
         }
@@ -1057,7 +1098,7 @@ unsafe fn dispatch_net_frame(anchor: &mut AnchorState, msg_type: u8, payload: &[
             if payload.len() >= CONN_ID_LEN {
                 let conn_id = conn_id(payload);
                 if let Some(idx) = anchor.find_slot(conn_id) {
-                    anchor.free_slot(idx);
+                    release(anchor, idx);
                     anchor.m_net_errors = anchor.m_net_errors.wrapping_add(1);
                 }
             }
@@ -1080,25 +1121,6 @@ unsafe fn net_send_bind_pic(anchor: &mut AnchorState) -> bool {
         NET_CMD_BIND,
         port.as_ptr(),
         port.len(),
-        scratch,
-        SCRATCH_BUF_SIZE,
-    ) > 0
-}
-
-unsafe fn net_send_close_pic(anchor: &mut AnchorState, conn_id: u16) -> bool {
-    let sys = anchor.syscalls;
-    let out_chan = anchor.net_out;
-    if sys.is_null() || out_chan < 0 {
-        return false;
-    }
-    let payload = abi::contracts::net::net_proto::close(conn_id, false);
-    let scratch = anchor.scratch.as_mut_ptr();
-    net_write_frame(
-        &*sys,
-        out_chan,
-        NET_CMD_CLOSE,
-        payload.as_ptr(),
-        payload.len(),
         scratch,
         SCRATCH_BUF_SIZE,
     ) > 0
@@ -1223,8 +1245,16 @@ unsafe fn flush_slots(anchor: &mut AnchorState) {
                 }
             }
         }
-        if phase == SlotPhase::Closing && anchor.slots[i].send_len == 0 {
-            let _ = net_send_close_pic(anchor, conn_id);
+        let done = anchor.slots[i].send_len == 0
+            && (phase == SlotPhase::Closing
+                || (anchor.slots[i].finished
+                    && !anchor
+                        .inflight
+                        .iter()
+                        .any(|f| f.in_use && f.conn_id == conn_id)));
+        // Closed once the channel takes the close; until then the slot
+        // stays, and it is tried again.
+        if done && conn_close::send_close(&*anchor.syscalls, anchor.net_out, conn_id) {
             anchor.free_slot(i);
         }
     }
@@ -1271,7 +1301,6 @@ pub extern "C" fn module_new(
         let sys = &*sys_ptr;
         anchor.kv_in = dev_channel_port(sys, 0, 1);
         anchor.kv_out = dev_channel_port(sys, 1, 1);
-        anchor.metrics_out = dev_channel_port(sys, 1, 2);
     }
     0
 }
@@ -1302,7 +1331,6 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
         if anchor.step_ctr.is_multiple_of(5000) && !anchor.syscalls.is_null() {
             telemetry::emit_counters(
                 &*anchor.syscalls,
-                anchor.metrics_out,
                 &[
                     anchor.m_frames,
                     anchor.m_forwarded,

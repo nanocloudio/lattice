@@ -10,11 +10,9 @@
 //! discardable materialization, rebuilt from an authorized snapshot
 //! plus committed-entry replay.
 //!
-//! Every on-disk format below is versioned; changing any layout is a
-//! persistent-format break and requires a version bump plus an explicit
-//! migration. The golden expectations live in
-//! `tests/contract_disk_store.rs` — never "update" them to match a
-//! layout change.
+//! The golden expectations of the formats below live in
+//! `tests/contract_disk_store.rs`: what recovers from which crash is the
+//! contract there, and a layout that breaks one is wrong.
 //!
 //! ## Committed batch format v1 (`apply` input, little-endian)
 //!
@@ -72,8 +70,8 @@
 //! header  [magic:u32 = "LMAN"][format:u16 = 1][key_format:u16]
 //!         [contract:u16][flags:u16 = 0][generation:u32]
 //!         [run_count:u32][compaction_floor:u64]
-//!         [applied_index:u64][applied_term:u64]
-//!         [highest_revision:u64][committed_clock_ms:u64]           (60 B)
+//!         [highest_revision:u64][compact_revision:u64]
+//!         [AppliedMeta]                                           (156 B)
 //! entry*  [run_id:u32][record_count:u32][file_len:u64][digest:u32] (20 B)
 //! trailer [crc32:u32]  — over every preceding byte
 //! padding zeroes to MANIFEST_SLOT_LEN                     (fixed size)
@@ -117,36 +115,44 @@
 //! orphans and are deleted; a referenced-but-missing or corrupt run
 //! means QUARANTINE — `StoreError::StorageFault`, never a guess.
 //!
-//! ## Snapshot stream format v1 (little-endian)
+//! ## Image format (little-endian)
+//!
+//! A whole-store image, whichever store wrote it: what a replica is
+//! brought up from when its log no longer reaches back far enough.
 //!
 //! ```text
-//! header  [magic:u32 = "LSNP"][format:u16 = 1][flags:u16 = 0]
-//!         [applied_index:u64][range_generation:u32][entry_count:u32]
-//!         [highest_revision:u64][compaction_floor:u64]
-//!         [committed_clock_ms:u64]                                 (48 B)
+//! header  [magic:u32 = "LSNP"][flags:u16][key_format:u16]
+//!         [range_generation:u32][0:u32]
+//!         [highest_revision:u64][compact_revision:u64]
+//!         [compaction_floor:u64][AppliedMeta]                     (152 B)
 //! entry*  [key_len:u16][value_len:u32][key][value]
+//! end     [0xFFFF:u16][entry_count:u32]
 //! ```
 //!
-//! Full-fidelity logical content (every surviving version, tombstones
-//! included) in ascending encoded-key order. Per-chunk integrity is
-//! owned by the Clustor snapshot channel; the install side re-validates
-//! every record's bounds and key encoding and fails closed on any
-//! inconsistency.
+//! The end says how many entries came before it, so a stream cut short is
+//! refused and the writer need not walk the store twice to count it. The
+//! disk store's entries are its internal keys (every surviving version,
+//! tombstones included) in ascending order; the memory store's
+//! (`IMAGE_FLAG_MEMORY`) are its table's records. A MARKER
+//! (`IMAGE_FLAG_MARKER`) is the header alone: it certifies the runs the
+//! local manifest already names, so a raft snapshot of a disk store costs
+//! a header and not a copy. The install re-validates every entry and
+//! leaves the store empty on any inconsistency.
 //!
 //! ## Capacity arithmetic (all bounds are compile-time constants)
 //!
 //! ```text
 //! MemEntry        = 2 + 4 + MAX_ENCODED_KEY + MAX_VALUE_LEN
-//!                 = 6 + 544 + 4142            ≈ 4692 B (repr(C) pad)
+//!                 = 6 + 5191 + 4150           ≈ 9.1 KiB
 //! memtable        = MEMTABLE_MAX_ENTRIES * MemEntry
-//!                 = 512 * 4692                ≈ 2.40 MB
-//! provider total  ≈ memtable + order (1 KB) + install staging (4.7 KB)
-//!                 + run metadata              ≈ 2.5 MB
+//!                                             ≈ 4.6 MiB
+//! provider total  ≈ memtable + block cache (1.2 MiB) + run indexes
+//!                 + install staging           ≈ 7.8 MiB
 //! logical bound   = (MAX_RUNS + 1) * MEMTABLE_MAX_ENTRIES
 //!                 = 17 * 512 = 8704 versions before compaction is due
 //! ```
 //!
-//! The provider struct is ~2.4 MB: heap-allocate it zeroed (see
+//! The provider struct is ~7.8 MiB: heap-allocate it zeroed (see
 //! `tests/contract_disk_store.rs::fresh_state`) exactly like `KvStore`.
 
 #[path = "internal_key.rs"]
@@ -188,6 +194,12 @@ pub const MEMTABLE_FLUSH_WATERMARK: usize = 384;
 /// `Backpressure`; `compact` merges the runs it finds at its start into
 /// one.
 pub const MAX_RUNS: usize = 16;
+/// Runs of a size that are worth merging: with fewer a merge rewrites more
+/// than it saves the reads.
+pub const MERGE_RUNS: usize = 3;
+/// How much larger than all the newer runs together a run may be and still
+/// be merged with them (`DiskState::merge_window`).
+const MERGE_RATIO: u64 = 2;
 /// Smallest legal encoded internal key: identity prefix + terminator +
 /// version suffix (empty user key).
 pub const MIN_ENCODED_KEY: usize = IDENTITY_PREFIX_LEN + 2 + VERSION_SUFFIX_LEN;
@@ -231,7 +243,7 @@ pub const RUN_FORMAT_VERSION: u16 = 1;
 // m/n = 16 would be 11, giving ~0.046%, but 6 probes is half the hash
 // work for a rate already two orders of magnitude below the point where
 // it would matter. Cost: 1 KiB per run, 16 KiB for a full run set —
-// against a `DiskState` that is already ~2.4 MB.
+// against a `DiskState` that is already ~7.8 MiB.
 //
 // A false positive is SAFE BY CONSTRUCTION: it costs exactly the scan
 // this code performed unconditionally before, and the scan is still the
@@ -284,8 +296,8 @@ pub const SPARSE_INDEX_ENTRIES: usize = 256;
 /// Bytes of the encoded key stored per entry. `IDENTITY_PREFIX_LEN` is
 /// 12, so this keeps 64 bytes of escaped user key.
 pub const INDEX_KEY_BYTES: usize = 76;
-/// `[block_off:u32][key_prefix:INDEX_KEY_BYTES]`
-pub const INDEX_ENTRY_LEN: usize = 4 + INDEX_KEY_BYTES;
+/// `[block_off:u64][key_prefix:INDEX_KEY_BYTES]`
+pub const INDEX_ENTRY_LEN: usize = 8 + INDEX_KEY_BYTES;
 /// `[count:u32][stride:u32]` then the entries.
 pub const RUN_INDEX_BYTES: usize = 8 + SPARSE_INDEX_ENTRIES * INDEX_ENTRY_LEN;
 
@@ -306,11 +318,11 @@ fn idx_stride(buf: &[u8; RUN_INDEX_BYTES]) -> u32 {
 }
 
 fn idx_entry_off(buf: &[u8; RUN_INDEX_BYTES], i: usize) -> u64 {
-    u64::from(rd_u32(buf, 8 + i * INDEX_ENTRY_LEN))
+    rd_u64(buf, 8 + i * INDEX_ENTRY_LEN)
 }
 
 fn idx_entry_key(buf: &[u8; RUN_INDEX_BYTES], i: usize) -> &[u8] {
-    let at = 8 + i * INDEX_ENTRY_LEN + 4;
+    let at = 8 + i * INDEX_ENTRY_LEN + 8;
     &buf[at..at + INDEX_KEY_BYTES]
 }
 
@@ -347,10 +359,10 @@ fn idx_push(buf: &mut [u8; RUN_INDEX_BYTES], block_ordinal: u32, off: u64, key: 
         }
     }
     let at = 8 + count * INDEX_ENTRY_LEN;
-    buf[at..at + 4].copy_from_slice(&(off as u32).to_le_bytes());
+    buf[at..at + 8].copy_from_slice(&off.to_le_bytes());
     let n = key.len().min(INDEX_KEY_BYTES);
-    buf[at + 4..at + 4 + n].copy_from_slice(&key[..n]);
-    for b in buf.iter_mut().skip(at + 4 + n).take(INDEX_KEY_BYTES - n) {
+    buf[at + 8..at + 8 + n].copy_from_slice(&key[..n]);
+    for b in buf.iter_mut().skip(at + 8 + n).take(INDEX_KEY_BYTES - n) {
         *b = 0;
     }
     buf[0..4].copy_from_slice(&((count + 1) as u32).to_le_bytes());
@@ -488,13 +500,10 @@ pub const MANIFEST_SLOT_B: u32 = 2;
 /// preallocation) and a shorter manifest can never leave a readable
 /// tail of the previous, longer one behind it.
 pub const MANIFEST_SLOT_LEN: usize = MANIFEST_HDR_LEN + MAX_RUNS * MANIFEST_ENTRY_LEN + 4;
-/// See the module-doc layout: the fixed fields through
-/// `floor`, then `[applied_index:u64][applied_term:u64]` — the raft
-/// position DURABLY covered by the named run set (the applied position
-/// at the freeze of the newest flushed run). This is what lets the WAL
-/// compact honestly: entries at or below it are reconstructible from
-/// the runs alone.
-pub const MANIFEST_HDR_LEN: usize = 60;
+/// See the module-doc layout: the fixed fields, then the [`AppliedMeta`]
+/// the named run set holds whole. That is what lets the log be trimmed:
+/// everything at or below its index can be rebuilt from the runs alone.
+pub const MANIFEST_HDR_LEN: usize = 44 + AppliedMeta::LEN;
 /// `[run_id:4][record_count:4][file_len:8][digest:4]`
 pub const MANIFEST_ENTRY_LEN: usize = 20;
 pub const MANIFEST_MAX_LEN: usize = MANIFEST_HDR_LEN + MAX_RUNS * MANIFEST_ENTRY_LEN + 4;
@@ -514,24 +523,237 @@ pub const MAX_LISTED_RUNS: usize = 1024;
 /// the same directory and the deferred unlink would never finish.
 pub const SWEEP_BATCH: usize = 128;
 
-// ── Snapshot stream format v1 ─────────────────────────────────────────
+// ── The applied position ──────────────────────────────────────────────
 
-/// "LSNP" — snapshot stream magic.
-pub const SNAP_MAGIC: u32 = 0x4C53_4E50;
-pub const SNAP_FORMAT_VERSION: u16 = 1;
-/// See the module-doc layout (48 bytes).
-pub const SNAP_HDR_LEN: usize = 48;
-/// Byte offset of the committed clock frontier in a snapshot stream
-/// header. Record deadlines are absolute against it, so a receiver
-/// that installs the body without adopting it resurrects everything
-/// that had already expired.
-pub const SNAP_HDR_CLOCK_OFF: usize = 40;
-/// Stream-header flag bit: the body is a DISK-RESIDENT MARKER, not a
-/// record stream. `entry_count` is 0 and the state it certifies lives
-/// in the local store's manifest-named runs. Install of a marker
-/// ADOPTS the local store (identity-checked via `range_generation`)
-/// instead of replacing it; a node without that store fails closed.
-pub const SNAP_FLAG_DISK_RESIDENT: u16 = 0x0001;
+/// Everything the state machine derives from its log that the records do
+/// not say, as of one log position. The manifest and every image carry it,
+/// because the log behind them is trimmed: what only a replay could
+/// rebuild would be lost with it.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AppliedMeta {
+    /// The last log entry applied, and its term.
+    pub index: u64,
+    pub term: u64,
+    /// The store's revision once that entry was applied.
+    pub revision: u64,
+    /// The committed clock: record deadlines are absolute against it.
+    pub clock_ms: u64,
+    /// The timestamp lease under way, and the highest timestamp resolved.
+    pub ts_lease_next: u64,
+    pub ts_lease_end: u64,
+    pub ts_frontier: u64,
+    pub catalog_generation: u64,
+    /// The highest committed GC floor.
+    pub gc_floor: u64,
+    /// The timestamp allocator's last committed reservation, opaque to the
+    /// store (all zero: none).
+    pub ts_alloc: [u8; 40],
+}
+
+impl Default for AppliedMeta {
+    fn default() -> Self {
+        Self::ZERO
+    }
+}
+
+impl AppliedMeta {
+    pub const LEN: usize = 9 * 8 + 40;
+    pub const ZERO: Self = Self {
+        index: 0,
+        term: 0,
+        revision: 0,
+        clock_ms: 0,
+        ts_lease_next: 0,
+        ts_lease_end: 0,
+        ts_frontier: 0,
+        catalog_generation: 0,
+        gc_floor: 0,
+        ts_alloc: [0; 40],
+    };
+
+    pub fn encode(&self) -> [u8; Self::LEN] {
+        let mut out = [0u8; Self::LEN];
+        let words = [
+            self.index,
+            self.term,
+            self.revision,
+            self.clock_ms,
+            self.ts_lease_next,
+            self.ts_lease_end,
+            self.ts_frontier,
+            self.catalog_generation,
+            self.gc_floor,
+        ];
+        for (d, w) in out.chunks_exact_mut(8).zip(words) {
+            d.copy_from_slice(&w.to_le_bytes());
+        }
+        for (d, b) in out.iter_mut().skip(72).zip(self.ts_alloc) {
+            *d = b;
+        }
+        out
+    }
+
+    /// `None` when `src` is shorter than [`Self::LEN`].
+    pub fn decode(src: &[u8]) -> Option<Self> {
+        let src = src.get(..Self::LEN)?;
+        let mut ts_alloc = [0u8; 40];
+        for (d, b) in ts_alloc.iter_mut().zip(src.iter().skip(72)) {
+            *d = *b;
+        }
+        Some(Self {
+            index: rd_u64(src, 0),
+            term: rd_u64(src, 8),
+            revision: rd_u64(src, 16),
+            clock_ms: rd_u64(src, 24),
+            ts_lease_next: rd_u64(src, 32),
+            ts_lease_end: rd_u64(src, 40),
+            ts_frontier: rd_u64(src, 48),
+            catalog_generation: rd_u64(src, 56),
+            gc_floor: rd_u64(src, 64),
+            ts_alloc,
+        })
+    }
+}
+
+// ── Image format ──────────────────────────────────────────────────────
+
+/// "LSNP" — image magic.
+pub const IMAGE_MAGIC: u32 = 0x4C53_4E50;
+/// The header alone: the state it certifies is in the local runs.
+pub const IMAGE_FLAG_MARKER: u16 = 0x0001;
+/// The entries are the memory store's records, which a disk store cannot
+/// take (nor the reverse).
+pub const IMAGE_FLAG_MEMORY: u16 = 0x0002;
+/// See the module-doc layout.
+pub const IMAGE_HDR_LEN: usize = 40 + AppliedMeta::LEN;
+/// `[0xFFFF:u16][entry_count:u32]`: no key is that long.
+pub const IMAGE_END_LEN: usize = RECORD_FIXED;
+const IMAGE_END: u16 = u16::MAX;
+
+/// An image's header.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ImageHeader {
+    pub flags: u16,
+    pub range_generation: u32,
+    /// The highest revision any of its records carries.
+    pub highest_revision: u64,
+    /// What an etcd Compact retired history below.
+    pub compact_revision: u64,
+    /// What reclaim has physically retired history below.
+    pub compaction_floor: u64,
+    pub meta: AppliedMeta,
+}
+
+impl ImageHeader {
+    pub const EMPTY: Self = Self {
+        flags: 0,
+        range_generation: 0,
+        highest_revision: 0,
+        compact_revision: 0,
+        compaction_floor: 0,
+        meta: AppliedMeta::ZERO,
+    };
+
+    pub fn encode(&self) -> [u8; IMAGE_HDR_LEN] {
+        let mut out = [0u8; IMAGE_HDR_LEN];
+        out[0..4].copy_from_slice(&IMAGE_MAGIC.to_le_bytes());
+        out[4..6].copy_from_slice(&self.flags.to_le_bytes());
+        out[6..8].copy_from_slice(&internal_key::KEY_FORMAT_VERSION.to_le_bytes());
+        out[8..12].copy_from_slice(&self.range_generation.to_le_bytes());
+        out[16..24].copy_from_slice(&self.highest_revision.to_le_bytes());
+        out[24..32].copy_from_slice(&self.compact_revision.to_le_bytes());
+        out[32..40].copy_from_slice(&self.compaction_floor.to_le_bytes());
+        out[40..IMAGE_HDR_LEN].copy_from_slice(&self.meta.encode());
+        out
+    }
+
+    pub fn decode(src: &[u8]) -> Option<Self> {
+        let src = src.get(..IMAGE_HDR_LEN)?;
+        if rd_u32(src, 0) != IMAGE_MAGIC || rd_u16(src, 6) != internal_key::KEY_FORMAT_VERSION {
+            return None;
+        }
+        Some(Self {
+            flags: rd_u16(src, 4),
+            range_generation: rd_u32(src, 8),
+            highest_revision: rd_u64(src, 16),
+            compact_revision: rd_u64(src, 24),
+            compaction_floor: rd_u64(src, 32),
+            meta: AppliedMeta::decode(src.get(40..)?)?,
+        })
+    }
+}
+
+/// The end of an image of `entries` entries.
+pub fn image_end(entries: u32) -> [u8; IMAGE_END_LEN] {
+    let mut out = [0u8; IMAGE_END_LEN];
+    out[0..2].copy_from_slice(&IMAGE_END.to_le_bytes());
+    out[2..6].copy_from_slice(&entries.to_le_bytes());
+    out
+}
+
+/// What an entry's six fixed bytes say.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ImageEntry {
+    /// `key_len` and `value_len` follow.
+    Record(usize, usize),
+    /// The end, after this many entries.
+    End(u32),
+}
+
+pub fn image_entry(fixed: &[u8; RECORD_FIXED]) -> ImageEntry {
+    let klen = rd_u16(fixed, 0);
+    let n = rd_u32(fixed, 2);
+    if klen == IMAGE_END {
+        ImageEntry::End(n)
+    } else {
+        ImageEntry::Record(klen as usize, n as usize)
+    }
+}
+
+/// A marker's length.
+pub const MARKER_LEN: usize = IMAGE_HDR_LEN;
+
+/// What a marker certifies: the runs of the store that wrote it, at this
+/// position.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Marker {
+    pub meta: AppliedMeta,
+    pub range_generation: u32,
+    pub highest_revision: u64,
+}
+
+/// The marker for what `state`'s manifest covers: `None` before any
+/// manifest covers a log position, or when `out` is short.
+pub fn encode_marker(state: &DiskState, out: &mut [u8]) -> Option<usize> {
+    if state.durable.index == 0 {
+        return None;
+    }
+    let hdr = ImageHeader {
+        flags: IMAGE_FLAG_MARKER,
+        range_generation: state.range_generation,
+        highest_revision: state.durable_highest,
+        compact_revision: state.durable_compact,
+        compaction_floor: state.compaction_floor,
+        meta: state.durable,
+    };
+    out.get_mut(..MARKER_LEN)?.copy_from_slice(&hdr.encode());
+    Some(MARKER_LEN)
+}
+
+/// Is `body` a marker, rather than an image that brings its records?
+pub fn is_marker(body: &[u8]) -> bool {
+    decode_marker(body).is_some()
+}
+
+pub fn decode_marker(body: &[u8]) -> Option<Marker> {
+    let hdr = ImageHeader::decode(body)?;
+    (hdr.flags & IMAGE_FLAG_MARKER != 0).then_some(Marker {
+        meta: hdr.meta,
+        range_generation: hdr.range_generation,
+        highest_revision: hdr.highest_revision,
+    })
+}
 
 /// Input records consumed per bounded `compact` step.
 // TUNE (rig): 128 records/step ≈ 6-8 ms of synchronous
@@ -565,12 +787,6 @@ pub const COMPACT_STEP_RECORDS: u64 = 32;
 /// safe to re-tune later without a format break.
 pub const FLUSH_STEP_RECORDS: u32 = 32;
 
-/// Records the recovery walk (rebuilding `highest_revision`) visits per
-/// `recover_step`; it resumes at the key it reached. Before recovery was
-/// stepped the whole walk ran inside one call — on a warm cache the
-/// whole store in one module step.
-pub const RECOVER_WALK_RECORDS: u32 = 512;
-
 /// 4 KiB chunks of a run recovery verifies per `recover_step` (256 KiB);
 /// the CRC and position carry across steps.
 pub const VERIFY_STEP_CHUNKS: u32 = 64;
@@ -592,8 +808,6 @@ const REC_VERIFY: u8 = 5;
 const REC_ORPHANS: u8 = 6;
 /// Loading each run's filter and index.
 const REC_FILTERS: u8 = 7;
-/// Walking the records for the revision high-water.
-const REC_WALK: u8 = 8;
 
 // `RecoverState::vstage`: a run's verification.
 /// Its header (and minimum length).
@@ -664,6 +878,9 @@ const STAGE_BODY: u8 = 2;
 const STAGE_FOOTER: u8 = 3;
 /// Submit the run's durability fence.
 const STAGE_RUN_SUBMIT: u8 = 4;
+/// An install's run takes the whole image: the records so far are written
+/// and released, and the flush waits for the next memtable of them.
+const STAGE_FEED: u8 = 5;
 // `*_PHASE_MAN_WRITE`:
 /// Write the manifest slot in place.
 const STAGE_MAN_WRITE: u8 = 0;
@@ -859,6 +1076,7 @@ fn map_storage(e: StorageError) -> StoreError {
     match e {
         // Not a fault: the provider continues the call next step.
         StorageError::Again => StoreError::Backpressure,
+        StorageError::NoSpace => StoreError::NoSpace,
         _ => StoreError::StorageFault,
     }
 }
@@ -1134,31 +1352,22 @@ pub struct ScanPageKey {
     pub shape: u8,
 }
 
-/// Multi-step snapshot capture bookkeeping.
+/// A whole-store copy under way ([`DiskStore::transfer_begin`]): read as
+/// of `header.meta.revision` while writes go on above it.
 #[repr(C)]
 #[derive(Clone, Copy)]
 struct CaptureState {
     active: bool,
     header_sent: bool,
-    /// A TRANSFER capture (`transfer_begin`): a portable copy for another
-    /// replica, read as of `as_of` while writes go on — not the exclusive
-    /// local capture, which holds apply and flush off for its duration.
-    transfer: bool,
-    /// Transfer: the counting pass (the header states the total) is
-    /// under way; the emitting pass follows it.
-    counting: bool,
-    range_generation: u32,
-    applied_index: u64,
+    /// Every record is out; the end is owed.
+    ending: bool,
+    /// What the image's header says, fixed when the copy began.
+    header: ImageHeader,
     /// Records emitted so far; also the resume-cursor value.
-    next_ordinal: u64,
-    total_entries: u64,
-    /// Transfer: the revision the copy is read as of — the store's
-    /// highest when it began. A version above it is a write applied
-    /// since, which the receiver replays from the log.
-    as_of: u64,
-    /// Transfer: the internal key a pass resumes AFTER (empty: the
-    /// start), so each step walks on from where the last one stopped
-    /// instead of from the first key.
+    emitted: u64,
+    /// The internal key the walk resumes AFTER (empty: the start), so each
+    /// step walks on from where the last one stopped instead of from the
+    /// first key.
     resume_len: u32,
     resume: [u8; MAX_ENCODED_KEY],
 }
@@ -1170,24 +1379,26 @@ struct CaptureState {
 struct InstallState {
     active: bool,
     header_done: bool,
-    /// `DESTROY_*`: the local files are being removed before the stream
-    /// is taken (0 once they are).
+    /// The stream ended whole: what is left is publishing it.
+    complete: bool,
+    /// `DESTROY_*`: the local files are being removed (0 once they are) —
+    /// before an image is taken, and after one was abandoned.
     destroy: u8,
-    _pad: u8,
+    /// The listing being deleted did not hold every file: list again.
+    destroy_more: bool,
     /// The listing being deleted, and how far.
     destroy_n: u32,
     destroy_at: u32,
+    /// What the request said the image is, held against its header.
     range_generation: u32,
     applied_index: u64,
     expected_offset: u64,
-    entry_count: u32,
     entries_done: u32,
-    snap_highest_revision: u64,
-    /// Committed clock frontier carried by the installing snapshot's
-    /// header; adopted with the rest of the state, since the installed
-    /// records' deadlines are absolute against it.
-    snap_clock_ms: u64,
-    snap_floor: u64,
+    /// The last key taken: the image's order is what lets one run hold it.
+    last_key_len: u32,
+    last_key: [u8; MAX_ENCODED_KEY],
+    /// The image's header, adopted once its end has been seen.
+    header: ImageHeader,
     partial_len: u32,
     _pad2: u32,
     partial: [u8; MAX_RECORD_LEN],
@@ -1245,6 +1456,8 @@ struct CompactState {
     /// front, newer than every input, so the inputs stay the run set's
     /// last `inputs` entries and the merge's saved positions stay theirs.
     inputs: u8,
+    /// Runs older than the inputs, left as they are.
+    older: u8,
     /// Carried dedup-walk context: the prefix run and its
     /// below-floor latch cross step boundaries with the positions —
     /// without them a resumed step would re-decide rule (a)/(b) from
@@ -1261,18 +1474,29 @@ struct ManifestBody<'a> {
     generation: u32,
     runs: &'a [RunMeta],
     floor: u64,
-    applied_index: u64,
-    applied_term: u64,
-    highest_revision: u64,
-    committed_clock_ms: u64,
+    highest: u64,
+    compact_revision: u64,
+    meta: AppliedMeta,
+}
+
+/// A manifest as read back ([`DiskStore::read_manifest`]), its runs apart.
+#[derive(Clone, Copy)]
+struct ManifestHead {
+    generation: u32,
+    run_count: u32,
+    floor: u64,
+    highest: u64,
+    compact_revision: u64,
+    meta: AppliedMeta,
 }
 
 /// A memtable position to undo a command to ([`DiskState::apply_mark`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ApplyMark {
-    mem_count: u32,
+    /// Records taken into the memtable since `init`: a flush that releases
+    /// earlier ones renumbers the slots, never this.
+    position: u64,
     overwrites: u32,
-    releases: u32,
     highest_revision: u64,
     compact_revision: u64,
 }
@@ -1310,18 +1534,10 @@ struct RecoverState {
     _pad: u32,
     voff: u64,
     floor: u64,
-    applied_index: u64,
-    applied_term: u64,
-    man_revision: u64,
-    man_clock: u64,
-    /// The record walk's high-water so far, and the key it reached.
     highest: u64,
-    walk_started: bool,
-    _pad2: u8,
-    walk_key_len: u16,
-    _pad3: u32,
+    compact_revision: u64,
+    meta: AppliedMeta,
     runs: [RunMeta; MAX_RUNS],
-    walk_key: [u8; MAX_ENCODED_KEY],
     /// The run listing: kept here, not on the stack, because a listing
     /// the FS answers part-way is continued into the same buffer.
     ids: [u32; MAX_LISTED_RUNS],
@@ -1367,22 +1583,17 @@ struct FlushState {
     run_id: u32,
     /// `mem_count` at flush start: the size of the frozen prefix.
     freeze_count: u32,
-    /// Applied position sampled from `pending_applied_*` at flush
-    /// start. The frozen prefix contains every apply up to exactly
-    /// this position (later applies land above the prefix), so it is
-    /// what the manifest publish records as durably covered.
-    applied_at_freeze: u64,
-    term_at_freeze: u64,
-    /// `highest_revision` at flush start. The frozen prefix plus the
-    /// existing runs contain every version at or below it, so it is
-    /// the read floor the manifest must restore after a truncated-WAL
-    /// restart — without it the revision clock restarts at the replay
-    /// tail and every run version sits invisibly "in the future".
-    revision_at_freeze: u64,
-    /// Committed clock frontier at flush start. Published with the
-    /// manifest so the recovered store's `now` matches the run set the
-    /// manifest names — the same discipline as `applied_at_freeze`.
-    clock_at_freeze: u64,
+    /// Records of the run written from memtables already released (an
+    /// install's: every other flush writes one memtable).
+    fed: u32,
+    /// `DiskState::pending` when the memtable was frozen: what the
+    /// manifest says the runs hold whole.
+    meta: AppliedMeta,
+    /// `highest_revision` and `compact_revision` then. A command that made
+    /// room part-way froze some of its own records, so `highest` may be
+    /// above `meta.revision`.
+    highest: u64,
+    compact_revision: u64,
     /// Records already written into the run.
     cursor: u32,
     out_blocks: u32,
@@ -1408,7 +1619,7 @@ struct FlushState {
     block: [u8; BLOCK_MAX_PAYLOAD],
 }
 
-/// The provider's whole in-memory state (~2.4 MB; heap-allocate
+/// The provider's whole in-memory state (~7.8 MiB; heap-allocate
 /// zeroed, then `init()`). Zeroed IS the valid empty state — `init`
 /// exists for explicit reuse.
 #[repr(C)]
@@ -1470,42 +1681,21 @@ pub struct DiskState {
     pub compaction_floor: u64,
     /// The revision a Compact command (etcd's) has retired history
     /// below. Reads under it are refused at once; the physical
-    /// compaction to it follows as maintenance. Rebuilt by replaying the
-    /// command, never persisted on its own.
+    /// compaction to it follows as maintenance. The manifest records it
+    /// with the position it belongs to.
     pub compact_revision: u64,
-    /// Raft position covered by the PUBLISHED manifest's run set —
-    /// what the last manifest recorded (recovered at boot, advanced on
-    /// flush publish). Everything at or below it is reconstructible
-    /// from the runs alone; the WAL tail beyond it is authoritative
-    /// for the rest. 0 = nothing durably covered yet.
-    pub durable_applied_index: u64,
-    pub durable_applied_term: u64,
-    /// Applied position stamped by the HOST (the module applying
-    /// committed entries) after each apply — the freshest position the
-    /// memtable content corresponds to. Sampled into `FlushState` at
-    /// flush start; never persisted directly.
-    pub pending_applied_index: u64,
-    pub pending_applied_term: u64,
-    /// Committed clock frontier stamped by the HOST on every tick it
-    /// applies — the state machine's `now` the durable state
-    /// corresponds to.
-    ///
-    /// It is persisted for the same reason the applied position is:
-    /// record deadlines are ABSOLUTE against this clock, so a store
-    /// recovered without it would resume at zero, make every record
-    /// whose deadline had passed visible again, and then re-age the
-    /// survivors from the start. The WAL tail usually carries a tick
-    /// that would repair this; "usually" is not a recovery guarantee.
-    pub committed_clock_ms: u64,
-    /// Revision high-water recorded by the PUBLISHED manifest (the
-    /// run-set's max version). Compaction republishes it unchanged;
-    /// only a flush publish advances it.
-    pub durable_highest_revision: u64,
-    /// Committed clock frontier recorded by the PUBLISHED manifest.
-    /// Compaction republishes it unchanged; only a flush publish
-    /// advances it, so it always names the clock the durable run set
-    /// actually corresponds to.
-    pub durable_clock_ms: u64,
+    /// What the host's state machine stood at after the last committed
+    /// entry it applied: the host overwrites it whole after each. A flush
+    /// samples it as it freezes the memtable.
+    pub pending: AppliedMeta,
+    /// What the PUBLISHED manifest says the run set holds whole: advanced
+    /// by a flush, restored at recovery. The log beyond its index is what
+    /// recovers the rest.
+    pub durable: AppliedMeta,
+    /// The manifest's `highest_revision` (no run holds a version above it)
+    /// and `compact_revision`.
+    pub durable_highest: u64,
+    durable_compact: u64,
     /// Run files retired by a completed compaction, awaiting physical
     /// deletion. Drained ONE per maintenance step ([`DiskStore::
     /// retire_step`]): a FAT32 delete frees the whole FAT chain
@@ -1516,14 +1706,23 @@ pub struct DiskState {
     /// orphans, which recovery already collects.
     pub retire_ids: [u32; MAX_RUNS],
     pub retire_count: u8,
+    /// See [`DiskState::device_full`].
+    device_full: bool,
     /// Retired runs left as orphans for recovery because the queue was
     /// full and their delete could not be taken at adoption.
     pub retire_orphaned: u32,
-    /// Memtable records overwritten in place, and flushed prefixes
-    /// released, since `init` (monotonic): what [`DiskState::undo_to`]
-    /// checks a mark against.
+    /// Memtable records released by flushes since `init`: with the records
+    /// in it now, the position [`ApplyMark`] names.
+    released: u64,
+    /// Where the last mark stands, and the records before it overwritten in
+    /// place since `init` (those an undo could not bring back).
+    marked: u64,
     overwrites: u32,
-    releases: u32,
+    /// The op in flight (`FLUSH`) may stand in part: applied again it goes
+    /// on from what it did, so a wait undoes nothing of it.
+    op_partial: bool,
+    /// What `span_move` remembers of this store's gate table (0: look).
+    pub span_gates: u8,
     pub runs: [RunMeta; MAX_RUNS],
     /// Per-run Bloom filters, index-aligned with `runs[0..run_count]`
     /// (newest first). Shifted in lockstep with `runs` on publish, so a
@@ -1532,31 +1731,11 @@ pub struct DiskState {
     /// Per-run sparse block indexes, index-aligned with `runs` exactly
     /// as `run_blooms` is.
     run_index: [[u8; RUN_INDEX_BYTES]; MAX_RUNS],
-    // ── Single-command read memo ──────────────────────────────────
-    //
-    // A SET of an EXISTING key costs THREE identical reads of the same
-    // record: `apply_put` -> `get_live`, then `update_existing` ->
-    // `read_latest`, then the expiry path -> `read_latest` again. While
-    // everything lived in the memtable that was three binary searches
-    // and invisible. Once a run exists each one is a full sequential
-    // block scan of that run, and the rig measured a single such
-    // command at **46 ms** — three scans at ~15 ms, which is exactly
-    // three times the 11-15 ms a single scan cost before.
-    //
-    // The memo collapses them to one. It is deliberately the SMALLEST
-    // possible cache: one entry, scoped to a single command, killed by
-    // any write. `DiskMaterializer::new` clears it (one per command)
-    // and `put_version` clears it on every successful apply, so a
-    // read-after-write inside one command — a TXN touching the same key
-    // twice — re-reads rather than serving a stale record. A stale hit
-    // here would be silent corruption, so the invalidation is
-    // deliberately blunt rather than clever.
-    //
-    // Storage lives HERE rather than in `DiskMaterializer` because the
-    // materializer is stack-allocated per command in a PIC module whose
-    // frame already carries two 8 KiB scratch buffers; ~4.4 KB more on
-    // that stack is a risk, while in this arena-resident struct it is
-    // noise against 2.4 MB.
+    // The last point read of the command in flight: one that reads a key
+    // and then removes it, or reads it twice, reads it from the runs once.
+    // Cleared at each command and by every write, so it never outlives what
+    // it describes. Kept here rather than in `DiskMaterializer`, which is
+    // built on a module's bounded stack.
     pub memo_valid: bool,
     pub memo_found: bool,
     memo_key_len: u16,
@@ -1602,12 +1781,12 @@ pub struct DiskState {
 }
 
 impl DiskState {
-    /// The revision the most recent flush froze the memtable at (0: none
-    /// yet): everything at or below it is in that flush's run once it
+    /// The log index the most recent flush froze the memtable at (0: none
+    /// yet): the store holds everything at or below it once that flush
     /// publishes. A command log opens a segment there
     /// (`command_log.rs`).
     pub fn last_freeze(&self) -> u64 {
-        self.flush.revision_at_freeze
+        self.flush.meta.index
     }
 
     /// Is a flush draining the memtable? Its frozen prefix stays counted
@@ -1617,10 +1796,65 @@ impl DiskState {
         self.flush.active
     }
 
-    /// Is a snapshot capture or a REPLACE install holding the apply
-    /// exclusion? Every write is refused (backpressure) until it ends.
+    /// The device had no room for the last thing a flush or a merge wrote.
+    /// Everything held still reads; a write that needs the memtable
+    /// emptied waits until there is room again.
+    pub fn device_full(&self) -> bool {
+        self.device_full
+    }
+
+    /// Queue a run file nothing references for deletion
+    /// ([`DiskStore::retire_step`]). Full, the queue leaves it an orphan,
+    /// which recovery deletes.
+    fn retire(&mut self, id: u32) {
+        match self.retire_ids.get_mut(self.retire_count as usize) {
+            Some(slot) => {
+                *slot = id;
+                self.retire_count += 1;
+            }
+            None => self.retire_orphaned = self.retire_orphaned.wrapping_add(1),
+        }
+    }
+
+    /// How many of the newest runs a merge takes: those of a size, so that
+    /// a record is rewritten once per doubling of the store and not once
+    /// per flush. A run joins while it holds at most [`MERGE_RATIO`] times
+    /// the records of all the newer ones together; counted in records, a
+    /// run of tombstones weighs what it can reclaim.
+    fn merge_window(&self) -> usize {
+        let mut n = 0usize;
+        let mut newer = 0u64;
+        for run in self.runs.iter().take(self.run_count as usize) {
+            let records = u64::from(run.record_count);
+            if n > 0 && records > MERGE_RATIO * newer {
+                break;
+            }
+            newer += records;
+            n += 1;
+        }
+        n
+    }
+
+    /// Should maintenance merge runs now ([`DiskStore::merge`])? Not while
+    /// the device is full, where a merge cannot have the room it needs.
+    pub fn merge_due(&self) -> bool {
+        !self.device_full && self.merge_window() >= MERGE_RUNS
+    }
+
+    /// Is an install holding the store? Every write is refused
+    /// (backpressure) until it ends.
     pub fn apply_excluded(&self) -> bool {
-        (self.capture.active && !self.capture.transfer) || self.install.active
+        self.install.active
+    }
+
+    /// Would a flush publish anything: records, or a position the manifest
+    /// does not say yet? (An abandoned install's files count: the flush
+    /// deletes them.)
+    pub fn flush_due(&self) -> bool {
+        self.mem_count > 0
+            || self.pending != self.durable
+            || self.compact_revision != self.durable_compact
+            || self.install.destroy != 0
     }
 
     /// A compaction under way: `(its floor, the input ordinal it has
@@ -1651,8 +1885,7 @@ impl DiskState {
     /// may be refused still for want of a run slot, or an empty memtable).
     pub fn flush_may_start(&self) -> bool {
         let merge_allows = !self.compact.active || self.compact_pausable();
-        let capture_allows = !self.capture.active || self.capture.transfer;
-        !self.flush.active && merge_allows && capture_allows && !self.install.active
+        !self.flush.active && merge_allows && !self.install.active
     }
 
     /// The revision below which a historical read is refused: the
@@ -1673,80 +1906,114 @@ impl DiskState {
         self.highest_revision = 0;
         self.compaction_floor = 0;
         self.compact_revision = 0;
-        self.durable_applied_index = 0;
-        self.durable_applied_term = 0;
-        self.pending_applied_index = 0;
-        self.pending_applied_term = 0;
-        self.committed_clock_ms = 0;
-        self.durable_highest_revision = 0;
-        self.durable_clock_ms = 0;
+        self.pending = AppliedMeta::ZERO;
+        self.durable = AppliedMeta::ZERO;
+        self.durable_highest = 0;
+        self.durable_compact = 0;
         self.retire_ids = [0; MAX_RUNS];
         self.retire_count = 0;
+        self.device_full = false;
         self.runs = [RunMeta::empty(); MAX_RUNS];
         self.capture.active = false;
         self.compact.active = false;
         self.install.active = false;
+        self.install.complete = false;
+        self.install.destroy = 0;
         self.flush.active = false;
         self.scan_reset();
         self.range_reset();
         // No block held: an id may name another file after a reset.
         *self.point.get_mut() = Merge::idle();
         self.memo_valid = false;
+        self.released = 0;
+        self.marked = 0;
+        self.op_partial = false;
+        self.span_gates = 0;
     }
 
-    /// Where the memtable stands before a command is applied: a command
-    /// whose storage read the device deferred is undone to here and
-    /// applied again, whole, on a later step ([`Self::undo_to`]).
-    pub fn apply_mark(&self) -> ApplyMark {
+    /// Where the store stands before a command is applied: one that is
+    /// refused, or whose storage read the device deferred, is undone to here
+    /// ([`Self::undo_to`]).
+    pub fn apply_mark(&mut self) -> ApplyMark {
+        self.marked = self.released + u64::from(self.mem_count);
+        self.op_partial = false;
         ApplyMark {
-            mem_count: self.mem_count,
+            position: self.marked,
             overwrites: self.overwrites,
-            releases: self.releases,
             highest_revision: self.highest_revision,
             compact_revision: self.compact_revision,
         }
     }
 
-    /// Undo every write since `mark` — the records a command added — so
-    /// the command can be applied again from the start once the device
-    /// has the bytes its reads were waiting for. `true` when undone;
-    /// `false` when it cannot be (a record was overwritten in place, or a
-    /// flushed prefix was released, since the mark): the caller then
-    /// fails closed exactly as it would have on the fault.
+    /// Has nothing been written since `mark`?
+    pub fn stands_at(&self, mark: &ApplyMark) -> bool {
+        self.released + u64::from(self.mem_count) == mark.position
+            && self.overwrites == mark.overwrites
+            && self.compact_revision == mark.compact_revision
+    }
+
+    /// Was the memtable empty at `mark`?
+    pub fn began_empty(&self, mark: &ApplyMark) -> bool {
+        mark.position == self.released
+    }
+
+    /// The op in flight may stand in part (see `op_partial`).
+    pub fn mark_partial(&mut self) {
+        self.op_partial = true;
+    }
+
+    pub fn op_partial(&self) -> bool {
+        self.op_partial
+    }
+
+    /// Undo every write since `mark`: the records a command added, its own
+    /// overwrites of them included. `false` when it cannot be (a record from
+    /// before the mark was overwritten in place, or some of the command's
+    /// own were published): the caller then fails closed.
+    ///
+    /// An op that may stand in part is left as it stands.
     ///
     /// A flush that started during the command froze the command's own
     /// records into its prefix: it is abandoned (nothing it wrote is
     /// published; its run is an orphan, and the next flush re-derives the
     /// same id).
     pub fn undo_to(&mut self, mark: &ApplyMark) -> bool {
-        if self.overwrites != mark.overwrites
-            || self.releases != mark.releases
-            || self.mem_count < mark.mem_count
-        {
+        if self.op_partial {
+            return true;
+        }
+        let Some(keep) = mark.position.checked_sub(self.released) else {
+            return false;
+        };
+        if self.overwrites != mark.overwrites || u64::from(self.mem_count) < keep {
             return false;
         }
-        if self.flush.active && self.flush.freeze_count > mark.mem_count {
+        let keep = keep as u32;
+        if self.flush.active && self.flush.freeze_count > keep {
             self.flush.active = false;
             self.flush.phase = FLUSH_PHASE_RECORDS;
             self.flush.stage = STAGE_CREATE;
         }
-        let count = self.mem_count as usize;
-        let keep = mark.mem_count;
-        let mut w = 0usize;
-        for r in 0..count.min(MEMTABLE_MAX_ENTRIES) {
-            let slot = self.order[r];
-            if u32::from(slot) < keep {
-                self.order[w] = slot;
-                w += 1;
+        if self.mem_count > keep {
+            let count = self.mem_count as usize;
+            let mut w = 0usize;
+            for r in 0..count.min(MEMTABLE_MAX_ENTRIES) {
+                let slot = self.order[r];
+                if u32::from(slot) < keep {
+                    self.order[w] = slot;
+                    w += 1;
+                }
             }
+            self.mem_count = keep;
+            // A walk the command made may hold back a record of its own.
+            self.range_reset();
         }
-        self.mem_count = keep;
         self.highest_revision = mark.highest_revision;
         self.compact_revision = mark.compact_revision;
-        // The single-command memo may describe a record just removed. The
-        // walk memos are key-exact and re-derive their memtable position
-        // on every call, so they stand.
+        // The single-command memo may describe a record just removed, and
+        // the gate table may have been written. The walk memos are key-exact
+        // and re-derive their memtable position on every call, so they stand.
         self.memo_valid = false;
+        self.span_gates = 0;
         true
     }
 
@@ -2064,9 +2331,9 @@ impl DiskState {
     /// the tail of a step that has just done real I/O, not a new
     /// unbounded action.
     fn release_flushed(&mut self, freeze: u32) {
-        self.releases = self.releases.wrapping_add(1);
         let count = self.mem_count as usize;
         let freeze = (freeze as usize).min(count);
+        self.released += freeze as u64;
         if freeze == count {
             self.mem_count = 0;
             return;
@@ -2104,26 +2371,19 @@ impl DiskState {
             return Err(StoreError::StorageFault);
         }
         if pos < count && self.mem_key(pos) == key {
-            // In-place overwrite of an already-present encoded key.
-            // Reachable only from replay repair (`put_version` falls
-            // through to an exact-encoded-key rewrite when the
-            // materialization does NOT verify byte-for-byte).
-            //
-            // If that slot is inside a running flush's frozen prefix,
-            // the run being written may already contain the OLD bytes,
-            // and completing the flush would publish them and then drop
-            // the corrected memtable entry — the repair would be
-            // silently undone. So the flush loses: abandon it here.
-            //
-            // Abandoning is free and safe. Nothing has been published:
-            // the partial run is an unreferenced orphan that `recover()`
-            // collects, and the next attempt re-derives the same run id
-            // (`next_run_id` only advances on publish) so `create_fresh`
-            // truncates it. The memtable still holds every record.
-            if self.flush.active && (self.order[pos] as u32) < self.flush.freeze_count {
+            // The same key at the same revision: one op writing a
+            // bookkeeping record again, or a replayed entry over what a
+            // flushed prefix still holds. A running flush may have written
+            // the OLD bytes of a record in its frozen prefix, and would
+            // publish them and drop the new ones: it is abandoned, which
+            // costs an orphan run and loses nothing.
+            let slot = u32::from(self.order[pos]);
+            if self.flush.active && slot < self.flush.freeze_count {
                 self.flush.active = false;
             }
-            self.overwrites = self.overwrites.wrapping_add(1);
+            if self.released + u64::from(slot) < self.marked {
+                self.overwrites = self.overwrites.wrapping_add(1);
+            }
             let e = &mut self.entries[self.order[pos] as usize];
             e.value_len = value.len() as u32;
             e.value[..value.len()].copy_from_slice(value);
@@ -2509,16 +2769,15 @@ impl RunScan {
                 self.next_block_off = block_end;
                 return self.parse_record();
             }
-            // ONE read per block: header, payload and CRC together.
-            // The payload length is not known until the header is
-            // parsed, so the read is speculative — the largest block
-            // there can be, clamped to the file — and the surplus is
-            // ignored. Every storage read is a full FS call (~190 us on
-            // FAT32/NVMe, rig-measured); separate header/payload/CRC
-            // reads would triple the dominant cost of every run-backed
-            // lookup, so the block travels in one.
+            // ONE read for a block of the usual size: header, payload and
+            // CRC together. The payload length is not known until the
+            // header is parsed, so the read is speculative — a full block,
+            // clamped to the file — and the surplus is ignored. Every
+            // storage read is a full FS call (~190 us on FAT32/NVMe,
+            // rig-measured); only a record too large for a full block, in a
+            // block of its own, costs a second one.
             let remaining = self.file_end.saturating_sub(self.next_block_off);
-            let want = (BLOCK_OVERHEAD + BLOCK_MAX_PAYLOAD).min(remaining as usize);
+            let want = (BLOCK_OVERHEAD + BLOCK_TARGET).min(remaining as usize);
             if want < BLOCK_OVERHEAD {
                 return Err(StoreError::StorageFault);
             }
@@ -2535,7 +2794,7 @@ impl RunScan {
                 self.run_id,
                 self.run_digest,
                 self.next_block_off,
-                &mut self.buf[..want],
+                &mut self.buf,
             );
             if cached.is_none() {
                 read_exact(
@@ -2553,8 +2812,18 @@ impl RunScan {
                 return Err(StoreError::StorageFault);
             }
             let block_end = self.next_block_off + (BLOCK_OVERHEAD + payload_len) as u64;
-            if block_end > self.data_end || BLOCK_OVERHEAD + payload_len > want {
+            if block_end > self.data_end {
                 return Err(StoreError::StorageFault);
+            }
+            if cached.is_none() && BLOCK_OVERHEAD + payload_len > want {
+                read_exact(
+                    storage,
+                    FileKind::Run,
+                    self.run_id,
+                    self.next_block_off + want as u64,
+                    &mut self.buf[want..BLOCK_OVERHEAD + payload_len],
+                )?;
+                self.blocks_loaded = self.blocks_loaded.saturating_add(1);
             }
             let payload = 8..8 + payload_len;
             if crc32(&self.buf[payload.clone()]) != rd_u32(&self.buf, payload.end) {
@@ -3104,10 +3373,9 @@ impl<'a, S: RunStorage> DiskStore<'a, S> {
             generation: new_gen,
             runs,
             floor,
-            applied_index,
-            applied_term,
-            highest_revision,
-            committed_clock_ms,
+            highest,
+            compact_revision,
+            meta,
         } = *m;
         buf[0..4].copy_from_slice(&MANIFEST_MAGIC.to_le_bytes());
         buf[4..6].copy_from_slice(&MANIFEST_FORMAT_VERSION.to_le_bytes());
@@ -3117,10 +3385,9 @@ impl<'a, S: RunStorage> DiskStore<'a, S> {
         buf[12..16].copy_from_slice(&new_gen.to_le_bytes());
         buf[16..20].copy_from_slice(&(runs.len() as u32).to_le_bytes());
         buf[20..28].copy_from_slice(&floor.to_le_bytes());
-        buf[28..36].copy_from_slice(&applied_index.to_le_bytes());
-        buf[36..44].copy_from_slice(&applied_term.to_le_bytes());
-        buf[44..52].copy_from_slice(&highest_revision.to_le_bytes());
-        buf[52..60].copy_from_slice(&committed_clock_ms.to_le_bytes());
+        buf[28..36].copy_from_slice(&highest.to_le_bytes());
+        buf[36..44].copy_from_slice(&compact_revision.to_le_bytes());
+        buf[44..MANIFEST_HDR_LEN].copy_from_slice(&meta.encode());
         let mut p = MANIFEST_HDR_LEN;
         for r in runs {
             buf[p..p + 4].copy_from_slice(&r.id.to_le_bytes());
@@ -3339,60 +3606,33 @@ impl<'a, S: RunStorage> DiskStore<'a, S> {
         self.state.io_wait = false;
         if !self.state.flush.active {
             if (self.state.compact.active && !self.state.compact_pausable())
-                || (self.state.capture.active && !self.state.capture.transfer)
                 || (self.state.install.active && !ignore_install)
             {
                 return Err(StoreError::Backpressure);
             }
-            if self.state.mem_count == 0 {
+            if !self.state.install.active && self.state.install.destroy != 0 {
+                // An abandoned install's files: gone before anything new is
+                // written, so no restart can find part of the image.
+                if let Err(e) = self.install_destroy() {
+                    self.state.io_wait = e == StoreError::Backpressure;
+                    return Err(e);
+                }
+            }
+            if !self.state.flush_due() && !self.state.install.complete {
                 return Ok(Progress::Done);
             }
-            if self.state.run_count as usize >= MAX_RUNS {
+            if self.state.mem_count > 0 && self.state.run_count as usize >= MAX_RUNS {
                 // Run set is full: compaction must merge before another
                 // flush can be accepted. Never drop.
                 return Err(StoreError::Backpressure);
             }
-            let id = self.state.next_run_id.max(1);
-            let freeze = self.state.mem_count;
-            self.state.flush.active = true;
-            self.state.flush.applied_at_freeze = self.state.pending_applied_index;
-            self.state.flush.term_at_freeze = self.state.pending_applied_term;
-            self.state.flush.revision_at_freeze = self.state.highest_revision;
-            self.state.flush.clock_at_freeze = self.state.committed_clock_ms;
-            self.state.flush.phase = FLUSH_PHASE_RECORDS;
-            self.state.flush.stage = STAGE_CREATE;
-            self.state.flush.part = 0;
-            self.state.flush.ticket = 0;
-            self.state.flush.pending_gen = 0;
-            self.state.flush.pending_slot = 0;
-            self.state.flush.pending_len = 0;
-            self.state.flush.pending_crc = 0;
-            self.state.flush.run_id = id;
-            self.state.flush.freeze_count = freeze;
-            self.state.flush.cursor = 0;
-            self.state.flush.out_blocks = 0;
-            self.state.flush.crc_state = CRC32_INIT;
-            self.state.flush.block_recs = 0;
-            self.state.flush.fill = 0;
-            self.state.flush.chunks = 0;
-            self.state.flush.bloom = [0u8; BLOOM_BYTES];
-            self.state.flush.index.fill(0);
-            self.state.flush.blk_has_first = false;
-            self.state.flush.out_len = 0;
-            self.state.flush.smallest_off = 0;
-            self.state.flush.largest_off = 0;
-            // Freeze the sorted view. From here the flush reads its own
-            // snapshot, so concurrent inserts cannot disturb it.
-            for (d, o) in self
-                .state
-                .flush
-                .slots
-                .iter_mut()
-                .zip(self.state.order.iter())
-                .take(freeze as usize)
-            {
-                *d = *o;
-            }
+            self.flush_open();
+        } else if self.state.flush.stage == STAGE_FEED
+            && self.state.flush.phase == FLUSH_PHASE_RECORDS
+        {
+            // The install has the next of its run's records, or its end.
+            self.flush_freeze();
+            self.state.flush.stage = STAGE_BODY;
         }
         let phase = self.state.flush.phase;
         let stepped = match phase {
@@ -3402,11 +3642,15 @@ impl<'a, S: RunStorage> DiskStore<'a, S> {
             _ => self.flush_run_stages(),
         };
         match stepped {
-            Ok(p) => Ok(p),
-            Err(StoreError::Backpressure) => {
+            Ok(p) => {
+                self.state.device_full = false;
+                Ok(p)
+            }
+            Err(e @ (StoreError::Backpressure | StoreError::NoSpace)) => {
                 // The device could not take this stage now. The flush
                 // stands where it is; the next step asks the same action.
                 self.state.io_wait = true;
+                self.state.device_full = e == StoreError::NoSpace;
                 Err(StoreError::Backpressure)
             }
             Err(e) => {
@@ -3421,6 +3665,78 @@ impl<'a, S: RunStorage> DiskStore<'a, S> {
                 Err(e)
             }
         }
+    }
+
+    /// Begin a flush. With nothing in the memtable it writes no run: only
+    /// a manifest, naming the same runs at the position they are now known
+    /// to hold whole (a log of entries that wrote nothing must still be
+    /// trimmed behind it).
+    fn flush_open(&mut self) {
+        let f = &mut self.state.flush;
+        f.active = true;
+        f.part = 0;
+        f.ticket = 0;
+        f.pending_gen = self.state.generation + 1;
+        f.pending_slot = 0;
+        f.pending_len = 0;
+        f.pending_crc = 0;
+        f.run_id = self.state.next_run_id.max(1);
+        f.fed = 0;
+        f.out_blocks = 0;
+        f.crc_state = CRC32_INIT;
+        f.block_recs = 0;
+        f.fill = 0;
+        f.chunks = 0;
+        f.bloom = [0u8; BLOOM_BYTES];
+        f.index.fill(0);
+        f.blk_has_first = false;
+        f.out_len = 0;
+        f.smallest_off = 0;
+        f.largest_off = 0;
+        if self.state.mem_count > 0 {
+            f.phase = FLUSH_PHASE_RECORDS;
+            f.stage = STAGE_CREATE;
+        } else {
+            f.phase = FLUSH_PHASE_MAN_WRITE;
+            f.stage = STAGE_MAN_WRITE;
+        }
+        self.flush_freeze();
+    }
+
+    /// Freeze the memtable as it stands. From here the flush reads its own
+    /// snapshot of the sorted view, so concurrent inserts cannot disturb
+    /// it; and its manifest will say what the store holds now.
+    fn flush_freeze(&mut self) {
+        let freeze = self.state.mem_count;
+        self.state.flush.freeze_count = freeze;
+        self.state.flush.cursor = 0;
+        self.state.flush.meta = self.state.pending;
+        self.state.flush.highest = self.state.highest_revision;
+        self.state.flush.compact_revision = self.state.compact_revision;
+        for (d, o) in self
+            .state
+            .flush
+            .slots
+            .iter_mut()
+            .zip(self.state.order.iter())
+            .take(freeze as usize)
+        {
+            *d = *o;
+        }
+    }
+
+    /// The run the flush under way writes: `None` for one that only moves
+    /// the manifest's position.
+    fn flush_run(&self) -> Option<RunMeta> {
+        let f = &self.state.flush;
+        let record_count = f.fed + f.freeze_count;
+        (record_count > 0).then_some(RunMeta {
+            id: f.run_id,
+            record_count,
+            file_len: f.pending_len,
+            digest: f.pending_crc,
+            _pad: 0,
+        })
     }
 
     /// The run file's stages: create, header, records, footer, fence
@@ -3449,6 +3765,15 @@ impl<'a, S: RunStorage> DiskStore<'a, S> {
         if self.state.flush.stage == STAGE_BODY {
             match self.flush_step_records()? {
                 Some(p) => return Ok(p),
+                None if self.state.install.active && !self.state.install.complete => {
+                    // More of the image is due: the same run takes it.
+                    let n = self.state.flush.freeze_count;
+                    self.state.release_flushed(n);
+                    self.state.flush.fed += n;
+                    self.state.flush.freeze_count = 0;
+                    self.state.flush.stage = STAGE_FEED;
+                    return Ok(Progress::Done);
+                }
                 None => {
                     self.state.flush.stage = STAGE_FOOTER;
                     self.state.flush.part = 0;
@@ -3462,7 +3787,7 @@ impl<'a, S: RunStorage> DiskStore<'a, S> {
                     self.storage,
                     id,
                     self.state.flush.part,
-                    self.state.flush.freeze_count,
+                    self.state.flush.fed + self.state.flush.freeze_count,
                     self.state.flush.out_blocks,
                     self.state.flush.smallest_off,
                     self.state.flush.largest_off,
@@ -3624,32 +3949,20 @@ impl<'a, S: RunStorage> DiskStore<'a, S> {
             self.state.flush.stage = STAGE_MAN_WRITE;
         }
         if self.state.flush.stage == STAGE_MAN_WRITE {
-            let meta = RunMeta {
-                id: self.state.flush.run_id,
-                record_count: self.state.flush.freeze_count,
-                file_len: self.state.flush.pending_len,
-                digest: self.state.flush.pending_crc,
-                _pad: 0,
-            };
-            let mut new_runs = [RunMeta::empty(); MAX_RUNS];
-            new_runs[0] = meta;
-            let old_count = self.state.run_count as usize;
-            for (d, r) in new_runs
-                .iter_mut()
-                .skip(1)
-                .zip(self.state.runs.iter())
-                .take(old_count)
-            {
+            let mut runs = [RunMeta::empty(); MAX_RUNS];
+            let mut n = 0usize;
+            let old = self.state.runs.iter().take(self.state.run_count as usize);
+            for (d, r) in runs.iter_mut().zip(self.flush_run().iter().chain(old)) {
                 *d = *r;
+                n += 1;
             }
             let body = ManifestBody {
                 generation: self.state.flush.pending_gen,
-                runs: new_runs.get(..old_count + 1).unwrap_or(&[]),
+                runs: runs.get(..n).unwrap_or(&[]),
                 floor: self.state.compaction_floor,
-                applied_index: self.state.flush.applied_at_freeze,
-                applied_term: self.state.flush.term_at_freeze,
-                highest_revision: self.state.flush.revision_at_freeze,
-                committed_clock_ms: self.state.flush.clock_at_freeze,
+                highest: self.state.flush.highest,
+                compact_revision: self.state.flush.compact_revision,
+                meta: self.state.flush.meta,
             };
             if Self::manifest_write(self.storage, slot, &body)? {
                 self.state.slot_unnamed |= slot_bit(slot);
@@ -3709,41 +4022,28 @@ impl<'a, S: RunStorage> DiskStore<'a, S> {
             self.state.flush.stage = STAGE_MAN_NAME;
         }
         self.publish_slot_name(self.state.flush.pending_slot)?;
-        let meta = RunMeta {
-            id: self.state.flush.run_id,
-            record_count: self.state.flush.freeze_count,
-            file_len: self.state.flush.pending_len,
-            digest: self.state.flush.pending_crc,
-            _pad: 0,
-        };
-        let mut new_runs = [RunMeta::empty(); MAX_RUNS];
-        new_runs[0] = meta;
-        let old_count = self.state.run_count as usize;
-        new_runs[1..1 + old_count].copy_from_slice(&self.state.runs[..old_count]);
-        // The filters MUST move exactly as `runs` moves — an
-        // index-misaligned filter would answer for the wrong run, and a
-        // false negative there is a silent lost read, not a slow one.
-        let mut new_blooms = [[0u8; BLOOM_BYTES]; MAX_RUNS];
-        new_blooms[0] = self.state.flush.bloom;
-        new_blooms[1..1 + old_count].copy_from_slice(&self.state.run_blooms[..old_count]);
-        self.state.run_blooms = new_blooms;
-        // In place: sixteen indexes are ~320 KiB, which no
-        // stack frame may hold on bare metal.
-        self.state.run_index.copy_within(0..old_count, 1);
-        self.state.run_index[0].copy_from_slice(&self.state.flush.index);
-        for slot in self.state.run_index.iter_mut().skip(1 + old_count) {
-            slot.fill(0);
+        if let Some(meta) = self.flush_run() {
+            // The filters MUST move exactly as `runs` moves — an
+            // index-misaligned filter would answer for the wrong run, and a
+            // false negative there is a silent lost read, not a slow one.
+            // In place: together they are ~340 KiB, which no stack frame may
+            // hold on bare metal.
+            let old = (self.state.run_count as usize).min(MAX_RUNS - 1);
+            self.state.runs.copy_within(0..old, 1);
+            self.state.run_blooms.copy_within(0..old, 1);
+            self.state.run_index.copy_within(0..old, 1);
+            self.state.runs[0] = meta;
+            self.state.run_blooms[0] = self.state.flush.bloom;
+            self.state.run_index[0] = self.state.flush.index;
+            self.state.run_count = old as u32 + 1;
+            self.state.next_run_id = meta.id + 1;
         }
-        self.state.runs = new_runs;
-        self.state.run_count = (old_count + 1) as u32;
         self.state.generation = new_gen;
         self.state.manifest_slot = self.state.flush.pending_slot;
-        self.state.next_run_id = self.state.flush.run_id + 1;
         self.state.flush.active = false;
-        self.state.durable_applied_index = self.state.flush.applied_at_freeze;
-        self.state.durable_applied_term = self.state.flush.term_at_freeze;
-        self.state.durable_highest_revision = self.state.flush.revision_at_freeze;
-        self.state.durable_clock_ms = self.state.flush.clock_at_freeze;
+        self.state.durable = self.state.flush.meta;
+        self.state.durable_highest = self.state.flush.highest;
+        self.state.durable_compact = self.state.flush.compact_revision;
         // Back to the resting phase. Leaving it at MANIFEST_SYNC would
         // make `flush_phase()` lie to diagnostics after a completed
         // flush, and would leave a stale ticket one missed `active`
@@ -3843,7 +4143,12 @@ impl<'a, S: RunStorage> DiskStore<'a, S> {
         // stage where it stood; the next call asks the same action.
         for (bit, slot) in [(1u8, MANIFEST_SLOT_A), (2u8, MANIFEST_SLOT_B)] {
             if self.state.prepared & bit == 0 {
-                if self.manifest_slot_prepare(slot)? {
+                let done = match self.manifest_slot_prepare(slot) {
+                    // Asked again once there is room, like any wait.
+                    Err(StoreError::NoSpace) => return Err(StoreError::Backpressure),
+                    r => r?,
+                };
+                if done {
                     self.state.prepared |= bit;
                     self.state.prep_stage = PREP_CREATE;
                 }
@@ -3950,8 +4255,6 @@ impl<'a, S: RunStorage> DiskStore<'a, S> {
             self.state.rec.listed = 0;
             self.state.rec.idx = 0;
             self.state.rec.max_seen_id = 0;
-            self.state.rec.walk_started = false;
-            self.state.rec.highest = 0;
         }
         loop {
             match self.state.rec.phase {
@@ -4006,22 +4309,20 @@ impl<'a, S: RunStorage> DiskStore<'a, S> {
                         if self.state.rec.has_bad && self.state.rec.bad_slot == slot {
                             continue;
                         }
-                        let Some((gen, f, rc, rs, ai, at, hr, clock)) = self.read_manifest(slot)?
-                        else {
+                        let Some((m, runs)) = self.read_manifest(slot)? else {
                             continue;
                         };
-                        if !found || gen > self.state.rec.winner_gen {
+                        if !found || m.generation > self.state.rec.winner_gen {
                             found = true;
                             let r = &mut self.state.rec;
-                            r.winner_gen = gen;
+                            r.winner_gen = m.generation;
                             r.winner_slot = slot;
-                            r.floor = f;
-                            r.run_count = rc as u32;
-                            r.runs = rs;
-                            r.applied_index = ai;
-                            r.applied_term = at;
-                            r.man_revision = hr;
-                            r.man_clock = clock;
+                            r.floor = m.floor;
+                            r.run_count = m.run_count;
+                            r.runs = runs;
+                            r.highest = m.highest;
+                            r.compact_revision = m.compact_revision;
+                            r.meta = m.meta;
                         }
                     }
                     self.state.rec.has_winner = found;
@@ -4149,7 +4450,7 @@ impl<'a, S: RunStorage> DiskStore<'a, S> {
                         self.state.rec.phase = REC_FILTERS;
                     } else {
                         self.state.next_run_id = self.state.rec.max_seen_id + 1;
-                        self.state.rec.phase = REC_WALK;
+                        return Ok(true);
                     }
                 }
                 REC_FILTERS => {
@@ -4182,100 +4483,23 @@ impl<'a, S: RunStorage> DiskStore<'a, S> {
                     self.state.generation = r.winner_gen.max(if r.has_bad { r.bad_gen } else { 0 });
                     self.state.manifest_slot = r.winner_slot;
                     self.state.compaction_floor = r.floor;
-                    self.state.durable_applied_index = r.applied_index;
-                    self.state.durable_applied_term = r.applied_term;
-                    // Baseline for the next flush: nothing newer than the
-                    // manifest has been applied yet at recovery time.
-                    self.state.pending_applied_index = r.applied_index;
-                    self.state.pending_applied_term = r.applied_term;
-                    // Restore the revision clock to the run-set's high
-                    // water: the WAL tail beyond the manifest replays ON TOP
-                    // of this, so run content stays visible and new versions
-                    // keep ascending. Without this, a truncated WAL restarts
-                    // the clock at the tail and every run version is
-                    // "future".
-                    self.state.durable_highest_revision = r.man_revision;
-                    self.state.highest_revision = self.state.highest_revision.max(r.man_revision);
-                    // Resume the clock the runs' deadlines are measured
-                    // against. A WAL tick replayed on top only ever moves
-                    // it forward (the host latches the maximum), so
-                    // recovering it here can never place the clock ahead of
-                    // the log.
-                    self.state.durable_clock_ms = r.man_clock;
-                    self.state.committed_clock_ms = self.state.committed_clock_ms.max(r.man_clock);
                     self.state.next_run_id = r.max_seen_id + 1;
-                    self.state.rec.phase = REC_WALK;
-                }
-                REC_WALK => {
-                    // Rebuild `highest_revision` from the surviving records
-                    // (the walk also re-validates every block CRC), a
-                    // bounded slice per call, resuming at the key it
-                    // reached (inclusive: a key seen twice changes no max).
-                    self.state.recover_refusal = 8;
-                    if self.recover_walk()? {
-                        self.state.highest_revision = self.state.rec.highest;
-                        return Ok(true);
-                    }
-                    return Ok(false);
+                    // The log beyond `meta.index` replays on top of exactly
+                    // what the host stood at there. The runs may hold
+                    // versions past it (a command that made itself room
+                    // published part of its writes), up to `highest`.
+                    self.state.durable = r.meta;
+                    self.state.pending = r.meta;
+                    self.state.durable_highest = r.highest;
+                    self.state.highest_revision = r.highest;
+                    self.state.durable_compact = r.compact_revision;
+                    self.state.compact_revision = r.compact_revision;
+                    return Ok(true);
                 }
                 _ => {
                     self.state.rec.phase = REC_IDLE;
                     return Err(StoreError::StorageFault);
                 }
-            }
-        }
-    }
-
-    /// One slice of the recovery walk: `Ok(true)` at its end.
-    fn recover_walk(&mut self) -> Result<bool, StoreError> {
-        let mut bound = [0u8; MAX_ENCODED_KEY];
-        let bl = if self.state.rec.walk_started {
-            let n = (self.state.rec.walk_key_len as usize).min(MAX_ENCODED_KEY);
-            for (d, b) in bound.iter_mut().zip(self.state.rec.walk_key.iter()).take(n) {
-                *d = *b;
-            }
-            n
-        } else {
-            0
-        };
-        // SAFETY: the state's merge, lent to this walk (see `point`): no
-        // point read runs inside a whole-store walk, nor one walk inside
-        // another, so nothing else holds it while this reference lives.
-        let m = unsafe { &mut *self.state.point.get() };
-        m.fill_filtered(
-            self.state,
-            &*self.storage,
-            false,
-            bound.get(..bl).unwrap_or(&[]),
-            None,
-        )?;
-        let mut kbuf = [0u8; MAX_ENCODED_KEY];
-        let mut vbuf = [0u8; MAX_VALUE_LEN];
-        let mut visited = 0u32;
-        loop {
-            let next = m.next(&self.state.mem_view(), &*self.storage, &mut kbuf, &mut vbuf)?;
-            let Some((klen, _)) = next else {
-                return Ok(true);
-            };
-            let ts = key_timestamp(&kbuf[..klen]);
-            if ts > self.state.rec.highest {
-                self.state.rec.highest = ts;
-            }
-            for (d, b) in self
-                .state
-                .rec
-                .walk_key
-                .iter_mut()
-                .zip(kbuf.iter())
-                .take(klen)
-            {
-                *d = *b;
-            }
-            self.state.rec.walk_key_len = klen as u16;
-            self.state.rec.walk_started = true;
-            visited += 1;
-            if visited >= RECOVER_WALK_RECORDS {
-                return Ok(false);
             }
         }
     }
@@ -4389,8 +4613,8 @@ impl<'a, S: RunStorage> DiskStore<'a, S> {
         let mut keep = [0u32; 2 * MAX_RUNS];
         let mut kept = 0usize;
         for slot in [MANIFEST_SLOT_A, MANIFEST_SLOT_B] {
-            if let Some((_, _, rc, rs, ..)) = self.read_manifest(slot)? {
-                for meta in rs.iter().take(rc) {
+            if let Some((m, runs)) = self.read_manifest(slot)? {
+                for meta in runs.iter().take(m.run_count as usize) {
                     if let Some(k) = keep.get_mut(kept) {
                         *k = meta.id;
                         kept += 1;
@@ -4441,30 +4665,20 @@ impl<'a, S: RunStorage> DiskStore<'a, S> {
         Ok(())
     }
 
-    /// Read + checksum-validate one manifest file. `Ok(None)` = the
-    /// file is torn/corrupt (a recovery candidate to skip), `Err` = the
-    /// backend itself failed.
-    /// Read and fully validate one manifest SLOT.
-    ///
-    /// `Ok(Some((generation, floor, run_count, runs)))` when the slot
-    /// holds a structurally valid, checksum-clean manifest; `Ok(None)`
-    /// for anything else — absent, never written, half written,
-    /// wrong format, bad CRC. Never an error for "this slot is not
-    /// usable": that is the normal state of the inactive half of the
+    /// Read and fully validate one manifest SLOT: what it says, and the
+    /// runs it names. `Ok(None)` for anything but a structurally valid,
+    /// checksum-clean manifest — absent, never written, half written, wrong
+    /// format, bad CRC: that is the normal state of the inactive half of the
     /// pair on first boot, and of a slot caught mid-publish by a crash.
+    /// `Err`: the backend itself failed.
     ///
     /// The generation comes from the BODY, not the filename. Under the
     /// A/B scheme the filename is a fixed slot id and carries no
     /// ordering information at all.
-    #[allow(
-        clippy::type_complexity,
-        reason = "two internal callers destructure in place; a named struct would outlive those uses"
-    )]
     fn read_manifest(
         &self,
         slot: u32,
-    ) -> Result<Option<(u32, u64, usize, [RunMeta; MAX_RUNS], u64, u64, u64, u64)>, StoreError>
-    {
+    ) -> Result<Option<(ManifestHead, [RunMeta; MAX_RUNS])>, StoreError> {
         let mut buf = [0u8; MANIFEST_SLOT_LEN];
         let mut len = 0usize;
         loop {
@@ -4504,11 +4718,17 @@ impl<'a, S: RunStorage> DiskStore<'a, S> {
         }
         let generation = rd_u32(body, 12);
         let run_count = rd_u32(body, 16) as usize;
-        let floor = rd_u64(body, 20);
-        let applied_index = rd_u64(body, 28);
-        let applied_term = rd_u64(body, 36);
-        let highest_revision = rd_u64(body, 44);
-        let committed_clock_ms = rd_u64(body, 52);
+        let Some(meta) = AppliedMeta::decode(body.get(44..).unwrap_or(&[])) else {
+            return Ok(None);
+        };
+        let head = ManifestHead {
+            generation,
+            run_count: run_count as u32,
+            floor: rd_u64(body, 20),
+            highest: rd_u64(body, 28),
+            compact_revision: rd_u64(body, 36),
+            meta,
+        };
         if run_count > MAX_RUNS {
             self.note_manifest(slot, 4, generation, 0);
             return Ok(None);
@@ -4537,16 +4757,7 @@ impl<'a, S: RunStorage> DiskStore<'a, S> {
         }
         let top = runs.iter().take(run_count).map(|m| m.id).max().unwrap_or(0);
         self.note_manifest(slot, 7, generation, top);
-        Ok(Some((
-            generation,
-            floor,
-            run_count,
-            runs,
-            applied_index,
-            applied_term,
-            highest_revision,
-            committed_clock_ms,
-        )))
+        Ok(Some((head, runs)))
     }
 }
 
@@ -4607,27 +4818,19 @@ fn read_or_bad<S: RunStorage>(
 }
 
 impl<'a, S: RunStorage> DiskStore<'a, S> {
-    /// Abort an in-progress multi-step snapshot capture (e.g. the
-    /// caller's export buffer cannot hold the whole stream). Clears
-    /// the capture fence so `apply`/`flush` stop returning
-    /// `Backpressure`; the caller re-requests a capture later. No
-    /// on-disk state is touched — capture is read-only.
-    pub fn snapshot_abort(&mut self) {
-        self.state.capture.active = false;
-    }
-
-    /// Abort a half-done install: the store is left EMPTY (the caller
-    /// re-requests the snapshot; a partial install must never be
-    /// mistaken for a good one).
+    /// Abandon an install: the store is EMPTY — nothing in memory, no
+    /// position — and its files, whatever part of the image they hold, are
+    /// deleted before anything else is written ([`Self::flush_step`], or
+    /// the next install). Until then a restart finds no manifest (the
+    /// install deleted them first), or the whole image where its own
+    /// publish had already landed: never a part of it.
     fn install_abort(&mut self) {
-        self.state.install.active = false;
-        self.state.install.destroy = 0;
-        // A flush the install had in flight wrote the records being
-        // dropped: abandoned with them (its run is an orphan).
-        self.state.flush.active = false;
-        self.state.flush.phase = FLUSH_PHASE_RECORDS;
-        self.state.flush.stage = STAGE_CREATE;
-        self.state.mem_count = 0;
+        let range_generation = self.state.range_generation;
+        let prepared = self.state.prepared;
+        self.state.init();
+        self.state.range_generation = range_generation;
+        self.state.prepared = prepared;
+        self.state.install.destroy = DESTROY_LIST_MAN;
     }
 
     /// Remove the local materialization before an install takes its
@@ -4646,10 +4849,14 @@ impl<'a, S: RunStorage> DiskStore<'a, S> {
                     } else {
                         FileKind::Run
                     };
-                    let n = self
-                        .storage
-                        .list(kind, &mut self.state.rec.ids)
-                        .map_err(map_storage)?;
+                    // More files than a listing holds: those listed go, and
+                    // the rest are listed again.
+                    let (n, more) = match self.storage.list(kind, &mut self.state.rec.ids) {
+                        Ok(n) => (n, false),
+                        Err(StorageError::Overflow) => (self.state.rec.ids.len(), true),
+                        Err(e) => return Err(map_storage(e)),
+                    };
+                    self.state.install.destroy_more = more;
                     self.state.install.destroy_n = n as u32;
                     self.state.install.destroy_at = 0;
                     self.state.install.destroy += 1;
@@ -4673,6 +4880,10 @@ impl<'a, S: RunStorage> DiskStore<'a, S> {
                             Err(e) => return Err(map_storage(e)),
                         }
                         self.state.install.destroy_at += 1;
+                    }
+                    if self.state.install.destroy_more {
+                        self.state.install.destroy -= 1;
+                        continue;
                     }
                     if self.state.install.destroy == DESTROY_DEL_RUN {
                         self.state.install.destroy = 0;
@@ -4708,70 +4919,62 @@ impl<'a, S: RunStorage> DiskStore<'a, S> {
         }
     }
 
-    /// Is a snapshot capture holding the apply/flush exclusion? A
-    /// transfer capture holds neither (see [`Self::transfer_active`]).
-    pub fn capture_active(&self) -> bool {
-        self.state.capture.active && !self.state.capture.transfer
-    }
-
-    /// Is a transfer capture under way? It refuses no write; it holds
+    /// Is a whole-store copy under way? It refuses no write; it holds
     /// compaction off, so no version at or below its revision is
     /// reclaimed while it reads.
     pub fn transfer_active(&self) -> bool {
-        self.state.capture.active && self.state.capture.transfer
+        self.state.capture.active
     }
 
-    /// Begin a TRANSFER capture: a portable copy of the store for another
-    /// replica, labelled `applied_index` and read as of `as_of` — the
-    /// revision that position left the store at (the caller's: only it
-    /// knows where a log entry's writes end). Unlike the local capture it
-    /// excludes nothing but
-    /// compaction — writes are applied throughout, above the copy's
-    /// revision, and the receiver replays them from the log after it.
-    /// Stepped by [`Self::transfer_step`]; abandoned with
-    /// [`Self::transfer_abort`].
-    pub fn transfer_begin(&mut self, applied_index: u64, as_of: u64) -> Result<(), StoreError> {
+    /// Begin a whole-store copy for another replica: an image carrying
+    /// `meta` (what the host stands at), read as of `meta.revision`.
+    /// Writes are applied throughout, above that revision; the receiver
+    /// replays them from the log after it. Stepped by
+    /// [`Self::transfer_step`]; abandoned with [`Self::transfer_abort`].
+    pub fn transfer_begin(&mut self, meta: &AppliedMeta) -> Result<(), StoreError> {
         if self.state.capture.active || self.state.install.active || self.state.compact.active {
             return Err(StoreError::Backpressure);
         }
-        if as_of > self.state.highest_revision {
+        // Outside these the store cannot answer "as of" at all: not yet
+        // reached, or versions that were current then already reclaimed.
+        if meta.revision > self.state.highest_revision
+            || meta.revision < self.state.compaction_floor
+        {
             return Err(StoreError::Malformed);
         }
+        self.state.capture.header = ImageHeader {
+            flags: 0,
+            range_generation: self.state.range_generation,
+            highest_revision: meta.revision,
+            compact_revision: self.state.compact_revision,
+            compaction_floor: self.state.compaction_floor,
+            meta: *meta,
+        };
         self.state.capture.active = true;
-        self.state.capture.transfer = true;
-        self.state.capture.counting = true;
         self.state.capture.header_sent = false;
-        self.state.capture.range_generation = self.state.range_generation;
-        self.state.capture.applied_index = applied_index;
-        self.state.capture.next_ordinal = 0;
-        self.state.capture.total_entries = 0;
-        self.state.capture.as_of = as_of;
+        self.state.capture.ending = false;
+        self.state.capture.emitted = 0;
         self.state.capture.resume_len = 0;
         Ok(())
     }
 
-    /// Abandon a transfer capture (the receiver went away, or the caller
-    /// starts over). Read-only: nothing on disk changes.
+    /// Abandon the copy (the receiver went away, or the caller starts
+    /// over). Read-only: nothing on disk changes.
     pub fn transfer_abort(&mut self) {
-        if self.state.capture.transfer {
-            self.state.capture.active = false;
-            self.state.capture.transfer = false;
-        }
+        self.state.capture.active = false;
     }
 
-    /// One bounded step of a transfer capture: visits at most `budget`
-    /// merged records, resuming after the last one visited. The counting
-    /// pass writes nothing (`(0, InProgress)`); the emitting pass writes
-    /// the snapshot stream v1 — the header (stating the count), then the
-    /// records at or below the copy's revision, whole — into `out`, and
-    /// answers `Done` with the stream's last bytes. The stream installs
-    /// with [`StateStore::install`] like any other.
+    /// One bounded step of the copy: visits at most `budget` merged
+    /// records, resuming after the last one visited, and writes the next
+    /// bytes of the image (module docs) into `out` — none, when every
+    /// record visited is newer than the copy. `Done` comes with the last
+    /// bytes. The image installs with [`KvStateStore::install`].
     pub fn transfer_step(
         &mut self,
         out: &mut [u8],
         budget: u32,
     ) -> Result<(usize, Progress), StoreError> {
-        if !(self.state.capture.active && self.state.capture.transfer) {
+        if !self.state.capture.active {
             return Err(StoreError::Malformed);
         }
         // A flush in flight has its records in two places at once; the
@@ -4780,24 +4983,18 @@ impl<'a, S: RunStorage> DiskStore<'a, S> {
             return Err(StoreError::Backpressure);
         }
         let mut pos = 0usize;
-        if !self.state.capture.counting && !self.state.capture.header_sent {
-            if out.len() < SNAP_HDR_LEN {
+        if !self.state.capture.header_sent {
+            let Some(d) = out.get_mut(..IMAGE_HDR_LEN) else {
                 return Err(StoreError::OutputTooSmall);
-            }
-            out[0..4].copy_from_slice(&SNAP_MAGIC.to_le_bytes());
-            out[4..6].copy_from_slice(&SNAP_FORMAT_VERSION.to_le_bytes());
-            out[6..8].copy_from_slice(&0u16.to_le_bytes());
-            out[8..16].copy_from_slice(&self.state.capture.applied_index.to_le_bytes());
-            out[16..20].copy_from_slice(&self.state.capture.range_generation.to_le_bytes());
-            out[20..24].copy_from_slice(&(self.state.capture.total_entries as u32).to_le_bytes());
-            out[24..32].copy_from_slice(&self.state.capture.as_of.to_le_bytes());
-            out[32..40].copy_from_slice(&self.state.compaction_floor.to_le_bytes());
-            out[SNAP_HDR_CLOCK_OFF..SNAP_HDR_LEN]
-                .copy_from_slice(&self.state.committed_clock_ms.to_le_bytes());
-            pos = SNAP_HDR_LEN;
+            };
+            d.copy_from_slice(&self.state.capture.header.encode());
+            pos = IMAGE_HDR_LEN;
             self.state.capture.header_sent = true;
         }
-        let as_of = self.state.capture.as_of;
+        if self.state.capture.ending {
+            return self.transfer_end(out, pos);
+        }
+        let as_of = self.state.capture.header.meta.revision;
         let mut resume = [0u8; MAX_ENCODED_KEY];
         let rl = self.state.capture.resume_len as usize;
         resume[..rl].copy_from_slice(&self.state.capture.resume[..rl]);
@@ -4806,87 +5003,73 @@ impl<'a, S: RunStorage> DiskStore<'a, S> {
         // another, so nothing else holds it while this reference lives.
         let m = unsafe { &mut *self.state.point.get() };
         // A read the device cannot take now ends the step with what it
-        // has emitted (the header included): the capture's position moves
+        // has emitted (the header included): the copy's position moves
         // only with each record emitted, so the next step resumes after
         // the last one — nothing emitted is lost, nothing is sent twice.
-        let cursor = self.state.capture.next_ordinal;
         if let Err(e) = m.fill_filtered(self.state, &*self.storage, true, &resume[..rl], None) {
-            return held_back(pos, cursor, e);
+            return held_back(pos, self.state.capture.emitted, e);
         }
         let mut kbuf = [0u8; MAX_ENCODED_KEY];
         let mut vbuf = [0u8; MAX_VALUE_LEN];
         let mut visited = 0u32;
-        loop {
-            if visited >= budget {
-                return Ok((
-                    pos,
-                    Progress::InProgress {
-                        cursor: self.state.capture.next_ordinal,
-                    },
-                ));
-            }
+        while visited < budget {
             let next = match m.next(&self.state.mem_view(), &*self.storage, &mut kbuf, &mut vbuf) {
                 Ok(n) => n,
-                Err(e) => return held_back(pos, self.state.capture.next_ordinal, e),
+                Err(e) => return held_back(pos, self.state.capture.emitted, e),
             };
             let Some((klen, vlen)) = next else {
-                if self.state.capture.counting {
-                    // Counted: the emitting pass starts from the first key.
-                    self.state.capture.counting = false;
-                    self.state.capture.resume_len = 0;
-                    return Ok((pos, Progress::InProgress { cursor: 0 }));
-                }
-                if self.state.capture.next_ordinal != self.state.capture.total_entries {
-                    // The set read as of the revision changed under the
-                    // walk — never by design; refuse rather than ship a
-                    // copy the receiver would reject at its end.
-                    self.transfer_abort();
-                    return Err(StoreError::Malformed);
-                }
-                self.state.capture.active = false;
-                self.state.capture.transfer = false;
-                return Ok((pos, Progress::Done));
+                self.state.capture.ending = true;
+                return self.transfer_end(out, pos);
             };
             // The bound is inclusive: the key last visited comes back first.
             if rl > 0 && kbuf[..klen] == resume[..rl] {
                 continue;
             }
             visited += 1;
-            // A version newer than the copy's revision was applied since.
-            let at_or_below = klen >= internal_key::VERSION_SUFFIX_LEN && {
-                let ts_at = klen - internal_key::VERSION_SUFFIX_LEN;
-                let mut ts = [0u8; 8];
-                ts.copy_from_slice(&kbuf[ts_at..ts_at + 8]);
-                !u64::from_be_bytes(ts) <= as_of
-            };
-            if self.state.capture.counting {
-                if at_or_below {
-                    self.state.capture.total_entries += 1;
-                }
-            } else if at_or_below {
+            // Not a version newer than the copy's revision, applied since.
+            if key_timestamp(&kbuf[..klen]) <= as_of {
                 let need = RECORD_FIXED + klen + vlen;
                 if pos + need > out.len() {
                     if pos == 0 {
                         return Err(StoreError::OutputTooSmall);
                     }
-                    // Not taken: the next step resumes before it.
-                    return Ok((
-                        pos,
-                        Progress::InProgress {
-                            cursor: self.state.capture.next_ordinal,
-                        },
-                    ));
+                    break; // not taken: the next step resumes before it
                 }
                 out[pos..pos + 2].copy_from_slice(&(klen as u16).to_le_bytes());
                 out[pos + 2..pos + 6].copy_from_slice(&(vlen as u32).to_le_bytes());
                 out[pos + 6..pos + 6 + klen].copy_from_slice(&kbuf[..klen]);
                 out[pos + 6 + klen..pos + need].copy_from_slice(&vbuf[..vlen]);
                 pos += need;
-                self.state.capture.next_ordinal += 1;
+                self.state.capture.emitted += 1;
             }
             self.state.capture.resume[..klen].copy_from_slice(&kbuf[..klen]);
             self.state.capture.resume_len = klen as u32;
         }
+        Ok((
+            pos,
+            Progress::InProgress {
+                cursor: self.state.capture.emitted,
+            },
+        ))
+    }
+
+    /// The image's end, after the `pos` bytes already in `out` (with no
+    /// room for it there, the next step brings it).
+    fn transfer_end(
+        &mut self,
+        out: &mut [u8],
+        pos: usize,
+    ) -> Result<(usize, Progress), StoreError> {
+        let emitted = self.state.capture.emitted;
+        let Some(d) = out.get_mut(pos..pos + IMAGE_END_LEN) else {
+            if pos == 0 {
+                return Err(StoreError::OutputTooSmall);
+            }
+            return Ok((pos, Progress::InProgress { cursor: emitted }));
+        };
+        d.copy_from_slice(&image_end(emitted as u32));
+        self.state.capture.active = false;
+        Ok((pos + IMAGE_END_LEN, Progress::Done))
     }
 
     /// Is a REPLACE install holding the apply/flush exclusion?
@@ -4902,25 +5085,24 @@ impl<'a, S: RunStorage> DiskStore<'a, S> {
 
     /// Any fence that can refuse `apply`/`flush` with `Backpressure`.
     pub fn any_fence_active(&self) -> bool {
-        self.capture_active() || self.install_active() || self.compact_active()
+        self.install_active() || self.compact_active()
     }
 
     /// Release EVERY exclusion fence, unconditionally.
     ///
-    /// The bounded-starvation escape hatch. A capture or an install
-    /// excludes concurrent apply by refusing writes with `Backpressure`,
-    /// and a compaction at its manifest holds off the flush a full
-    /// memtable waits for, which is only a safe simplification while the
-    /// fence is guaranteed to be released — and one of them is not:
-    /// an install opened by a RESET whose chunk stream is then
-    /// abandoned (a gap, a leader that stops sending, a peer that
-    /// dies) has no code path left that would ever clear it. The store
-    /// then refuses every write forever.
+    /// The bounded-starvation escape hatch. An install excludes concurrent
+    /// apply by refusing writes with `Backpressure`, and a compaction at
+    /// its manifest holds off the flush a full memtable waits for, which is
+    /// only safe while the fence is guaranteed to be released — and one of
+    /// them is not: an install whose chunk stream is abandoned (a gap, a
+    /// leader that stops sending, a peer that dies) has no code path left
+    /// that would ever clear it. The store then refuses every write
+    /// forever.
     ///
     /// So the hosting module runs a watchdog and calls this once its
-    /// budget is spent. Every one of the three is safely abortable:
+    /// budget is spent. Each is safely abortable:
     ///
-    /// - **capture** is read-only; the caller re-requests it later.
+    /// - a **copy** is read-only; the caller re-requests it later.
     /// - **compaction** publishes last, so the pre-compaction manifest
     ///   is still the published truth; the half-written output run
     ///   becomes an orphan that `recover()` collects.
@@ -4930,7 +5112,7 @@ impl<'a, S: RunStorage> DiskStore<'a, S> {
     ///   wedged forever, and the range was not serving during the
     ///   install anyway.
     ///
-    /// A snapshot, a compaction and an install are all retryable.
+    /// A copy, a compaction and an install are all retryable.
     /// Serving writes is not optional. When those conflict, the fence
     /// yields.
     pub fn abort_fences(&mut self) {
@@ -4966,7 +5148,7 @@ impl<S: RunStorage> DiskStore<'_, S> {
         // a window that starts at or above it is answered from the
         // memtable alone — zero run I/O for a feed that is caught up
         // with everything flushed.
-        let include_runs = from_revision < self.state.durable_highest_revision;
+        let include_runs = from_revision < self.state.durable_highest;
 
         // ── Position: resume from the memo, or start a fresh walk ──
         let sc = &self.state.scan;
@@ -5157,7 +5339,7 @@ impl<S: RunStorage> DiskStore<'_, S> {
             // the window is an event that happened, including deletes,
             // and including several versions of the same key.
             let ts = key_timestamp(&kbuf[..klen]);
-            if ts <= from_revision || ts > hi {
+            if ts <= from_revision || ts > hi || internal_key::encodes_txn_state(&kbuf[..klen]) {
                 scan.note_visited(&kbuf[..klen]);
                 continue;
             }
@@ -5445,6 +5627,165 @@ impl<S: RunStorage> DiskStore<'_, S> {
 
 // ── KvStateStore implementation ───────────────────────────────────────
 
+impl<S: RunStorage> DiskStore<'_, S> {
+    /// Copy the stream's next bytes into the staging buffer until it holds
+    /// `want`: whether it does.
+    fn install_stage(&mut self, data: &[u8], at: &mut usize, want: usize) -> bool {
+        let ins = &mut self.state.install;
+        let have = ins.partial_len as usize;
+        let rest = data.get(*at..).unwrap_or(&[]);
+        let mut took = 0usize;
+        for (d, b) in ins
+            .partial
+            .iter_mut()
+            .take(want)
+            .skip(have)
+            .zip(rest.iter())
+        {
+            *d = *b;
+            took += 1;
+        }
+        ins.partial_len += took as u32;
+        *at += took;
+        have + took >= want
+    }
+
+    /// Take one chunk of the image. `Backpressure` leaves everything where
+    /// it stood, the stream consumed up to `expected_offset`; any other
+    /// error is the caller's to abort on.
+    fn install_take(&mut self, chunk: SnapshotChunk<'_>) -> Result<Progress, StoreError> {
+        if self.state.install.destroy != 0 {
+            self.install_destroy()?;
+        }
+        // A chunk is taken from where the stream has been consumed to: the
+        // same chunk asked again after a `Backpressure` skips what was
+        // already taken. A chunk that starts past that point, or ends
+        // before it, is a gap.
+        let exp = self.state.install.expected_offset;
+        let end = chunk.offset + chunk.data.len() as u64;
+        if chunk.offset > exp || end < exp {
+            return Err(StoreError::Malformed);
+        }
+        // The install's own flush, where the device left it, goes on before
+        // anything more is taken.
+        if !self.state.install.complete
+            && self.state.flush.active
+            && self.state.flush.stage != STAGE_FEED
+        {
+            self.flush_inner()?;
+        }
+        let mut at = (exp - chunk.offset) as usize;
+        while !self.state.install.complete && at < chunk.data.len() {
+            let taken = self.install_entry(chunk.data, &mut at);
+            self.state.install.expected_offset = chunk.offset + at as u64;
+            if !taken? {
+                break;
+            }
+        }
+        if at < chunk.data.len() {
+            return Err(StoreError::Malformed); // bytes past the image's end
+        }
+        if !chunk.last {
+            return Ok(Progress::InProgress {
+                cursor: self.state.install.expected_offset,
+            });
+        }
+        if !self.state.install.complete {
+            return Err(StoreError::Malformed); // cut short
+        }
+        // The run's last records, its footer, and the manifest that makes
+        // the image this store.
+        self.flush_inner()?;
+        self.state.install.active = false;
+        self.state.install.complete = false;
+        self.state.span_gates = 0;
+        Ok(Progress::Done)
+    }
+
+    /// Take the image's header, or its next entry, from `data` at `at`:
+    /// `false` when it straddles the chunk's end (what there is of it is
+    /// staged).
+    fn install_entry(&mut self, data: &[u8], at: &mut usize) -> Result<bool, StoreError> {
+        if !self.state.install.header_done {
+            if !self.install_stage(data, at, IMAGE_HDR_LEN) {
+                return Ok(false);
+            }
+            let hdr =
+                ImageHeader::decode(&self.state.install.partial).ok_or(StoreError::Malformed)?;
+            if hdr.flags != 0 {
+                return Err(StoreError::Malformed);
+            }
+            if hdr.meta.index != self.state.install.applied_index
+                || hdr.range_generation != self.state.install.range_generation
+            {
+                return Err(StoreError::FenceMismatch);
+            }
+            self.state.install.header = hdr;
+            self.state.install.header_done = true;
+            self.state.install.partial_len = 0;
+            return Ok(true);
+        }
+        if !self.install_stage(data, at, RECORD_FIXED) {
+            return Ok(false);
+        }
+        let mut fixed = [0u8; RECORD_FIXED];
+        for (d, b) in fixed.iter_mut().zip(self.state.install.partial.iter()) {
+            *d = *b;
+        }
+        let (klen, vlen) = match image_entry(&fixed) {
+            ImageEntry::Record(k, v) => (k, v),
+            ImageEntry::End(n) => {
+                if n != self.state.install.entries_done {
+                    return Err(StoreError::Malformed);
+                }
+                let hdr = self.state.install.header;
+                self.state.highest_revision = hdr.highest_revision;
+                self.state.compaction_floor = hdr.compaction_floor;
+                self.state.compact_revision = hdr.compact_revision;
+                self.state.pending = hdr.meta;
+                self.state.install.partial_len = 0;
+                self.state.install.complete = true;
+                return Ok(true);
+            }
+        };
+        if !(MIN_ENCODED_KEY..=MAX_ENCODED_KEY).contains(&klen) || vlen > MAX_VALUE_LEN {
+            return Err(StoreError::Malformed);
+        }
+        let rec_len = RECORD_FIXED + klen + vlen;
+        if !self.install_stage(data, at, rec_len) {
+            return Ok(false);
+        }
+        // Copy out of the staging buffer to release the borrow.
+        let mut rec = [0u8; MAX_RECORD_LEN];
+        rec[..rec_len].copy_from_slice(&self.state.install.partial[..rec_len]);
+        let (key, value) = rec
+            .get(RECORD_FIXED..rec_len)
+            .and_then(|r| r.split_at_checked(klen))
+            .ok_or(StoreError::Malformed)?;
+        let mut user_key = [0u8; MAX_ENCODED_KEY];
+        let decoded = internal_key::decode(key, &mut user_key).ok_or(StoreError::Malformed)?;
+        let last = self.state.install.last_key_len as usize;
+        // One run holds the image, so its order is the run's; and nothing
+        // in it is newer than the position it claims.
+        if key <= &self.state.install.last_key[..last]
+            || decoded.mvcc_timestamp > self.state.install.header.highest_revision
+        {
+            return Err(StoreError::Malformed);
+        }
+        if self.state.mem_count as usize >= MEMTABLE_MAX_ENTRIES {
+            // Waits on the device with the record staged whole: the same
+            // chunk asked again continues here.
+            self.flush_inner()?;
+        }
+        self.state.mem_insert(key, value)?;
+        self.state.install.last_key[..klen].copy_from_slice(key);
+        self.state.install.last_key_len = klen as u32;
+        self.state.install.entries_done += 1;
+        self.state.install.partial_len = 0;
+        Ok(true)
+    }
+}
+
 impl<S: RunStorage> KvStateStore for DiskStore<'_, S> {
     /// `key` is the encoded internal-key PREFIX (through the
     /// terminator, no version suffix — `internal_key::encode_prefix`).
@@ -5612,9 +5953,7 @@ impl<S: RunStorage> KvStateStore for DiskStore<'_, S> {
     /// Materialize one committed batch (format v1, module docs).
     /// Validate-then-apply: a `Malformed` batch mutates nothing.
     fn apply(&mut self, batch: &[u8]) -> Result<ApplyResult, StoreError> {
-        // A transfer capture reads as of its revision: writes go on above it.
-        if self.state.install.active || (self.state.capture.active && !self.state.capture.transfer)
-        {
+        if self.state.install.active {
             return Err(StoreError::Backpressure);
         }
         if batch.len() < BATCH_HDR_LEN
@@ -5685,179 +6024,19 @@ impl<S: RunStorage> KvStateStore for DiskStore<'_, S> {
         })
     }
 
-    /// Capture the full logical content (snapshot stream v1) in
-    /// bounded chunks. The cursor is the count of records already
-    /// emitted; the view stays stable because `apply`/`flush` are
-    /// rejected with `Backpressure` while a capture is active.
-    fn snapshot(
-        &mut self,
-        request: SnapshotRequest,
-        cursor: u64,
-        out: &mut [u8],
-    ) -> Result<(usize, Progress), StoreError> {
-        if self.state.install.active || self.state.compact.active || self.state.flush.active {
-            return Err(StoreError::Backpressure);
-        }
-        if self.state.capture.transfer {
-            return Err(StoreError::Backpressure);
-        }
-        if !self.state.capture.active {
-            if cursor != 0 {
-                return Err(StoreError::Malformed);
-            }
-            if request.range_generation != self.state.range_generation {
-                return Err(StoreError::FenceMismatch);
-            }
-            // The capture holds its exclusion from here: the count and the
-            // records it emits are over one view, however many steps the
-            // device makes the walks take.
-            self.state.capture = CaptureState {
-                active: true,
-                header_sent: false,
-                transfer: false,
-                counting: true,
-                as_of: 0,
-                resume_len: 0,
-                resume: [0; MAX_ENCODED_KEY],
-                range_generation: request.range_generation,
-                applied_index: request.applied_index,
-                next_ordinal: 0,
-                total_entries: 0,
-            };
-        } else {
-            if request.applied_index != self.state.capture.applied_index
-                || request.range_generation != self.state.capture.range_generation
-            {
-                return Err(StoreError::FenceMismatch);
-            }
-            if cursor != self.state.capture.next_ordinal {
-                return Err(StoreError::Malformed);
-            }
-        }
-        let mut kbuf = [0u8; MAX_ENCODED_KEY];
-        let mut vbuf = [0u8; MAX_VALUE_LEN];
-        let mut resume = [0u8; MAX_ENCODED_KEY];
-        if self.state.capture.counting {
-            // Count total records once (full fidelity: every surviving
-            // version, tombstones included), resuming at the key the count
-            // reached when the device made it wait — `Ok((0, InProgress))`
-            // then, the same request asked again continuing it.
-            let rl = self.state.capture.resume_len as usize;
-            resume[..rl].copy_from_slice(&self.state.capture.resume[..rl]);
-            // SAFETY: the state's merge, lent to this walk (see `point`): no
-            // point read runs inside a whole-store walk, nor one walk inside
-            // another, so nothing else holds it while this reference lives.
-            let m = unsafe { &mut *self.state.point.get() };
-            let counted = (|| -> Result<bool, StoreError> {
-                m.fill_filtered(self.state, &*self.storage, true, &resume[..rl], None)?;
-                loop {
-                    let Some((klen, _)) =
-                        m.next(&self.state.mem_view(), &*self.storage, &mut kbuf, &mut vbuf)?
-                    else {
-                        return Ok(true);
-                    };
-                    // The bound is inclusive: the key last counted comes
-                    // back first.
-                    if rl > 0 && kbuf[..klen] == resume[..rl] {
-                        continue;
-                    }
-                    self.state.capture.total_entries += 1;
-                    self.state.capture.resume[..klen].copy_from_slice(&kbuf[..klen]);
-                    self.state.capture.resume_len = klen as u32;
-                }
-            })();
-            match counted {
-                Ok(true) => {
-                    self.state.capture.counting = false;
-                    self.state.capture.resume_len = 0;
-                }
-                Ok(false) => {}
-                Err(StoreError::Backpressure) => {
-                    return Ok((0, Progress::InProgress { cursor: 0 }));
-                }
-                Err(e) => {
-                    self.state.capture.active = false;
-                    return Err(e);
-                }
-            }
-        }
-        let mut pos = 0usize;
-        if !self.state.capture.header_sent {
-            if out.len() < SNAP_HDR_LEN {
-                return Err(StoreError::OutputTooSmall);
-            }
-            out[0..4].copy_from_slice(&SNAP_MAGIC.to_le_bytes());
-            out[4..6].copy_from_slice(&SNAP_FORMAT_VERSION.to_le_bytes());
-            out[6..8].copy_from_slice(&0u16.to_le_bytes());
-            out[8..16].copy_from_slice(&self.state.capture.applied_index.to_le_bytes());
-            out[16..20].copy_from_slice(&self.state.capture.range_generation.to_le_bytes());
-            out[20..24].copy_from_slice(&(self.state.capture.total_entries as u32).to_le_bytes());
-            out[24..32].copy_from_slice(&self.state.highest_revision.to_le_bytes());
-            out[32..40].copy_from_slice(&self.state.compaction_floor.to_le_bytes());
-            out[SNAP_HDR_CLOCK_OFF..SNAP_HDR_LEN]
-                .copy_from_slice(&self.state.committed_clock_ms.to_le_bytes());
-            pos = SNAP_HDR_LEN;
-            self.state.capture.header_sent = true;
-        }
-        // Resume the walk AT the last key emitted (inclusive, skipped), not
-        // from the first record: each chunk costs its own records, not the
-        // whole prefix again. The view is stable — the capture excludes
-        // writes and flushes — so the key is exact.
-        let rl = self.state.capture.resume_len as usize;
-        resume[..rl].copy_from_slice(&self.state.capture.resume[..rl]);
-        // SAFETY: the state's merge, lent to this walk (see `point`): no
-        // point read runs inside a whole-store walk, nor one walk inside
-        // another, so nothing else holds it while this reference lives.
-        let m = unsafe { &mut *self.state.point.get() };
-        // As in `transfer_step`: a read the device defers ends the step
-        // with what it emitted; the position moved only with them.
-        if let Err(e) = m.fill_filtered(self.state, &*self.storage, true, &resume[..rl], None) {
-            return held_back(pos, self.state.capture.next_ordinal, e);
-        }
-        loop {
-            let next = match m.next(&self.state.mem_view(), &*self.storage, &mut kbuf, &mut vbuf) {
-                Ok(n) => n,
-                Err(e) => return held_back(pos, self.state.capture.next_ordinal, e),
-            };
-            let Some((klen, vlen)) = next else {
-                self.state.capture.active = false;
-                return Ok((pos, Progress::Done));
-            };
-            if rl > 0 && kbuf[..klen] == resume[..rl] {
-                continue;
-            }
-            let need = RECORD_FIXED + klen + vlen;
-            if pos + need > out.len() {
-                if pos == 0 {
-                    return Err(StoreError::OutputTooSmall);
-                }
-                return Ok((
-                    pos,
-                    Progress::InProgress {
-                        cursor: self.state.capture.next_ordinal,
-                    },
-                ));
-            }
-            out[pos..pos + 2].copy_from_slice(&(klen as u16).to_le_bytes());
-            out[pos + 2..pos + 6].copy_from_slice(&(vlen as u32).to_le_bytes());
-            out[pos + 6..pos + 6 + klen].copy_from_slice(&kbuf[..klen]);
-            out[pos + 6 + klen..pos + need].copy_from_slice(&vbuf[..vlen]);
-            pos += need;
-            self.state.capture.next_ordinal += 1;
-            self.state.capture.resume[..klen].copy_from_slice(&kbuf[..klen]);
-            self.state.capture.resume_len = klen as u32;
-        }
-    }
-
-    /// Install an authorized snapshot (REPLACE semantics): the first
-    /// chunk destroys local state, the stream is re-validated record
-    /// by record, and any inconsistency aborts to an EMPTY store —
-    /// a partial install is never mistaken for a good one.
+    /// Install an image (REPLACE semantics): the first chunk destroys
+    /// local state, the stream is re-validated record by record, and any
+    /// inconsistency aborts to an EMPTY store. One run takes the whole
+    /// image and no manifest names it before its end has been seen, so a
+    /// partial install is never mistaken for a good one, in memory or on
+    /// disk. `Done` means published: `durable` is then the image's
+    /// position.
     fn install(
         &mut self,
         request: SnapshotRequest,
         chunk: SnapshotChunk<'_>,
     ) -> Result<Progress, StoreError> {
+        self.state.io_wait = false;
         if self.state.capture.active
             || self.state.compact.active
             || (self.state.flush.active && !self.state.install.active)
@@ -5873,12 +6052,15 @@ impl<S: RunStorage> KvStateStore for DiskStore<'_, S> {
             }
             // REPLACE: the install holds the store from here (writes and
             // flushes refuse) while the local files are destroyed.
+            self.install_abort();
             self.state.install.active = true;
-            self.state.install.destroy = DESTROY_LIST_MAN;
-            self.state.install.destroy_n = 0;
-            self.state.install.destroy_at = 0;
             self.state.install.range_generation = request.range_generation;
             self.state.install.applied_index = request.applied_index;
+            self.state.install.header_done = false;
+            self.state.install.expected_offset = 0;
+            self.state.install.entries_done = 0;
+            self.state.install.last_key_len = 0;
+            self.state.install.partial_len = 0;
             // A recovery part-way is moot: everything it read is going.
             self.state.rec.phase = REC_IDLE;
         } else if request.applied_index != self.state.install.applied_index
@@ -5887,178 +6069,19 @@ impl<S: RunStorage> KvStateStore for DiskStore<'_, S> {
             self.install_abort();
             return Err(StoreError::FenceMismatch);
         }
-        if self.state.install.destroy != 0 {
-            // `Again` → `Backpressure`: the same chunk asked again
-            // continues the destroy where it stood.
-            match self.install_destroy() {
-                Ok(()) => {}
-                Err(StoreError::Backpressure) => return Err(StoreError::Backpressure),
-                Err(e) => {
-                    self.install_abort();
-                    return Err(e);
-                }
+        match self.install_take(chunk) {
+            Ok(p) => Ok(p),
+            // The device deferred a call: the same chunk asked again
+            // continues where the stream was consumed to.
+            Err(StoreError::Backpressure) => {
+                self.state.io_wait = true;
+                Err(StoreError::Backpressure)
             }
-            let range_gen = self.state.range_generation;
-            self.state.init();
-            self.state.range_generation = range_gen;
-            self.state.install.active = true;
-            self.state.install.destroy = 0;
-            self.state.install.header_done = false;
-            self.state.install.range_generation = request.range_generation;
-            self.state.install.applied_index = request.applied_index;
-            self.state.install.expected_offset = 0;
-            self.state.install.entry_count = 0;
-            self.state.install.entries_done = 0;
-            self.state.install.partial_len = 0;
-        }
-        // A chunk is taken from where the stream has been consumed to: the
-        // same chunk asked again after a `Backpressure` (the store made
-        // room part-way through it) skips what it already took. A chunk
-        // that starts past that point, or ends before it, is a gap.
-        let exp = self.state.install.expected_offset;
-        let end = chunk.offset + chunk.data.len() as u64;
-        if chunk.offset > exp || end < exp {
-            self.install_abort();
-            return Err(StoreError::Malformed);
-        }
-        // The install's own flush, left in flight by an earlier call, goes
-        // on before anything more is taken.
-        if self.state.flush.active {
-            match self.flush_inner() {
-                Ok(()) => {}
-                Err(StoreError::Backpressure) => return Err(StoreError::Backpressure),
-                Err(e) => {
-                    self.install_abort();
-                    return Err(e);
-                }
-            }
-        }
-        // Stream bytes through the partial-record staging buffer.
-        let mut in_pos = (exp - chunk.offset) as usize;
-        loop {
-            if !self.state.install.header_done {
-                let have = self.state.install.partial_len as usize;
-                let take = (SNAP_HDR_LEN - have).min(chunk.data.len() - in_pos);
-                self.state.install.partial[have..have + take]
-                    .copy_from_slice(&chunk.data[in_pos..in_pos + take]);
-                self.state.install.partial_len += take as u32;
-                in_pos += take;
-                if (self.state.install.partial_len as usize) < SNAP_HDR_LEN {
-                    break; // need more bytes
-                }
-                let mut hdr = [0u8; SNAP_HDR_LEN];
-                hdr.copy_from_slice(&self.state.install.partial[..SNAP_HDR_LEN]);
-                if rd_u32(&hdr, 0) != SNAP_MAGIC || rd_u16(&hdr, 4) != SNAP_FORMAT_VERSION {
-                    self.install_abort();
-                    return Err(StoreError::Malformed);
-                }
-                if rd_u64(&hdr, 8) != self.state.install.applied_index
-                    || rd_u32(&hdr, 16) != self.state.install.range_generation
-                {
-                    self.install_abort();
-                    return Err(StoreError::FenceMismatch);
-                }
-                self.state.install.entry_count = rd_u32(&hdr, 20);
-                self.state.install.snap_highest_revision = rd_u64(&hdr, 24);
-                self.state.install.snap_floor = rd_u64(&hdr, 32);
-                self.state.install.snap_clock_ms = rd_u64(&hdr, SNAP_HDR_CLOCK_OFF);
-                self.state.install.header_done = true;
-                self.state.install.partial_len = 0;
-                continue;
-            }
-            // Records. Stage the fixed prefix first, then the body.
-            let have = self.state.install.partial_len as usize;
-            if have < RECORD_FIXED {
-                let take = (RECORD_FIXED - have).min(chunk.data.len() - in_pos);
-                self.state.install.partial[have..have + take]
-                    .copy_from_slice(&chunk.data[in_pos..in_pos + take]);
-                self.state.install.partial_len += take as u32;
-                in_pos += take;
-                if (self.state.install.partial_len as usize) < RECORD_FIXED {
-                    break;
-                }
-            }
-            let klen = rd_u16(&self.state.install.partial, 0) as usize;
-            let vlen = rd_u32(&self.state.install.partial, 2) as usize;
-            if !(MIN_ENCODED_KEY..=MAX_ENCODED_KEY).contains(&klen) || vlen > MAX_VALUE_LEN {
+            Err(e) => {
                 self.install_abort();
-                return Err(StoreError::Malformed);
-            }
-            let rec_len = RECORD_FIXED + klen + vlen;
-            let have = self.state.install.partial_len as usize;
-            let take = (rec_len - have).min(chunk.data.len() - in_pos);
-            self.state.install.partial[have..have + take]
-                .copy_from_slice(&chunk.data[in_pos..in_pos + take]);
-            self.state.install.partial_len += take as u32;
-            in_pos += take;
-            if (self.state.install.partial_len as usize) < rec_len {
-                break;
-            }
-            // One complete record: re-validate the key encoding, then
-            // insert (flushing to a run when the memtable fills).
-            {
-                let mut user_key = [0u8; MAX_ENCODED_KEY];
-                let key_ok = internal_key::decode(
-                    &self.state.install.partial[RECORD_FIXED..RECORD_FIXED + klen],
-                    &mut user_key,
-                )
-                .is_some();
-                if !key_ok {
-                    self.install_abort();
-                    return Err(StoreError::Malformed);
-                }
-            }
-            if self.state.mem_count as usize >= MEMTABLE_MAX_ENTRIES {
-                match self.flush_inner() {
-                    Ok(()) => {}
-                    Err(StoreError::Backpressure) => {
-                        // The flush waits on the device. The record stays
-                        // staged whole; the stream is consumed up to it,
-                        // and the same chunk asked again continues here.
-                        self.state.install.expected_offset = chunk.offset + in_pos as u64;
-                        return Err(StoreError::Backpressure);
-                    }
-                    Err(e) => {
-                        self.install_abort();
-                        return Err(e);
-                    }
-                }
-            }
-            // Copy out of the staging buffer to release the borrow.
-            let mut rec = [0u8; MAX_RECORD_LEN];
-            rec[..rec_len].copy_from_slice(&self.state.install.partial[..rec_len]);
-            let (key, value) = rec[RECORD_FIXED..rec_len].split_at(klen);
-            if let Err(e) = self.state.mem_insert(key, value) {
-                self.install_abort();
-                return Err(e);
-            }
-            self.state.install.entries_done += 1;
-            self.state.install.partial_len = 0;
-            if in_pos >= chunk.data.len() {
-                break;
+                Err(e)
             }
         }
-        self.state.install.expected_offset = end;
-        if chunk.last {
-            let complete = self.state.install.header_done
-                && self.state.install.partial_len == 0
-                && self.state.install.entries_done == self.state.install.entry_count;
-            if !complete {
-                self.install_abort();
-                return Err(StoreError::Malformed);
-            }
-            self.state.highest_revision = self.state.install.snap_highest_revision;
-            self.state.committed_clock_ms = self
-                .state
-                .committed_clock_ms
-                .max(self.state.install.snap_clock_ms);
-            self.state.compaction_floor = self.state.install.snap_floor;
-            self.state.install.active = false;
-            return Ok(Progress::Done);
-        }
-        Ok(Progress::InProgress {
-            cursor: self.state.install.expected_offset,
-        })
     }
 
     /// Merge the runs present at its start (its inputs) into one,
@@ -6073,6 +6096,28 @@ impl<S: RunStorage> KvStateStore for DiskStore<'_, S> {
     /// never wrong): the inputs are the oldest runs, so nothing lies
     /// beneath them for rule (b). The floor is trusted, never computed.
     fn compact(&mut self, floor: Revision, cursor: u64) -> Result<Progress, StoreError> {
+        let all = self.state.run_count as usize;
+        self.compact_newest(floor, cursor, all)
+    }
+}
+
+impl<S: RunStorage> DiskStore<'_, S> {
+    /// [`KvStateStore::compact`] over only the newest runs, those of a
+    /// size ([`DiskState::merge_due`]): what keeps the run count, and so
+    /// the cost of a read, bounded without rewriting the whole store. A
+    /// compaction already under way is continued, whichever began it.
+    pub fn merge(&mut self, floor: Revision, cursor: u64) -> Result<Progress, StoreError> {
+        // Two at least: one run merged alone frees no place in the run set.
+        let newest = self.state.merge_window().max(2);
+        self.compact_newest(floor, cursor, newest)
+    }
+
+    fn compact_newest(
+        &mut self,
+        floor: Revision,
+        cursor: u64,
+        newest: usize,
+    ) -> Result<Progress, StoreError> {
         self.state.io_wait = false;
         if self.state.install.active || self.state.capture.active || self.state.flush.active {
             return Err(StoreError::Backpressure);
@@ -6118,7 +6163,8 @@ impl<S: RunStorage> KvStateStore for DiskStore<'_, S> {
                 run_block: [0; MAX_RUNS],
                 run_rec: [0; MAX_RUNS],
                 run_pos_count: 0,
-                inputs: self.state.run_count as u8,
+                inputs: newest.min(self.state.run_count as usize) as u8,
+                older: (self.state.run_count as usize).saturating_sub(newest) as u8,
                 carry_kept_below_floor: false,
                 carry_prefix_len: 0,
                 carry_prefix: [0u8; MAX_ENCODED_KEY],
@@ -6138,7 +6184,7 @@ impl<S: RunStorage> KvStateStore for DiskStore<'_, S> {
         // standing where it was (`io_wait`), and is asked again on the
         // next call. Any other error abandons it: compaction publishes
         // last, so the pre-compaction manifest is still the truth and the
-        // half-written output run is an orphan for `recover()`.
+        // half-written output run is deleted like any retired one.
         let stepped = match self.state.compact.phase {
             COMPACT_PHASE_MERGE => self.compact_merge_stages(),
             COMPACT_PHASE_FOOTER => self.compact_finalize(),
@@ -6156,7 +6202,16 @@ impl<S: RunStorage> KvStateStore for DiskStore<'_, S> {
                 self.state.compact.active = false;
                 self.state.compact.phase = COMPACT_PHASE_MERGE;
                 self.state.compact.stage = STAGE_CREATE;
-                Err(e)
+                self.state.retire(self.state.compact.out_run_id);
+                if e != StoreError::NoSpace {
+                    return Err(e);
+                }
+                // A merge needs room for its output before it gives its
+                // inputs' back. On a full device it gives way, so that a
+                // flush may have the room it took.
+                self.state.device_full = true;
+                self.state.io_wait = true;
+                Err(StoreError::Backpressure)
             }
         }
     }
@@ -6166,7 +6221,8 @@ impl<S: RunStorage> KvStateStore for DiskStore<'_, S> {
 /// were flushed while it was paused, and are newer. `None` when the run
 /// set holds fewer runs than its inputs (never, short of corruption).
 fn compact_base(state: &DiskState) -> Option<usize> {
-    (state.run_count as usize).checked_sub(state.compact.inputs as usize)
+    (state.run_count as usize)
+        .checked_sub(state.compact.inputs as usize + state.compact.older as usize)
 }
 
 impl<S: RunStorage> DiskStore<'_, S> {
@@ -6277,8 +6333,10 @@ impl<S: RunStorage> DiskStore<'_, S> {
             } else if !kept {
                 kept = true;
                 // Rule (b): the newest at-or-below-floor version being
-                // a tombstone means nothing survives beneath it.
-                key_kind_byte(&kbuf[..klen]) != ValueKind::PointTombstone as u8
+                // a tombstone means nothing survives beneath it, unless
+                // runs older than the inputs may hold what it deletes.
+                self.state.compact.older > 0
+                    || key_kind_byte(&kbuf[..klen]) != ValueKind::PointTombstone as u8
             } else {
                 false // rule (a): shadowed below the floor
             };
@@ -6537,14 +6595,22 @@ impl<S: RunStorage> DiskStore<'_, S> {
                 metas[n] = meta;
                 n += 1;
             }
+            let older = self.state.runs.iter().take(self.state.run_count as usize);
+            for (d, r) in metas
+                .iter_mut()
+                .skip(n)
+                .zip(older.skip(base + c.inputs as usize))
+            {
+                *d = *r;
+            }
+            n += c.older as usize;
             let body = ManifestBody {
                 generation: c.pending_gen,
                 runs: metas.get(..n).unwrap_or(&[]),
                 floor: c.floor,
-                applied_index: self.state.durable_applied_index,
-                applied_term: self.state.durable_applied_term,
-                highest_revision: self.state.durable_highest_revision,
-                committed_clock_ms: self.state.durable_clock_ms,
+                highest: self.state.durable_highest,
+                compact_revision: self.state.durable_compact,
+                meta: self.state.durable,
             };
             if Self::manifest_write(self.storage, slot, &body)? {
                 self.state.slot_unnamed |= slot_bit(slot);
@@ -6590,19 +6656,24 @@ impl<S: RunStorage> DiskStore<'_, S> {
         }
         self.publish_slot_name(c.pending_slot)?;
         let base = compact_base(self.state).ok_or(StoreError::StorageFault)?;
-        let old_count = self.state.run_count as usize;
+        let old_count = (self.state.run_count as usize).min(MAX_RUNS);
         let old_runs = self.state.runs;
-        // The runs flushed while the merge was paused keep their places
-        // (and their filters and indexes); the inputs give way to the
-        // output, at the end, the oldest.
-        for i in base..MAX_RUNS {
-            self.state.runs[i] = RunMeta::empty();
-            self.state.run_blooms[i] = [0u8; BLOOM_BYTES];
-            self.state.run_index[i].fill(0);
+        // The inputs give way to the output, in their place: runs flushed
+        // while the merge was paused stay before it, and the runs older
+        // than the inputs close up after it (filters and indexes with them).
+        let older_at = base + c.inputs as usize;
+        let kept_at = base + usize::from(c.out_records != 0);
+        if older_at > old_count || kept_at > older_at {
+            return Err(StoreError::StorageFault);
         }
-        if c.out_records == 0 {
-            self.state.run_count = base as u32;
-        } else {
+        self.state.runs.copy_within(older_at..old_count, kept_at);
+        self.state
+            .run_blooms
+            .copy_within(older_at..old_count, kept_at);
+        self.state
+            .run_index
+            .copy_within(older_at..old_count, kept_at);
+        if c.out_records != 0 {
             self.state.run_blooms[base] = c.bloom;
             self.state.run_index[base] = self.state.compact.index;
             self.state.runs[base] = RunMeta {
@@ -6612,8 +6683,14 @@ impl<S: RunStorage> DiskStore<'_, S> {
                 digest: c.pending_crc,
                 _pad: 0,
             };
-            self.state.run_count = base as u32 + 1;
         }
+        let count = old_count - older_at + kept_at;
+        for i in count..old_count {
+            self.state.runs[i] = RunMeta::empty();
+            self.state.run_blooms[i] = [0u8; BLOOM_BYTES];
+            self.state.run_index[i].fill(0);
+        }
+        self.state.run_count = count as u32;
         self.state.generation = c.pending_gen;
         self.state.manifest_slot = c.pending_slot;
         self.state.compaction_floor = c.floor;
@@ -6627,28 +6704,8 @@ impl<S: RunStorage> DiskStore<'_, S> {
         // overrun that would kill the worker at manifest adoption.
         // The maintenance loop drains one per step; a crash merely
         // leaves orphans for recovery.
-        for meta in old_runs.iter().take(old_count).skip(base) {
-            if c.out_records != 0 && meta.id == c.out_run_id {
-                continue;
-            }
-            if (self.state.retire_count as usize) < MAX_RUNS {
-                self.state.retire_ids[self.state.retire_count as usize] = meta.id;
-                self.state.retire_count += 1;
-            } else {
-                // The queue is full: deletions are being outpaced (a long
-                // import, a burst of writes that never lets the drain
-                // run). Asked now; the merge is ALREADY adopted, so a
-                // delete the device cannot take now (or refuses) is not a
-                // failure of this compaction — the file is left an
-                // unreferenced orphan, which recovery deletes (a listing
-                // too long to hold is swept in batches, `SWEEP_BATCH`).
-                match self.storage.delete(FileKind::Run, meta.id) {
-                    Ok(()) | Err(StorageError::NotFound) => {}
-                    Err(_) => {
-                        self.state.retire_orphaned = self.state.retire_orphaned.wrapping_add(1);
-                    }
-                }
-            }
+        for meta in old_runs.iter().take(older_at).skip(base) {
+            self.state.retire(meta.id);
         }
         Ok(Progress::Done)
     }

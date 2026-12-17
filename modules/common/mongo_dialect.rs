@@ -67,7 +67,10 @@ pub const CODE_NAMESPACE_NOT_FOUND: i32 = 26;
 pub const CODE_NAMESPACE_EXISTS: i32 = 48;
 pub const CODE_MAX_TIME_EXPIRED: i32 = 50;
 pub const CODE_COMMAND_NOT_FOUND: i32 = 59;
+/// Not among the codes a driver retries on its own.
+pub const CODE_WRITE_CONCERN_FAILED: i32 = 64;
 pub const CODE_IMMUTABLE_FIELD: i32 = 66;
+/// Among the codes a driver retries on its own.
 pub const CODE_HOST_UNREACHABLE: i32 = 6;
 pub const CODE_WRITE_CONFLICT: i32 = 112;
 pub const CODE_CURSOR_NOT_FOUND: i32 = 43;
@@ -397,6 +400,10 @@ pub fn dotted_path(name: &[u8], out: &mut [u8]) -> Result<usize, Refusal> {
 // ── Filters ───────────────────────────────────────────────────────────
 
 /// Builds a canonical filter program.
+/// How deep `$and`, `$or`, `$nor` and `$not` nest in a query: translating
+/// one recurses on a module's small stack.
+const MAX_QUERY_DEPTH: usize = 8;
+
 struct Prog<'a> {
     out: &'a mut [u8],
     pos: usize,
@@ -491,7 +498,14 @@ impl Prog<'_> {
     }
 
     /// One `{$op: operand}` of a field's operator document.
-    fn operator(&mut self, name: &[u8], op: &[u8], ty: u8, v: &[u8]) -> Result<(), Refusal> {
+    fn operator(
+        &mut self,
+        name: &[u8],
+        op: &[u8],
+        ty: u8,
+        v: &[u8],
+        depth: usize,
+    ) -> Result<(), Refusal> {
         let cmp = |o: &[u8]| -> Option<u8> {
             match o {
                 b"$gt" => Some(CMP_GT),
@@ -518,14 +532,18 @@ impl Prog<'_> {
             b"$exists" => self.exists(truthy(ty, v), name),
             b"$not" if ty == bson::DOC && is_operator_doc(v)? => {
                 self.byte(F_NOT)?;
-                self.field(name, bson::DOC, v)
+                self.field(name, bson::DOC, v, depth + 1)
             }
             _ => Err(refuse(CODE_BAD_VALUE, msg_unsupported_operator())),
         }
     }
 
-    /// `{name: cond}`.
-    fn field(&mut self, name: &[u8], ty: u8, v: &[u8]) -> Result<(), Refusal> {
+    /// `{name: cond}`. A `$not` holds another condition, so this nests as
+    /// a query does and is bounded with it.
+    fn field(&mut self, name: &[u8], ty: u8, v: &[u8], depth: usize) -> Result<(), Refusal> {
+        if depth > MAX_QUERY_DEPTH {
+            return Err(too_large());
+        }
         if ty == bson::DOC && is_operator_doc(v)? {
             let n = elements(v)?.count();
             let g = if n == 1 {
@@ -535,7 +553,7 @@ impl Prog<'_> {
             };
             for e in elements(v)? {
                 let (op, t, x) = e?;
-                self.operator(name, op, t, x)?;
+                self.operator(name, op, t, x, depth)?;
             }
             if let Some(g) = g {
                 self.close(g, n)?;
@@ -547,7 +565,7 @@ impl Prog<'_> {
 
     /// A whole query document.
     fn query(&mut self, doc: &[u8], depth: usize) -> Result<(), Refusal> {
-        if depth > 8 {
+        if depth > MAX_QUERY_DEPTH {
             return Err(too_large());
         }
         let n = elements(doc)?.count();
@@ -581,7 +599,7 @@ impl Prog<'_> {
                 _ if name.first() == Some(&b'$') => {
                     return Err(refuse(CODE_BAD_VALUE, msg_unsupported_operator()));
                 }
-                _ => self.field(name, ty, v)?,
+                _ => self.field(name, ty, v, depth)?,
             }
         }
         if let Some(g) = g {
@@ -933,7 +951,8 @@ fluxor_rt::name_table!(
         b"operation exceeded time limit",
         b"malformed BSON",
         b"the server is busy; retry",
-        b"the store is unavailable",
+        b"the store is unavailable; nothing was written",
+        b"the write was not confirmed and may have been applied",
     ]
 );
 
@@ -952,6 +971,7 @@ pub fn outcome_refusal(outcome: u8) -> Refusal {
         OUT_TIMEOUT => (CODE_MAX_TIME_EXPIRED, 6),
         OUT_MALFORMED => (CODE_FAILED_TO_PARSE, 7),
         OUT_BUSY => (CODE_WRITE_CONFLICT, 8),
+        OUT_UNKNOWN => (CODE_WRITE_CONCERN_FAILED, 10),
         _ => (CODE_HOST_UNREACHABLE, 9),
     };
     Refusal {

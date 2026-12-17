@@ -133,8 +133,10 @@ pub enum WorkerAction {
     /// A session attached (or re-attached idempotently).
     Attached(usize),
     /// A session detached; the module drops its record. `reason` is
-    /// the wire `DETACH_*`.
-    Detached(usize, u8),
+    /// the wire `DETACH_*`. The slot is free already, so the session is
+    /// named here: a module that keys its records by session id cannot
+    /// read it off the slot.
+    Detached(usize, u8, SessionId),
     /// Drain requested; stop producing for the session. The module
     /// calls [`SessionWorker::declare_drained`] once settled, then
     /// [`SessionWorker::export`] with the blob.
@@ -150,8 +152,9 @@ pub enum WorkerAction {
     Reinstated(usize),
     /// The directory advanced the session's epoch (`CMD_SC_EPOCH_BUMP`).
     EpochBumped(usize, u32),
-    /// A partial import was discarded (detach or corrupt transfer).
-    ImportDiscarded(usize),
+    /// An import was discarded (detach or corrupt transfer); the session
+    /// is named for the same reason as in `Detached`.
+    ImportDiscarded(usize, SessionId),
 }
 
 // ── Worker ────────────────────────────────────────────────────────────
@@ -443,9 +446,9 @@ impl<const N: usize> SessionWorker<N> {
         self.free_slot(idx);
         self.send_session(sink, sc::MSG_SC_DETACHED, &sid, cur);
         if was_import {
-            WorkerAction::ImportDiscarded(idx)
+            WorkerAction::ImportDiscarded(idx, sid)
         } else {
-            WorkerAction::Detached(idx, reason)
+            WorkerAction::Detached(idx, reason, sid)
         }
     }
 
@@ -678,7 +681,7 @@ impl<const N: usize> SessionWorker<N> {
         if status != HANDOFF_OK {
             self.free_slot(idx);
             self.send_status(sink, sc::MSG_SC_IMPORT_END, &sid, epoch, status);
-            return WorkerAction::ImportDiscarded(idx);
+            return WorkerAction::ImportDiscarded(idx, sid);
         }
         sc::put_session_header(&mut self.scratch, &sid, epoch);
         let n = sc::put_u32_after_header(&mut self.scratch, offset);
@@ -721,7 +724,7 @@ impl<const N: usize> SessionWorker<N> {
         if status != HANDOFF_OK {
             self.free_slot(idx);
             self.send_status(sink, sc::MSG_SC_IMPORT_END, &sid, epoch, status);
-            return WorkerAction::ImportDiscarded(idx);
+            return WorkerAction::ImportDiscarded(idx, sid);
         }
         self.slots[idx].phase = WPHASE_IMPORTED;
         self.send_status(sink, sc::MSG_SC_IMPORT_END, &sid, epoch, sc::STATUS_OK);

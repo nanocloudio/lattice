@@ -79,6 +79,10 @@ pub mod sql_exec;
 
 use sql_exec::sql_core;
 
+#[path = "../../common/kv_txn.rs"]
+pub mod kv_txn;
+use kv_txn::TxnBody;
+
 #[path = "../../common/telemetry.rs"]
 pub mod telemetry;
 
@@ -95,19 +99,29 @@ use sql_core::{
     Access, BoundColumn, Statement,
 };
 use sql_exec::{
-    kv_key, prefix_successor, ResponseBuilder, ERR_BUSY, ERR_CORRUPT, ERR_DUPLICATE_KEY,
+    kv_key, prefix_successor, Acc, Num, ResponseBuilder, ERR_BUSY, ERR_CORRUPT, ERR_DUPLICATE_KEY,
     ERR_NO_SUCH_TABLE, ERR_RESULT_TOO_LARGE, ERR_STORE, ERR_TABLE_EXISTS, ERR_TIMEOUT, OUTCOME_OK,
     TAG_ALTER, TAG_BEGIN, TAG_COMMIT, TAG_CREATE_TABLE, TAG_DROP_TABLE, TAG_EMPTY, TAG_INSERT,
     TAG_ROLLBACK, TAG_SELECT, TAG_SET, TAG_SHOW,
 };
 use types::{
-    KV_OP_DELETE, KV_OP_GET, KV_OP_INCR, KV_OP_PUT, KV_OP_RANGE_SCAN, KV_RESULT_INTEGER,
+    KV_OP_DELETE, KV_OP_GET, KV_OP_INCR, KV_OP_PUT, KV_OP_RANGE_SCAN, KV_OP_TXN, KV_RESULT_INTEGER,
     KV_RESULT_NOT_FOUND, KV_RESULT_OK, KV_RESULT_RANGE, PROTO_INTERNAL_SQL, PUT_FLAG_NX,
 };
 use wire::{
     MSG_KV_PENDING, MSG_KV_REQUEST, MSG_KV_RESPONSE, MSG_SQL_REQUEST, MSG_SQL_RESPONSE,
-    MSG_TXN_SUBMIT, MSG_TXN_SUBMIT_RESULT, TXN_SUBMIT_ABORTED, TXN_SUBMIT_COMMITTED,
+    MSG_TXN_SUBMIT, MSG_TXN_SUBMIT_RESULT, TXN_SUBMIT_COMMITTED, TXN_SUBMIT_CONFLICT,
+    TXN_SUBMIT_KEY_EXISTS, TXN_SUBMIT_REFUSED, TXN_SUBMIT_UNSUPPORTED,
 };
+
+const _: () = assert!(
+    kv_txn::CMP_MOD_EQUAL == types::TXN_CMP_MOD_EQUAL
+        && kv_txn::CMP_MOD_GREATER == types::TXN_CMP_MOD_GREATER
+        && kv_txn::CMP_MOD_LESS == types::TXN_CMP_MOD_LESS
+        && kv_txn::OP_PUT == KV_OP_PUT
+        && kv_txn::OP_DELETE == KV_OP_DELETE
+        && kv_txn::KV_BODY_MAX == wire::KV_REQUEST_PAYLOAD_MAX - KV_REQ_HEAD
+);
 
 // ── Capacities ────────────────────────────────────────────────────────
 
@@ -145,9 +159,14 @@ const SORT_KEY_BUF: usize = 8192;
 /// Secondary indexes one table may carry.
 const MAX_TABLE_INDEXES: usize = 4;
 
-/// Staged primary keys during an index-served SELECT: pk pages queue
-/// here as `[len:u16][bytes]` records while rows fetch one at a time.
-const IX_PK_BUF: usize = 2048;
+/// Index entries asked for per page of an index-served SELECT.
+const IX_PAGE: usize = 32;
+
+/// Staged primary keys of a SELECT that fetches its rows one at a time:
+/// one page of index entries, or the values of an `IN` list, as
+/// `[len:u16][key]` records.
+const IX_PK_BUF: usize = IX_PAGE * (2 + MAX_PRIMARY_KEY_LEN);
+const _: () = assert!(sql_core::MAX_IN_VALUES <= IX_PAGE);
 
 /// Statements waiting behind the one in flight.
 const QUEUE_DEPTH: usize = 4;
@@ -161,8 +180,18 @@ const REJECT_ENV: usize = 128;
 /// shorter, with a cursor to continue from.
 const SCAN_PAGE: u16 = 64;
 
-/// Keys deleted per `KV_OP_DELETE` during a `DROP TABLE`.
-const DELETE_PAGE: usize = 32;
+/// Rows asked for per page by a statement that writes what it scans. The
+/// page is written back as as many transactions as it needs.
+const WRITE_PAGE: u16 = 32;
+const _: () = assert!(ROWS_BUF >= wire::KV_RESPONSE_BODY_MAX);
+
+/// Times one page is scanned again because another writer changed a row
+/// between the scan and the write, or a SELECT started over because the
+/// range map changed under its scan, before the statement gives up.
+const MAX_PAGE_RETRIES: u8 = 8;
+
+/// Index descriptors asked for per catalog page.
+const CATALOG_PAGE: u16 = 32;
 
 /// Aggregation bounds: result items per query, and distinct groups per
 /// `GROUP BY`. A query exceeding either is reported, never truncated.
@@ -265,13 +294,9 @@ const P_INS_ROW: u8 = 6;
 const P_SEL_SCAN: u8 = 7;
 /// SELECT: waiting for a point read.
 const P_SEL_POINT: u8 = 8;
-/// DROP: waiting for a scan page of row keys to delete.
-const P_DROP_SCAN: u8 = 9;
-/// DROP: waiting for a row-key delete batch.
-const P_DROP_DEL: u8 = 10;
-/// DROP: waiting for the descriptor delete.
+/// DROP TABLE: waiting for the descriptor delete.
 const P_DROP_DESCR: u8 = 11;
-/// DROP: waiting for the name-index delete.
+/// DROP TABLE: waiting for the name-index delete.
 const P_DROP_NAME: u8 = 12;
 /// Multi-row INSERT: waiting for the single atomic TXN.
 const P_INS_TXN: u8 = 13;
@@ -287,37 +312,25 @@ const P_CI_DESCR: u8 = 17;
 const P_CI_NAME_W: u8 = 18;
 /// DROP INDEX: waiting for the index-name lookup.
 const P_DI_NAME: u8 = 19;
-/// DROP INDEX: waiting for an entry-scan page.
-const P_DI_SCAN: u8 = 20;
-/// DROP INDEX: waiting for an entry-delete batch.
-const P_DI_DEL: u8 = 21;
 /// DROP INDEX: waiting for the descriptor delete.
 const P_DI_DESCR: u8 = 22;
 /// DROP INDEX: waiting for the name-index delete.
 const P_DI_NAME_W: u8 = 23;
-/// INSERT/SELECT: waiting for the catalog page listing the table's
-/// indexes.
+/// Waiting for a catalog page listing the table's indexes.
 const P_LIST: u8 = 24;
 /// SELECT: waiting for an index-entry scan page.
 const P_SEL_IX: u8 = 25;
-/// SELECT: waiting for one row fetched by primary key from an index
-/// entry.
+/// SELECT: waiting for one row fetched by a staged primary key.
 const P_SEL_IXROW: u8 = 26;
-/// DELETE (whole table / restart): waiting for a scan page of rows.
-const P_DEL_SCAN: u8 = 28;
-/// DELETE: waiting for the delete of a page's rows + their index entries.
-const P_DEL_DEL: u8 = 29;
-/// UPDATE (whole table): waiting for a scan page of rows.
-const P_UPD_SCAN: u8 = 31;
-/// UPDATE: waiting for the write-back of one modified row (+ index fix).
-const P_UPD_WRITE: u8 = 32;
+/// DELETE, UPDATE or a drop's sweep: waiting for a page to write back.
+const P_WRITE_SCAN: u8 = 28;
+/// DELETE, UPDATE or a drop's sweep: waiting for one transaction of the
+/// page.
+const P_WRITE_TXN: u8 = 29;
 /// SELECT with aggregates: waiting for a scan page to fold into groups.
 const P_AGG_SCAN: u8 = 33;
 /// ALTER TABLE ADD COLUMN: waiting for the descriptor write-back.
 const P_ALTER_WRITE: u8 = 34;
-/// DROP TABLE cascade: the index-descriptor survey page (all of this
-/// table's indexes, ANY phase — a cascade removes half-built ones too).
-const P_DT_IXLIST: u8 = 35;
 /// Cross-range INSERT: forwarded to `txn_coordinator`, awaiting the
 /// `MSG_TXN_SUBMIT_RESULT` two-phase-commit outcome.
 const P_TXN_COORD: u8 = 36;
@@ -348,10 +361,20 @@ struct Queued {
 /// transaction engine, and a transaction opened past this many refuses
 /// rather than grows unbounded state.
 const MAX_TXN_SLOTS: usize = 2;
-/// Accumulation budget for one open transaction's comparisons or PUTs.
-/// The COMMIT must still fit every hop's 4 KiB scratch, so the assembled
-/// TXN is bounded exactly as a single multi-row INSERT is.
-const TXN_ACC_MAX: usize = 3600;
+
+/// Connection slots a connector has, so the sessions whose autocommit
+/// setting is held.
+const MAX_SESSIONS: usize = 16;
+
+/// Whose transaction, or whose setting: a connection slot of one
+/// connector, for as long as one client holds it (`sql_exec`'s
+/// `KIND_SESSION_END`).
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct SessionId {
+    from_mysql: bool,
+    conn_id: u8,
+    session: u32,
+}
 
 /// One open `BEGIN … COMMIT` transaction: the accumulated absence
 /// comparisons and PUTs of every buffered `INSERT`, replayed as ONE
@@ -363,30 +386,34 @@ const TXN_ACC_MAX: usize = 3600;
 #[repr(C)]
 #[derive(Clone, Copy)]
 struct TxnSlot {
-    active: bool,
-    conn_id: u8,
-    cmp_count: u16,
-    cmp_len: u16,
-    then_count: u16,
-    put_len: u16,
+    owner: Option<SessionId>,
     rows: u64,
-    cmp_buf: [u8; TXN_ACC_MAX],
-    put_buf: [u8; TXN_ACC_MAX],
+    body: TxnBody,
 }
 
 impl TxnSlot {
-    const fn empty() -> Self {
-        Self {
-            active: false,
-            conn_id: 0,
-            cmp_count: 0,
-            cmp_len: 0,
-            then_count: 0,
-            put_len: 0,
-            rows: 0,
-            cmp_buf: [0; TXN_ACC_MAX],
-            put_buf: [0; TXN_ACC_MAX],
-        }
+    const EMPTY: Self = Self {
+        owner: None,
+        rows: 0,
+        body: TxnBody::new(),
+    };
+}
+
+/// What a page of scanned keys is being written back as.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Write {
+    Delete,
+    Update,
+    /// A dropped table's rows.
+    DropRows,
+    /// A dropped index's entries.
+    DropEntries,
+}
+
+impl Write {
+    /// Every key of the span goes, whatever it holds.
+    fn sweeps(self) -> bool {
+        matches!(self, Self::DropRows | Self::DropEntries)
     }
 }
 
@@ -407,24 +434,26 @@ struct ExecState {
     mysql_inbox: Inbox,
     kv_inbox: Inbox,
     txn_result_inbox: Inbox,
-    // Outputs: pg_out[0], mysql_out[1], kv_out[2], metrics[3], txn_submit_out[4]
+    // Outputs: pg_out[0], mysql_out[1], kv_out[2], txn_submit_out[4]
     pg_out: i32,
     mysql_out: i32,
     kv_out: i32,
-    metrics_out: i32,
     /// MSG_TXN_SUBMIT to txn_coordinator when a batch spans ranges.
     txn_submit_out: i32,
-    /// Length of the KV_OP_TXN body last staged at `env[BODY_AT..]`, kept
-    /// so a `KV_RESULT_CROSS_RANGE` reply can forward that same body to
-    /// the coordinator (the response read lands in `scratch`, so `env`
-    /// still holds it).
-    txn_body_len: u16,
 
-    /// Open `BEGIN … COMMIT` transactions, at most one per connection.
+    /// The transaction a statement outside `BEGIN` is building or has in
+    /// flight, kept until its reply: a `KV_RESULT_CROSS_RANGE` one is
+    /// forwarded to the coordinator from here.
+    txn: TxnBody,
+    /// Open `BEGIN … COMMIT` transactions, at most one per session.
     txn_slots: [TxnSlot; MAX_TXN_SLOTS],
-    /// The slot whose assembled COMMIT is in flight (index), or -1. On
-    /// the TXN reply the executor answers `TAG_COMMIT` and frees it.
+    /// The slot whose COMMIT is in flight (index), or -1. `finish_job`
+    /// frees it however the statement ends: a COMMIT that failed or timed
+    /// out leaves no transaction behind, as either server leaves none.
     committing_slot: i8,
+    /// MySQL sessions that turned autocommit off, by connection slot: the
+    /// session number, or 0.
+    manual_commit: [u32; MAX_SESSIONS],
 
     // ── Catalog name cache (schema generation) ───────────────────────
     //
@@ -454,16 +483,37 @@ struct ExecState {
     cache_table_id: u32,
     cache_generation: u64,
     cache_valid: bool,
+    /// The cached table's descriptor and the indexes a SELECT may pick
+    /// from, as of `cache_generation`, so a repeated SELECT goes straight
+    /// to its rows. Validated like the name, with one more condition: each
+    /// partition counts its own catalog generations, so only a reply from
+    /// the partition that holds the catalog vouches for them.
+    cache_descr: bool,
+    cache_source: u32,
+    cache_td: TableDescriptor,
+    cache_idx: [relational::IndexDescriptor; MAX_TABLE_INDEXES],
+    cache_idx_count: u8,
+    /// Rows have been answered by a partition that does not hold the
+    /// catalog: descriptors read there could not be validated, so none are
+    /// used.
+    cache_split: bool,
+    /// Every reply of this statement so far came from `cache_source` at
+    /// `cache_generation`.
+    catalog_steady: bool,
+    /// This job runs on cached descriptors no reply has vouched for yet.
+    unproven: bool,
     /// This job resolved its table through the cache; its result must
     /// be generation-validated before it reaches the client.
     used_cached_name: bool,
-    /// The table name this job resolved, kept so a stale-cache retry
-    /// can redo the lookup without re-parsing.
+    /// The table name this job resolves, which the reply is cached under.
     pending_name: [u8; MAX_CACHED_NAME],
     pending_name_len: u8,
     /// Generation observed on the most recent reply; what a fresh
     /// cache entry is stamped with.
     last_generation: u64,
+    last_source: u32,
+    /// Store revision the most recent reply was answered at.
+    last_revision: u64,
 
     // ── The job in flight ────────────────────────────────────────────
     phase: u8,
@@ -471,6 +521,10 @@ struct ExecState {
     from_mysql: bool,
     corr_id: u64,
     conn_id: u8,
+    session: u32,
+    /// The session ended while its statement was in flight: what it holds
+    /// is dropped when the statement finishes.
+    session_ended: bool,
     tenant_id: u32,
     /// The statement text, owned so it survives across steps.
     sql: [u8; sql_core::MAX_SQL_LEN],
@@ -505,29 +559,55 @@ struct ExecState {
     join_left: [u8; JOIN_BUF],
     join_left_off: [u16; MAX_JOIN_ROWS + 1],
     join_left_count: u16,
-    /// The table's readable synchronous indexes, loaded per statement
-    /// (one bounded catalog page). Small on purpose: a table carrying
-    /// more secondary indexes than this refuses at CREATE INDEX time.
+    /// The table's indexes, loaded per statement: the ones a write
+    /// maintains, or for `CREATE INDEX` and `DROP TABLE` all of them. A
+    /// table cannot have more than fit, because CREATE INDEX refuses one.
     idx: [relational::IndexDescriptor; MAX_TABLE_INDEXES],
     idx_count: u8,
-    /// DROP TABLE is cascading through `idx[..idx_count]`: the P_DI_*
-    /// chain is being driven per index, and its terminal steps route
-    /// back to the cascade instead of replying DROP INDEX.
+    /// The catalog held more than `idx` does.
+    idx_overflow: bool,
+    /// DROP TABLE is cascading through `idx[..idx_count]`: the DROP INDEX
+    /// steps run once per index and return to the cascade.
     drop_cascade: bool,
     /// Cascade position within `idx`.
     drop_ix_i: u8,
-    /// SELECT-via-index: primary keys staged from entry pages, drained
-    /// one point read at a time.
+    /// Primary keys staged to be fetched one point read at a time.
     ix_pks: [u8; IX_PK_BUF],
     ix_pks_len: u16,
     ix_pks_at: u16,
+    /// The staged keys came from index entries, so each has a row. The
+    /// values of an `IN` list need not.
+    ix_from_entries: bool,
     /// The ORDERED index value being probed (encode_index_value form).
     filter_ix: [u8; 256],
     filter_ix_len: u16,
-    /// Progress: which INSERT row, or the scan cursor.
-    row_index: u16,
+    /// The scan cursor.
     cursor: u64,
     affected: u64,
+
+    /// The page being written back, held in `rows[..rows_len]` because
+    /// the replies to its transactions overwrite the one it arrived in:
+    /// the next record's offset and how many are left, the store revision
+    /// the page was read at, and the cursor of the page after it.
+    write: Write,
+    page_at: usize,
+    page_left: u16,
+    page_revision: u64,
+    page_next: u64,
+    /// The last record of the transaction in flight, and how many rows it
+    /// writes; and the last record of this page already written (0: none).
+    batch_at: usize,
+    batch_rows: u16,
+    done_at: usize,
+    /// That record's key, kept while the page is scanned again
+    /// (`done_len` 0: take the page from its start).
+    done_key: [u8; MAX_KV_KEY],
+    done_len: u16,
+    page_retries: u8,
+    /// Keys were deleted ahead of a page still to come. An ordinal cursor
+    /// then passes over as many live keys, so the span is scanned again
+    /// from the start once this pass is over.
+    pass_again: bool,
 
     /// Staged result rows in `ResponseBuilder::push_cell` encoding.
     rows: [u8; ROWS_BUF],
@@ -551,6 +631,8 @@ struct ExecState {
     /// match one of the plain-encoded list entries.
     in_active: bool,
     in_negate: bool,
+    /// The list holds a NULL, which makes `NOT IN` true of nothing.
+    in_null: bool,
     in_col: u16,
     in_count: u8,
     in_val_len: [u16; sql_core::MAX_IN_VALUES],
@@ -602,11 +684,7 @@ struct ExecState {
     agg_grp_count: u16,
     agg_grp_key: [[u8; AGG_KEY_MAX]; MAX_GROUPS],
     agg_grp_key_len: [u16; MAX_GROUPS],
-    acc_count: [u64; MAX_GROUPS * MAX_AGG_ITEMS],
-    acc_sum: [f64; MAX_GROUPS * MAX_AGG_ITEMS],
-    acc_min: [f64; MAX_GROUPS * MAX_AGG_ITEMS],
-    acc_max: [f64; MAX_GROUPS * MAX_AGG_ITEMS],
-    acc_seen: [bool; MAX_GROUPS * MAX_AGG_ITEMS],
+    acc: [Acc; MAX_GROUPS * MAX_AGG_ITEMS],
 
     queue: [Queued; QUEUE_DEPTH],
     queue_len: usize,
@@ -687,11 +765,13 @@ impl ExecState {
         self.pg_out = -1;
         self.mysql_out = -1;
         self.kv_out = -1;
-        self.metrics_out = -1;
         self.txn_submit_out = -1;
-        self.txn_body_len = 0;
-        self.txn_slots = [TxnSlot::empty(); MAX_TXN_SLOTS];
+        self.txn.clear();
+        self.txn_slots = [TxnSlot::EMPTY; MAX_TXN_SLOTS];
         self.committing_slot = -1;
+        self.manual_commit = [0; MAX_SESSIONS];
+        self.session = 0;
+        self.session_ended = false;
         self.phase = P_IDLE;
         self.stmt_start_us = 0;
         self.stmt_kind = 0xFF;
@@ -717,6 +797,19 @@ impl ExecState {
         self.join_left_off[0] = 0;
         self.idx = [relational::IndexDescriptor::EMPTY; MAX_TABLE_INDEXES];
         self.idx_count = 0;
+        self.idx_overflow = false;
+        self.ix_from_entries = false;
+        self.write = Write::Delete;
+        self.page_at = 0;
+        self.page_left = 0;
+        self.page_revision = 0;
+        self.page_next = 0;
+        self.batch_at = 0;
+        self.batch_rows = 0;
+        self.done_at = 0;
+        self.done_len = 0;
+        self.page_retries = 0;
+        self.pass_again = false;
         self.drop_cascade = false;
         self.drop_ix_i = 0;
         self.ix_pks = [0; IX_PK_BUF];
@@ -724,7 +817,6 @@ impl ExecState {
         self.ix_pks_at = 0;
         self.filter_ix = [0; 256];
         self.filter_ix_len = 0;
-        self.row_index = 0;
         self.cursor = 0;
         self.affected = 0;
         self.rows_len = 0;
@@ -732,6 +824,7 @@ impl ExecState {
         self.proj_len = 0;
         self.filt_count = 0;
         self.in_active = false;
+        self.in_null = false;
         self.scan_lo_len = 0;
         self.scan_hi_len = 0;
         self.limit = u32::MAX;
@@ -758,9 +851,14 @@ impl ExecState {
         self.cache_table_id = 0;
         self.cache_generation = 0;
         self.cache_valid = false;
+        self.cache_descr = false;
+        self.cache_split = false;
+        self.catalog_steady = false;
+        self.unproven = false;
         self.used_cached_name = false;
         self.pending_name_len = 0;
         self.last_generation = 0;
+        self.last_revision = 0;
         self.m_queue_rejects = 0;
         self.m_stmt_timeouts = 0;
         self.step_ctr = 0;
@@ -804,6 +902,9 @@ unsafe fn write_envelope(
 
 /// Send a response with no rows: a completion or an error.
 fn reply_simple(exec: &mut ExecState, outcome: u8, tag: u8, affected: u64) {
+    if answer_unproven(exec) {
+        return;
+    }
     let (corr, conn, from_mysql) = (exec.corr_id, exec.conn_id, exec.from_mysql);
     let n = {
         let Some(b) = ResponseBuilder::new(&mut exec.resp, corr, conn, outcome, tag, affected, &[])
@@ -918,6 +1019,9 @@ fn literal_cell(
 
 /// Send the staged result set.
 fn reply_rows(exec: &mut ExecState) {
+    if answer_unproven(exec) {
+        return;
+    }
     let (corr, conn, from_mysql) = (exec.corr_id, exec.conn_id, exec.from_mysql);
     // DISTINCT / ORDER BY / OFFSET / LIMIT are all applied here, once every
     // matching row is staged, in SQL's order: dedupe, then sort, then skip
@@ -991,6 +1095,8 @@ fn ship(exec: &mut ExecState, payload_len: Option<usize>, from_mysql: bool) {
     } else {
         exec.pg_out
     };
+    let state = session_state(exec, session_id(exec));
+    sql_exec::set_session_state(&mut exec.resp[..len], state);
     {
         let (env, resp) = (&mut exec.env, &exec.resp);
         if wire::ENVELOPE_HDR + len > env.len() {
@@ -1065,12 +1171,21 @@ fn finish_job(exec: &mut ExecState) {
     exec.filt_count = 0;
     exec.limit = u32::MAX;
     exec.affected = 0;
-    exec.row_index = 0;
     exec.cursor = 0;
     // Clear the JOIN machine so the next statement's catalog load is not
-    // misrouted into the inner-table probe.
+    // misrouted into the inner-table probe, and the cascade so a DROP
+    // INDEX after a DROP TABLE that failed part way is its own statement.
     exec.join_stage = 0;
     exec.join_left_count = 0;
+    exec.drop_cascade = false;
+    if exec.committing_slot >= 0 {
+        exec.txn_slots[exec.committing_slot as usize].owner = None;
+        exec.committing_slot = -1;
+    }
+    if exec.session_ended {
+        exec.session_ended = false;
+        forget_session(exec, session_id(exec));
+    }
     start_queued(exec);
 }
 
@@ -1104,12 +1219,17 @@ fn kv_send(exec: &mut ExecState, op: u8, body_len: usize, next_phase: u8) {
     exec.kv_corr = exec.kv_corr.wrapping_add(1);
     let corr = exec.kv_corr;
     let (tenant, conn) = (exec.tenant_id, exec.conn_id);
-    // Body has already been staged at `env[ENVELOPE_HDR + 18..]`.
-    const REQ_HEAD: usize = 18;
+    // The router discards a request longer than it can read, and nothing
+    // answers it.
+    if body_len > kv_txn::KV_BODY_MAX {
+        reply_simple(exec, sql_exec::ERR_TOO_MANY_ITEMS, TAG_EMPTY, 0);
+        return;
+    }
+    // The body has already been staged at `env[BODY_AT..]`.
     let ok = {
         let env = &mut exec.env;
         let at = wire::ENVELOPE_HDR;
-        if at + REQ_HEAD + body_len > env.len() {
+        if at + KV_REQ_HEAD + body_len > env.len() {
             false
         } else {
             env[at..at + 8].copy_from_slice(&corr.to_le_bytes());
@@ -1135,7 +1255,7 @@ fn kv_send(exec: &mut ExecState, op: u8, body_len: usize, next_phase: u8) {
                 &*sys,
                 exec.kv_out,
                 MSG_KV_REQUEST,
-                REQ_HEAD + body_len,
+                KV_REQ_HEAD + body_len,
                 &mut exec.env,
             );
             (ok, dev_millis(&*sys))
@@ -1220,8 +1340,10 @@ fn disarm_watchdog(exec: &mut ExecState) {
     }
 }
 
+/// Fixed head of a `MSG_KV_REQUEST` payload, up to its body.
+const KV_REQ_HEAD: usize = 18;
 /// Offset in `env` where a KV request body is staged.
-const BODY_AT: usize = wire::ENVELOPE_HDR + 18;
+const BODY_AT: usize = wire::ENVELOPE_HDR + KV_REQ_HEAD;
 
 /// Stage a `KV_OP_GET` body: `[key_len:u16][key…]`.
 fn stage_get(exec: &mut ExecState, key: &[u8]) -> Option<usize> {
@@ -1389,8 +1511,78 @@ fn hexit(n: u8) -> u8 {
 
 // ── Statement entry ───────────────────────────────────────────────────
 
+/// The session of the statement in flight.
+fn session_id(exec: &ExecState) -> SessionId {
+    SessionId {
+        from_mysql: exec.from_mysql,
+        conn_id: exec.conn_id,
+        session: exec.session,
+    }
+}
+
+/// What the answer to session `id` says of it. The transaction a COMMIT
+/// is sending is over, whatever comes of it.
+fn session_state(exec: &ExecState, id: SessionId) -> u8 {
+    let mut state = 0;
+    if open_txn(exec, id).is_some_and(|i| i as i8 != exec.committing_slot) {
+        state |= sql_exec::SESSION_IN_TRANSACTION;
+    }
+    if manual_commit(exec, id) {
+        state |= sql_exec::SESSION_MANUAL_COMMIT;
+    }
+    state
+}
+
+/// Drop everything held for a session between its statements.
+fn forget_session(exec: &mut ExecState, id: SessionId) {
+    if let Some(i) = open_txn(exec, id) {
+        exec.txn_slots[i].owner = None;
+    }
+    if manual_commit(exec, id) {
+        exec.manual_commit[id.conn_id as usize] = 0;
+    }
+}
+
+/// A connection closed. What it had queued will have nobody to answer and
+/// is not run. A statement already in flight is left to finish — its
+/// write may be in the log — and the session is forgotten behind it.
+fn on_session_end(exec: &mut ExecState, id: SessionId) {
+    let mut kept = 0;
+    for i in 0..exec.queue_len {
+        let q = &exec.queue[i];
+        let theirs = q.from_mysql == id.from_mysql
+            && sql_exec::decode_sql_request(&q.buf[..q.len as usize])
+                .is_some_and(|r| r.conn_id == id.conn_id && r.session == id.session);
+        if !theirs {
+            if kept != i {
+                exec.queue[kept] = exec.queue[i];
+            }
+            kept += 1;
+        }
+    }
+    exec.queue_len = kept;
+    if exec.busy() && session_id(exec) == id {
+        exec.session_ended = true;
+    } else {
+        forget_session(exec, id);
+    }
+}
+
 /// Accept one `MSG_SQL_REQUEST`: run it, or queue it, or refuse.
 fn on_sql_request(exec: &mut ExecState, from_mysql: bool, payload: &[u8]) {
+    if let Some(req) = sql_exec::decode_sql_request(payload) {
+        if req.kind == sql_exec::KIND_SESSION_END {
+            on_session_end(
+                exec,
+                SessionId {
+                    from_mysql,
+                    conn_id: req.conn_id,
+                    session: req.session,
+                },
+            );
+            return;
+        }
+    }
     if exec.busy() || exec.out_held != 0 {
         if exec.queue_len >= QUEUE_DEPTH {
             // Report it. A dropped statement is a client hung forever;
@@ -1430,6 +1622,13 @@ fn reject_now(exec: &mut ExecState, from_mysql: bool, payload: &[u8], code: u8) 
     let Some(len) = n else {
         return;
     };
+    let id = SessionId {
+        from_mysql,
+        conn_id: conn,
+        session: req.session,
+    };
+    let state = session_state(exec, id);
+    sql_exec::set_session_state(&mut exec.resp[..len], state);
     let total = wire::ENVELOPE_HDR + len;
     if total > exec.rej_env.len() {
         return;
@@ -1485,10 +1684,27 @@ fn begin_statement(exec: &mut ExecState, from_mysql: bool, len: usize, payload: 
     exec.from_mysql = from_mysql;
     exec.corr_id = req.corr_id;
     exec.conn_id = req.conn_id;
+    exec.session = req.session;
     exec.tenant_id = req.tenant_id;
-    let sl = req.sql.len().min(sql_core::MAX_SQL_LEN);
+    // What fits of a statement too long is not that statement, so none of
+    // it is kept; `accepted` answers it once the job is set up.
+    let sl = if req.sql.len() <= sql_core::MAX_SQL_LEN {
+        req.sql.len()
+    } else {
+        0
+    };
     exec.sql[..sl].copy_from_slice(&req.sql[..sl]);
     exec.sql_len = sl as u16;
+    let dialect = if from_mysql {
+        sql_core::Dialect::MySql
+    } else {
+        sql_core::Dialect::Postgres
+    };
+    let accepted = if sl < req.sql.len() {
+        Err(sql_core::SqlError::TooLong)
+    } else {
+        sql_core::canonicalize(&mut exec.sql[..sl], dialect)
+    };
     exec.m_statements = exec.m_statements.wrapping_add(1);
     // Latency bracket opens here; the kind is classified after parse
     // (`step_statement`) and `finish_job` closes the bracket.
@@ -1504,11 +1720,16 @@ fn begin_statement(exec: &mut ExecState, from_mysql: bool, len: usize, payload: 
     // validation is a property of this statement, not of the module's
     // lifetime.
     exec.used_cached_name = false;
+    exec.unproven = false;
+    exec.page_retries = 0;
     // The job is now "in flight" for the purposes of `reply_simple`
     // even before a KV request goes out, so a statement answered
     // entirely from here still clears correctly.
     exec.phase = P_NAME;
-    step_statement(exec);
+    match accepted {
+        Ok(()) => step_statement(exec),
+        Err(e) => reply_simple(exec, error_code(e), TAG_EMPTY, 0),
+    }
 }
 
 /// Dispatch on the parsed statement. Called with the text already in
@@ -1544,12 +1765,18 @@ fn step_statement(exec: &mut ExecState) {
     // transaction's own buffered writes, and UPDATE/DELETE-in-transaction
     // is not buffered yet, so both refuse rather than answer wrongly —
     // the transaction stays open for the client to COMMIT or ROLLBACK.
-    if find_active_slot(exec, exec.conn_id).is_some()
-        && !matches!(
+    // With autocommit off an UPDATE or DELETE would open one, so it is
+    // refused the same way rather than committed behind the client's back.
+    let id = session_id(exec);
+    let refused = if open_txn(exec, id).is_some() {
+        !matches!(
             stmt,
             Statement::Insert(_) | Statement::Session(_) | Statement::Empty
         )
-    {
+    } else {
+        manual_commit(exec, id) && matches!(stmt, Statement::Update(_) | Statement::Delete(_))
+    };
+    if refused {
         reply_simple(exec, sql_exec::ERR_UNSUPPORTED, TAG_EMPTY, 0);
         return;
     }
@@ -1564,7 +1791,9 @@ fn step_statement(exec: &mut ExecState) {
                 sql_core::SessionStatement::Begin => begin_txn(exec),
                 sql_core::SessionStatement::Commit => commit_txn(exec),
                 sql_core::SessionStatement::Rollback => rollback_txn(exec),
-                sql_core::SessionStatement::Set => reply_simple(exec, OUTCOME_OK, TAG_SET, 0),
+                sql_core::SessionStatement::Set { autocommit } => {
+                    set_autocommit(exec, autocommit);
+                }
                 sql_core::SessionStatement::Show(_) => reply_simple(exec, OUTCOME_OK, TAG_SHOW, 0),
                 sql_core::SessionStatement::SelectConstant { value, alias } => {
                     // A constant select must return a ROW, not just a
@@ -1582,7 +1811,7 @@ fn step_statement(exec: &mut ExecState) {
         // CREATE INDEX resolves the TABLE first (the index hangs off
         // its descriptor); DROP INDEX resolves the INDEX name.
         Statement::CreateIndex { table, .. } => start_name_lookup(exec, table),
-        Statement::DropIndex { name, .. } => start_index_name_lookup(exec, name),
+        Statement::DropIndex { name, .. } => send_index_name_lookup(exec, name, P_DI_NAME),
         Statement::Insert(ins) => start_name_lookup(exec, ins.table),
         Statement::Select(s) => start_name_lookup(exec, s.table),
         Statement::Delete(d) => start_name_lookup(exec, d.table),
@@ -1612,9 +1841,53 @@ fn statement_is_select(exec: &ExecState) -> bool {
     sql[i..i + 6].eq_ignore_ascii_case(b"SELECT") && sql[i + 6].is_ascii_whitespace()
 }
 
+/// Start the SELECT over from its first name lookup, trusting nothing
+/// cached. It has written nothing and answered nothing, and `start_select`
+/// resets what it had gathered.
+fn redo_select(exec: &mut ExecState) {
+    exec.cache_valid = false;
+    exec.used_cached_name = false;
+    exec.unproven = false;
+    exec.join_stage = 0;
+    let mut text = [0u8; sql_core::MAX_SQL_LEN];
+    let n = statement_text(exec, &mut text);
+    match parse(&text[..n]) {
+        Ok(Statement::Select(s)) => start_name_lookup(exec, s.table),
+        _ => reply_simple(exec, ERR_STORE, TAG_EMPTY, 0),
+    }
+}
+
+/// An answer reached from cached descriptors alone (an unknown column, a
+/// predicate no row can meet) may be a stale one: reach it again from the
+/// store's. Whether that was needed.
+fn answer_unproven(exec: &mut ExecState) -> bool {
+    if exec.unproven {
+        exec.m_stale_name_retries = exec.m_stale_name_retries.wrapping_add(1);
+        redo_select(exec);
+        return true;
+    }
+    false
+}
+
+/// Run a SELECT on the cached descriptors.
+fn select_cached(exec: &mut ExecState) {
+    exec.table_id = exec.cache_table_id;
+    exec.td = exec.cache_td;
+    exec.idx = exec.cache_idx;
+    exec.idx_count = exec.cache_idx_count;
+    exec.idx_overflow = false;
+    exec.unproven = true;
+    let mut text = [0u8; sql_core::MAX_SQL_LEN];
+    let n = statement_text(exec, &mut text);
+    match parse(&text[..n]) {
+        Ok(Statement::Select(sel)) => start_select(exec, &sel),
+        Ok(_) => reply_simple(exec, ERR_STORE, TAG_EMPTY, 0),
+        Err(e) => reply_simple(exec, error_code(e), TAG_EMPTY, 0),
+    }
+}
+
 fn start_name_lookup(exec: &mut ExecState, table: &[u8]) {
-    // Remember the name so a stale-cache retry can redo this lookup
-    // without re-parsing the statement.
+    // Remember the name: the reply is cached under it.
     let keep = table.len().min(MAX_CACHED_NAME);
     exec.pending_name[..keep].copy_from_slice(&table[..keep]);
     exec.pending_name_len = keep as u8;
@@ -1631,6 +1904,12 @@ fn start_name_lookup(exec: &mut ExecState, table: &[u8]) {
         && exec.cache_name[..table.len()] == *table
     {
         exec.used_cached_name = true;
+        exec.catalog_steady = true;
+        // A JOIN's inner table is not what the statement selects from.
+        if exec.cache_descr && !exec.cache_split && exec.join_stage != 2 {
+            select_cached(exec);
+            return;
+        }
         let id_be = exec.cache_table_id.to_be_bytes();
         after_name(exec, KV_RESULT_OK, &id_be);
         return;
@@ -1662,6 +1941,10 @@ struct KvReply<'a> {
     /// responder sent no tail — and zero matches no cache entry, so an
     /// absent tail degrades to always revalidating.
     catalog_generation: u64,
+    /// The partition that answered, from the same tail.
+    source_id: u32,
+    /// The store revision it was answered at.
+    revision: u64,
 }
 
 fn decode_kv_reply(payload: &[u8]) -> Option<KvReply<'_>> {
@@ -1674,14 +1957,18 @@ fn decode_kv_reply(payload: &[u8]) -> Option<KvReply<'_>> {
     }
     let mut c = [0u8; 8];
     c.copy_from_slice(&payload[0..8]);
+    let mut rev = [0u8; 8];
+    rev.copy_from_slice(&payload[10..18]);
     // Catalog generation rides the fence tail after the body.
-    let catalog_generation =
-        wire::FenceTail::decode(&payload[20 + blen..]).map_or(0, |t| t.catalog_generation);
+    let (catalog_generation, source_id) = wire::FenceTail::decode(&payload[20 + blen..])
+        .map_or((0, 0), |t| (t.catalog_generation, t.source_id));
     Some(KvReply {
         corr_id: u64::from_le_bytes(c),
         result: payload[9],
         body: &payload[20..20 + blen],
         catalog_generation,
+        source_id,
+        revision: u64::from_le_bytes(rev),
     })
 }
 
@@ -1699,6 +1986,8 @@ fn on_kv_response(exec: &mut ExecState, payload: &[u8]) {
     let (result, body) = (r.result, r.body);
     let body_len = body.len();
     exec.last_generation = r.catalog_generation;
+    exec.last_source = r.source_id;
+    exec.last_revision = r.revision;
 
     // Late validation of an optimistic cache hit. The mapping was
     // assumed, not trusted; this is where it is checked, BEFORE any
@@ -1706,15 +1995,39 @@ fn on_kv_response(exec: &mut ExecState, payload: &[u8]) {
     // are ever served from the cache, so nothing has been written and
     // redoing the whole statement against a real lookup is always
     // safe.
-    if exec.used_cached_name && r.catalog_generation != exec.cache_generation {
-        exec.cache_valid = false;
-        exec.used_cached_name = false;
+    let vouched = r.source_id == exec.cache_source;
+    if exec.unproven && !vouched {
+        exec.cache_split = true;
+    }
+    if exec.used_cached_name
+        && (r.catalog_generation != exec.cache_generation || (exec.unproven && !vouched))
+    {
         exec.m_stale_name_retries = exec.m_stale_name_retries.wrapping_add(1);
-        let n = exec.pending_name_len as usize;
-        let mut name = [0u8; MAX_CACHED_NAME];
-        name[..n].copy_from_slice(&exec.pending_name[..n]);
-        start_name_lookup(exec, &name[..n]);
+        redo_select(exec);
         return;
+    }
+    // The map changed under a scan, and a cursor of the old one could skip
+    // or repeat rows.
+    if result == types::KV_RESULT_DIRTY_EPOCH
+        && statement_is_select(exec)
+        && exec.page_retries < MAX_PAGE_RETRIES
+    {
+        exec.page_retries += 1;
+        redo_select(exec);
+        return;
+    }
+    exec.unproven = false;
+    exec.catalog_steady &= vouched && r.catalog_generation == exec.cache_generation;
+
+    // What these two mean does not depend on what was asked.
+    match result {
+        types::KV_RESULT_TXN_PENDING => {
+            return reply_simple(exec, sql_exec::ERR_SERIALIZATION, TAG_EMPTY, 0)
+        }
+        types::KV_RESULT_OUTCOME_UNKNOWN => {
+            return reply_simple(exec, sql_exec::ERR_OUTCOME_UNKNOWN, TAG_EMPTY, 0)
+        }
+        _ => {}
     }
 
     match exec.phase {
@@ -1731,11 +2044,8 @@ fn on_kv_response(exec: &mut ExecState, payload: &[u8]) {
         P_CI_DESCR => after_ci_descr(exec, result),
         P_CI_NAME_W => after_ci_name_w(exec, result),
         P_DI_NAME => after_di_name(exec, result, &body[..body_len]),
-        P_DI_SCAN => after_di_scan(exec, result, &body[..body_len]),
-        P_DI_DEL => after_di_del(exec, result),
         P_DI_DESCR => after_di_descr(exec, result),
         P_DI_NAME_W => after_di_name_w(exec, result),
-        P_DT_IXLIST => after_dt_ixlist(exec, result, &body[..body_len]),
         P_LIST => after_list(exec, result, &body[..body_len]),
         P_SEL_IX => after_sel_ix(exec, result, &body[..body_len]),
         P_SEL_IXROW => after_sel_ixrow(exec, result, &body[..body_len]),
@@ -1748,14 +2058,10 @@ fn on_kv_response(exec: &mut ExecState, payload: &[u8]) {
             _ => reply_simple(exec, ERR_STORE, TAG_EMPTY, 0),
         },
         P_SEL_POINT => after_sel_point(exec, result, &body[..body_len]),
-        P_DROP_SCAN => after_drop_scan(exec, result, &body[..body_len]),
-        P_DROP_DEL => after_drop_del(exec, result),
         P_DROP_DESCR => after_drop_descr(exec, result),
         P_DROP_NAME => after_drop_name(exec, result),
-        P_DEL_SCAN => after_del_scan(exec, result, &body[..body_len]),
-        P_DEL_DEL => after_del_del(exec, result),
-        P_UPD_SCAN => after_upd_scan(exec, result, &body[..body_len]),
-        P_UPD_WRITE => after_upd_write(exec, result, &body[..body_len]),
+        P_WRITE_SCAN => after_write_scan(exec, result, &body[..body_len]),
+        P_WRITE_TXN => after_write_txn(exec, result, &body[..body_len]),
         _ => reply_simple(exec, ERR_STORE, TAG_EMPTY, 0),
     }
 }
@@ -1801,7 +2107,10 @@ fn after_name(exec: &mut ExecState, result: u8, body: &[u8]) {
                 exec.cache_name_len = n as u8;
                 exec.cache_table_id = exec.table_id;
                 exec.cache_generation = exec.last_generation;
+                exec.cache_source = exec.last_source;
                 exec.cache_valid = true;
+                exec.cache_descr = false;
+                exec.catalog_steady = true;
             }
         }
     }
@@ -2015,17 +2324,14 @@ fn after_descr(exec: &mut ExecState, result: u8, body: &[u8]) {
         }
     };
     match stmt {
+        // All need the table's indexes first: INSERT/UPDATE/DELETE
+        // maintain them inside a transaction, SELECT may be SERVED by
+        // one, CREATE INDEX counts them, and DROP TABLE drops them.
         Statement::Insert(_)
         | Statement::Select(_)
         | Statement::Delete(_)
-        | Statement::Update(_) => {
-            // All need the table's indexes first: INSERT/UPDATE/DELETE
-            // maintain them inside a transaction, SELECT may be SERVED by
-            // one. One bounded catalog page answers it.
-            exec.row_index = 0;
-            exec.affected = 0;
-            send_index_list(exec);
-        }
+        | Statement::Update(_)
+        | Statement::DropTable { .. } => send_index_list(exec, 0),
         Statement::AlterTableAddColumn { column, ty, .. } => {
             // Append a nullable column to the loaded descriptor and write it
             // back. Existing rows are untouched — they simply lack the
@@ -2065,24 +2371,14 @@ fn after_descr(exec: &mut ExecState, result: u8, body: &[u8]) {
             };
             kv_send(exec, KV_OP_PUT, bn, P_ALTER_WRITE);
         }
-        Statement::DropTable { .. } => start_drop_scan(exec),
-        Statement::CreateIndex { column, name, .. } => {
+        Statement::CreateIndex { column, .. } => {
             // The indexed column must exist; refusing here beats a
             // descriptor no query could ever use.
             if sql_core::resolve_column(&exec.td, column).is_err() {
                 reply_simple(exec, sql_exec::ERR_UNKNOWN_COLUMN, TAG_EMPTY, 0);
                 return;
             }
-            let mut key = [0u8; MAX_KV_KEY];
-            let Some(kn) = index_name_key(&mut key, name) else {
-                reply_simple(exec, sql_exec::ERR_NAME_TOO_LONG, TAG_EMPTY, 0);
-                return;
-            };
-            let Some(bn) = stage_get(exec, &key[..kn]) else {
-                reply_simple(exec, ERR_STORE, TAG_EMPTY, 0);
-                return;
-            };
-            kv_send(exec, KV_OP_GET, bn, P_CI_NAME);
+            send_index_list(exec, 0);
         }
         _ => reply_simple(exec, ERR_STORE, TAG_EMPTY, 0),
     }
@@ -2090,7 +2386,6 @@ fn after_descr(exec: &mut ExecState, result: u8, body: &[u8]) {
 
 // ── INSERT ────────────────────────────────────────────────────────────
 
-/// Encode and send the row at `exec.row_index`, or finish.
 /// Encode row `idx` of an INSERT into `key`/`row`. Returns the two
 /// lengths, or the SQL error code to refuse with.
 fn encode_insert_row(
@@ -2185,74 +2480,55 @@ fn encode_insert_index_key(
 // is invisible to a store read and serving one stale would be the silent
 // wrong answer this design exists to avoid.
 
-/// The active transaction slot for `conn`, if any.
-fn find_active_slot(exec: &ExecState, conn: u8) -> Option<usize> {
-    (0..MAX_TXN_SLOTS).find(|&i| exec.txn_slots[i].active && exec.txn_slots[i].conn_id == conn)
+/// The open transaction of session `id`, if any.
+fn open_txn(exec: &ExecState, id: SessionId) -> Option<usize> {
+    exec.txn_slots.iter().position(|t| t.owner == Some(id))
 }
 
-/// Claim a free slot for `conn`. `None` when all are busy — the executor
-/// refuses a further concurrent transaction rather than grow state.
-fn alloc_slot(exec: &mut ExecState, conn: u8) -> Option<usize> {
-    let i = (0..MAX_TXN_SLOTS).find(|&i| !exec.txn_slots[i].active)?;
-    exec.txn_slots[i] = TxnSlot::empty();
-    exec.txn_slots[i].active = true;
-    exec.txn_slots[i].conn_id = conn;
+/// Open a transaction for session `id`. `None` when every slot is taken:
+/// the executor refuses a further concurrent transaction rather than
+/// grow state.
+fn alloc_txn(exec: &mut ExecState, id: SessionId) -> Option<usize> {
+    let i = exec.txn_slots.iter().position(|t| t.owner.is_none())?;
+    let slot = &mut exec.txn_slots[i];
+    slot.owner = Some(id);
+    slot.rows = 0;
+    slot.body.clear();
     Some(i)
 }
 
-fn free_slot(exec: &mut ExecState, i: usize) {
-    exec.txn_slots[i] = TxnSlot::empty();
+/// Whether session `id` turned autocommit off.
+fn manual_commit(exec: &ExecState, id: SessionId) -> bool {
+    id.from_mysql
+        && id.session != 0
+        && exec.manual_commit.get(id.conn_id as usize) == Some(&id.session)
 }
 
-/// Append one INSERT's comparison and PUT regions (already staged in
-/// `env`) to a transaction slot. The regions are consecutive in `env`: the
-/// comparisons occupy `[BODY_AT + 2, cmp_end)` and the PUTs
-/// `[cmp_end + 2, put_end)` (the two `+ 2`s skip the count fields the
-/// builder wrote). `false` on overflow — the assembled COMMIT must still
-/// fit one hop's scratch.
-fn buffer_txn_insert(
-    exec: &mut ExecState,
-    slot: usize,
-    cmp_end: usize,
-    put_end: usize,
-    cmp_count: u16,
-    then_count: u16,
-) -> bool {
-    let (cmp_at, put_at) = (BODY_AT + 2, cmp_end + 2);
-    let cmp_bytes = cmp_end - cmp_at;
-    let put_bytes = put_end - put_at;
-    // Copy out of `env` first (disjoint borrow from the slot bufs).
-    let mut cmp_tmp = [0u8; TXN_ACC_MAX];
-    let mut put_tmp = [0u8; TXN_ACC_MAX];
-    if cmp_bytes > cmp_tmp.len() || put_bytes > put_tmp.len() {
-        return false;
+/// `SET autocommit = …`, or any other `SET`. With it off, the next INSERT
+/// opens a transaction; turning it back on commits the one that is open,
+/// as MySQL defines. PostgreSQL has no such setting.
+fn set_autocommit(exec: &mut ExecState, on: Option<bool>) {
+    let id = session_id(exec);
+    if let (Some(on), true) = (on, id.from_mysql) {
+        let was_off = manual_commit(exec, id);
+        let Some(held) = exec.manual_commit.get_mut(id.conn_id as usize) else {
+            reply_simple(exec, sql_exec::ERR_UNSUPPORTED, TAG_EMPTY, 0);
+            return;
+        };
+        *held = if on { 0 } else { id.session };
+        if on && was_off && open_txn(exec, id).is_some() {
+            commit_txn(exec);
+            return;
+        }
     }
-    cmp_tmp[..cmp_bytes].copy_from_slice(&exec.env[cmp_at..cmp_end]);
-    put_tmp[..put_bytes].copy_from_slice(&exec.env[put_at..put_end]);
-
-    let s = &mut exec.txn_slots[slot];
-    let (cl, pl) = (s.cmp_len as usize, s.put_len as usize);
-    if cl + cmp_bytes > TXN_ACC_MAX || pl + put_bytes > TXN_ACC_MAX {
-        return false;
-    }
-    s.cmp_buf[cl..cl + cmp_bytes].copy_from_slice(&cmp_tmp[..cmp_bytes]);
-    s.cmp_len = (cl + cmp_bytes) as u16;
-    s.put_buf[pl..pl + put_bytes].copy_from_slice(&put_tmp[..put_bytes]);
-    s.put_len = (pl + put_bytes) as u16;
-    s.cmp_count = s.cmp_count.wrapping_add(cmp_count);
-    s.then_count = s.then_count.wrapping_add(then_count);
-    s.rows = s.rows.wrapping_add(cmp_count as u64);
-    true
+    reply_simple(exec, OUTCOME_OK, TAG_SET, 0);
 }
 
-/// `BEGIN`: open a transaction for this connection. Idempotent within an
+/// `BEGIN`: open a transaction for this session. Idempotent within an
 /// open one (Postgres warns and continues); refuses when no slot is free.
 fn begin_txn(exec: &mut ExecState) {
-    if find_active_slot(exec, exec.conn_id).is_some() {
-        reply_simple(exec, OUTCOME_OK, TAG_BEGIN, 0);
-        return;
-    }
-    if alloc_slot(exec, exec.conn_id).is_some() {
+    let id = session_id(exec);
+    if open_txn(exec, id).is_some() || alloc_txn(exec, id).is_some() {
         reply_simple(exec, OUTCOME_OK, TAG_BEGIN, 0);
     } else {
         reply_simple(exec, ERR_BUSY, TAG_EMPTY, 0);
@@ -2262,234 +2538,152 @@ fn begin_txn(exec: &mut ExecState) {
 /// `ROLLBACK`: drop every buffered write. Nothing was ever sent, so there
 /// is nothing to undo. A ROLLBACK with no open transaction is a no-op.
 fn rollback_txn(exec: &mut ExecState) {
-    if let Some(i) = find_active_slot(exec, exec.conn_id) {
-        free_slot(exec, i);
+    if let Some(i) = open_txn(exec, session_id(exec)) {
+        exec.txn_slots[i].owner = None;
     }
     reply_simple(exec, OUTCOME_OK, TAG_ROLLBACK, 0);
 }
 
-/// `COMMIT`: assemble every buffered INSERT into ONE `KV_OP_TXN` and send
-/// it down the normal insert path — which commits it single-range in the
-/// worker or forwards it to `txn_coordinator` when it spans ranges. The
-/// TXN reply (`after_ins_txn` / `on_txn_result`) answers `TAG_COMMIT` and
-/// frees the slot. An empty or absent transaction commits trivially.
+/// `COMMIT`: send every buffered INSERT as ONE `KV_OP_TXN` down the
+/// normal insert path — which commits it single-range in the worker or
+/// forwards it to `txn_coordinator` when it spans ranges. An empty or
+/// absent transaction commits trivially.
 fn commit_txn(exec: &mut ExecState) {
-    let Some(i) = find_active_slot(exec, exec.conn_id) else {
+    let Some(i) = open_txn(exec, session_id(exec)) else {
         reply_simple(exec, OUTCOME_OK, TAG_COMMIT, 0);
         return;
     };
-    let (cmp_count, then_count) = (exec.txn_slots[i].cmp_count, exec.txn_slots[i].then_count);
-    if then_count == 0 {
-        free_slot(exec, i);
+    exec.committing_slot = i as i8;
+    exec.affected = exec.txn_slots[i].rows;
+    if exec.txn_slots[i].body.is_empty() {
         reply_simple(exec, OUTCOME_OK, TAG_COMMIT, 0);
         return;
     }
-    // Assemble `[cmp_count][cmps][then_count][puts][else_count=0]` into env.
-    let (cl, pl) = (
-        exec.txn_slots[i].cmp_len as usize,
-        exec.txn_slots[i].put_len as usize,
-    );
-    let total = 2 + cl + 2 + pl + 2;
-    if BODY_AT + total > exec.env.len() {
-        // Too large to send in one entry. The transaction stays open for
-        // the client to ROLLBACK; nothing was written.
-        reply_simple(exec, sql_exec::ERR_TOO_MANY_ITEMS, TAG_EMPTY, 0);
-        return;
-    }
-    // Copy slot bufs out first (disjoint borrow from env).
-    let mut cmp_tmp = [0u8; TXN_ACC_MAX];
-    let mut put_tmp = [0u8; TXN_ACC_MAX];
-    cmp_tmp[..cl].copy_from_slice(&exec.txn_slots[i].cmp_buf[..cl]);
-    put_tmp[..pl].copy_from_slice(&exec.txn_slots[i].put_buf[..pl]);
-    let mut p = BODY_AT;
-    exec.env[p..p + 2].copy_from_slice(&cmp_count.to_le_bytes());
-    p += 2;
-    exec.env[p..p + cl].copy_from_slice(&cmp_tmp[..cl]);
-    p += cl;
-    exec.env[p..p + 2].copy_from_slice(&then_count.to_le_bytes());
-    p += 2;
-    exec.env[p..p + pl].copy_from_slice(&put_tmp[..pl]);
-    p += pl;
-    exec.env[p..p + 2].copy_from_slice(&0u16.to_le_bytes());
-    p += 2;
-
-    exec.affected = exec.txn_slots[i].rows;
-    exec.txn_body_len = (p - BODY_AT) as u16;
-    exec.committing_slot = i as i8;
-    kv_send(exec, types::KV_OP_TXN, p - BODY_AT, P_INS_TXN);
+    send_txn(exec, P_INS_TXN);
 }
 
-/// Multi-row INSERT as ONE `KV_OP_TXN`: compare every row key absent
-/// (`mod_revision == 0`), THEN write every row. The worker evaluates
-/// the whole thing atomically inside one Raft entry, which is what SQL
-/// statement atomicity demands — the previous one-PUT-per-row loop
-/// could crash midway and leave some rows present (the gap the module
-/// header used to record). A failed comparison means a duplicate key
-/// and NOTHING is written. On an ordered multi-range map the router
-/// executes the TXN only when every key lives in ONE range and refuses
-/// `KV_RESULT_CROSS_RANGE` otherwise — refusing loudly beats writing
-/// half a statement; the cross-range path is the cross-range
-/// transaction coordinator's to earn.
-fn send_insert_txn(exec: &mut ExecState, ins: &sql_core::Insert<'_>) {
-    let rows = ins.row_count();
-    // Body budget: the request must fit every hop's 4 KiB scratch
-    // (router / worker), with envelope + head slack.
-    const TXN_BODY_MAX: usize = 3800;
-    let mut p = BODY_AT;
-    let end_guard = BODY_AT + TXN_BODY_MAX;
-    // [cmp_count] then per row: [cmp_op][klen][key][witness 0]
-    exec.env[p..p + 2].copy_from_slice(&(rows as u16).to_le_bytes());
-    p += 2;
-    for idx in 0..rows {
-        let mut key = [0u8; MAX_KV_KEY];
-        let mut row = [0u8; MAX_ROW_BYTES];
-        let (kk, _) = match encode_insert_row(exec, ins, idx, &mut key, &mut row) {
-            Ok(v) => v,
-            Err(code) => {
-                reply_simple(exec, code, TAG_EMPTY, 0);
-                return;
-            }
-        };
-        let need = 1 + 2 + kk + 8;
-        if p + need > end_guard {
-            reply_simple(exec, sql_exec::ERR_TOO_MANY_ITEMS, TAG_EMPTY, 0);
-            return;
-        }
-        exec.env[p] = types::TXN_CMP_MOD_EQUAL;
-        p += 1;
-        exec.env[p..p + 2].copy_from_slice(&(kk as u16).to_le_bytes());
-        p += 2;
-        exec.env[p..p + kk].copy_from_slice(&key[..kk]);
-        p += kk;
-        exec.env[p..p + 8].copy_from_slice(&0u64.to_le_bytes());
-        p += 8;
-    }
-    // End of the comparison region (its bytes are `env[BODY_AT+2..cmp_end]`).
-    let cmp_end = p;
-    // [then_count]: one PUT per row plus one per (row, index) entry.
-    let then_count = rows + rows * exec.idx_count as usize;
-    if then_count > u16::MAX as usize {
-        reply_simple(exec, sql_exec::ERR_TOO_MANY_ITEMS, TAG_EMPTY, 0);
-        return;
-    }
-    exec.env[p..p + 2].copy_from_slice(&(then_count as u16).to_le_bytes());
-    p += 2;
-    for idx in 0..rows {
-        let mut key = [0u8; MAX_KV_KEY];
-        let mut row = [0u8; MAX_ROW_BYTES];
-        let (kk, rn) = match encode_insert_row(exec, ins, idx, &mut key, &mut row) {
-            Ok(v) => v,
-            Err(code) => {
-                reply_simple(exec, code, TAG_EMPTY, 0);
-                return;
-            }
-        };
-        let put_len = 2 + kk + 4 + rn + 1 + 8;
-        let need = 1 + 2 + put_len;
-        if p + need > end_guard {
-            reply_simple(exec, sql_exec::ERR_TOO_MANY_ITEMS, TAG_EMPTY, 0);
-            return;
-        }
-        exec.env[p] = KV_OP_PUT;
-        p += 1;
-        exec.env[p..p + 2].copy_from_slice(&(put_len as u16).to_le_bytes());
-        p += 2;
-        exec.env[p..p + 2].copy_from_slice(&(kk as u16).to_le_bytes());
-        p += 2;
-        exec.env[p..p + kk].copy_from_slice(&key[..kk]);
-        p += kk;
-        exec.env[p..p + 4].copy_from_slice(&(rn as u32).to_le_bytes());
-        p += 4;
-        exec.env[p..p + rn].copy_from_slice(&row[..rn]);
-        p += rn;
-        // The comparisons already fenced absence; a plain PUT keeps
-        // the branch free of nested CAS semantics.
-        exec.env[p] = 0;
-        p += 1;
-        exec.env[p..p + 8].copy_from_slice(&0u64.to_le_bytes());
-        p += 8;
-
-        // The row's index entries ride the SAME transaction.
-        // Entry values are empty — the entry IS its key; the row is
-        // fetched by the primary key embedded in it.
-        for i in 0..exec.idx_count as usize {
-            let d = exec.idx[i];
-            let mut ixkey = [0u8; MAX_KV_KEY];
-            let kk = match encode_insert_index_key(exec, ins, idx, &d, &mut ixkey) {
-                Ok(v) => v,
-                Err(code) => {
-                    reply_simple(exec, code, TAG_EMPTY, 0);
-                    return;
-                }
-            };
-            let put_len = 2 + kk + 4 + 1 + 8;
-            let need = 1 + 2 + put_len;
-            if p + need > end_guard {
-                reply_simple(exec, sql_exec::ERR_TOO_MANY_ITEMS, TAG_EMPTY, 0);
-                return;
-            }
-            exec.env[p] = KV_OP_PUT;
-            p += 1;
-            exec.env[p..p + 2].copy_from_slice(&(put_len as u16).to_le_bytes());
-            p += 2;
-            exec.env[p..p + 2].copy_from_slice(&(kk as u16).to_le_bytes());
-            p += 2;
-            exec.env[p..p + kk].copy_from_slice(&ixkey[..kk]);
-            p += kk;
-            exec.env[p..p + 4].copy_from_slice(&0u32.to_le_bytes());
-            p += 4;
-            exec.env[p] = 0;
-            p += 1;
-            exec.env[p..p + 8].copy_from_slice(&0u64.to_le_bytes());
-            p += 8;
-        }
-    }
-    // End of the PUT region (its bytes are `env[cmp_end+2..put_end]`).
-    let put_end = p;
-    // [else_count] = 0: a failed comparison answers `succeeded = 0`
-    // and writes nothing.
-    exec.env[p..p + 2].copy_from_slice(&0u16.to_le_bytes());
-    p += 2;
-    exec.affected = rows as u64;
-
-    // Inside an open transaction, defer: accumulate this INSERT's
-    // comparisons and PUTs into the connection's slot and answer OK now.
-    // Nothing reaches the store until COMMIT assembles every buffered
-    // INSERT into ONE atomic KV_OP_TXN.
-    if let Some(slot) = find_active_slot(exec, exec.conn_id) {
-        if !buffer_txn_insert(exec, slot, cmp_end, put_end, rows as u16, then_count as u16) {
-            // Overflow: the transaction cannot hold this INSERT. Fail the
-            // statement (and leave the transaction for the client to
-            // ROLLBACK) rather than silently drop rows.
-            reply_simple(exec, sql_exec::ERR_TOO_MANY_ITEMS, TAG_EMPTY, 0);
-            return;
-        }
-        let affected = rows as u64;
-        reply_simple(exec, OUTCOME_OK, TAG_INSERT, affected);
-        return;
-    }
-
-    // Autocommit: remember the body so a CROSS_RANGE refusal can forward
-    // it to the coordinator (see `after_ins_txn`). `env` survives the
-    // reply, which lands in `scratch`.
-    exec.txn_body_len = (p - BODY_AT) as u16;
-    kv_send(exec, types::KV_OP_TXN, p - BODY_AT, P_INS_TXN);
-}
-
-/// Answer a TXN reply, freeing an in-flight COMMIT's slot first. When a
-/// COMMIT is what produced the TXN, its success tag is `TAG_COMMIT`;
-/// otherwise it is an autocommit INSERT (`TAG_INSERT`).
-fn finish_txn_reply(exec: &mut ExecState, outcome: u8, success_tag: u8, affected: u64) {
-    let committing = exec.committing_slot >= 0;
-    if committing {
-        free_slot(exec, exec.committing_slot as usize);
-        exec.committing_slot = -1;
-    }
-    if outcome == OUTCOME_OK {
-        let tag = if committing { TAG_COMMIT } else { success_tag };
-        reply_simple(exec, OUTCOME_OK, tag, affected);
+/// The transaction going out: the one being committed, or the
+/// statement's own.
+fn outgoing_txn<'a>(slots: &'a [TxnSlot], own: &'a TxnBody, committing: i8) -> &'a TxnBody {
+    if committing >= 0 {
+        &slots[committing as usize].body
     } else {
+        own
+    }
+}
+
+/// Send [`outgoing_txn`].
+fn send_txn(exec: &mut ExecState, next_phase: u8) {
+    let body = outgoing_txn(&exec.txn_slots, &exec.txn, exec.committing_slot);
+    let Some(n) = body.encode(&mut exec.env[BODY_AT..]) else {
+        reply_simple(exec, ERR_STORE, TAG_EMPTY, 0);
+        return;
+    };
+    kv_send(exec, KV_OP_TXN, n, next_phase);
+}
+
+/// INSERT as ONE `KV_OP_TXN`: compare every row key absent, THEN write
+/// every row and its index entries. The worker evaluates the whole thing
+/// atomically inside one Raft entry, which is what SQL statement
+/// atomicity demands. A failed comparison means a duplicate key and
+/// NOTHING is written. On an ordered multi-range map the router executes
+/// the TXN only when every key lives in ONE range and answers
+/// `KV_RESULT_CROSS_RANGE` otherwise, which `after_ins_txn` takes to the
+/// cross-range transaction coordinator.
+///
+/// Inside an open transaction the comparisons and writes are added to the
+/// session's slot instead, and the statement is answered now: nothing
+/// reaches the store until COMMIT sends the slot.
+fn send_insert_txn(exec: &mut ExecState, ins: &sql_core::Insert<'_>, slot: Option<usize>) {
+    // Replacing a row means deleting the index entries of the one it
+    // replaces, which takes a read this path does not make.
+    if ins.or_replace && exec.idx_count > 0 {
+        reply_simple(exec, sql_exec::ERR_UNSUPPORTED, TAG_EMPTY, 0);
+        return;
+    }
+    let mark = match slot {
+        Some(i) => exec.txn_slots[i].body.mark(),
+        None => {
+            exec.txn.clear();
+            exec.txn.mark()
+        }
+    };
+    let rows = ins.row_count();
+    for idx in 0..rows {
+        if let Err(code) = add_insert_row(exec, ins, idx, slot) {
+            // The rows before this one go too. In a transaction, what its
+            // earlier statements buffered stays.
+            if let Some(i) = slot {
+                exec.txn_slots[i].body.rewind(mark);
+            }
+            reply_simple(exec, code, TAG_EMPTY, 0);
+            return;
+        }
+    }
+    exec.affected = rows as u64;
+    match slot {
+        Some(i) => {
+            exec.txn_slots[i].rows += rows as u64;
+            reply_simple(exec, OUTCOME_OK, TAG_INSERT, rows as u64);
+        }
+        None => send_txn(exec, P_INS_TXN),
+    }
+}
+
+/// Add row `idx` of an INSERT to the transaction: its comparison, its PUT
+/// and one PUT per index entry. Entry values are empty — the entry IS its
+/// key; the row is fetched by the primary key embedded in it. Returns the
+/// code to refuse the statement with.
+fn add_insert_row(
+    exec: &mut ExecState,
+    ins: &sql_core::Insert<'_>,
+    idx: usize,
+    slot: Option<usize>,
+) -> Result<(), u8> {
+    let mut key = [0u8; MAX_KV_KEY];
+    let mut row = [0u8; MAX_ROW_BYTES];
+    let (kk, rn) = encode_insert_row(exec, ins, idx, &mut key, &mut row)?;
+    let mut ikeys = [[0u8; MAX_KV_KEY]; MAX_TABLE_INDEXES];
+    let mut ikn = [0usize; MAX_TABLE_INDEXES];
+    let nidx = exec.idx_count as usize;
+    for i in 0..nidx {
+        let d = exec.idx[i];
+        ikn[i] = encode_insert_index_key(exec, ins, idx, &d, &mut ikeys[i])?;
+    }
+    let body = match slot {
+        Some(i) => &mut exec.txn_slots[i].body,
+        None => &mut exec.txn,
+    };
+    let key = &key[..kk];
+    let mut fits = true;
+    if !ins.or_replace {
+        // The store compares against what is stored, and the other rows
+        // of this statement or transaction are not.
+        if body.puts(key) {
+            return Err(ERR_DUPLICATE_KEY);
+        }
+        fits = body.compare(kv_txn::CMP_MOD_EQUAL, key, 0);
+    }
+    fits = fits && body.put(key, &row[..rn]);
+    for i in 0..nidx {
+        fits = fits && body.put(&ikeys[i][..ikn[i]], &[]);
+    }
+    if fits {
+        Ok(())
+    } else {
+        Err(sql_exec::ERR_TOO_MANY_ITEMS)
+    }
+}
+
+/// Answer a TXN reply: `TAG_COMMIT` when a COMMIT produced the TXN,
+/// `success_tag` when a statement did.
+fn finish_txn_reply(exec: &mut ExecState, outcome: u8, success_tag: u8, affected: u64) {
+    if outcome != OUTCOME_OK {
         reply_simple(exec, outcome, TAG_EMPTY, 0);
+    } else if exec.committing_slot >= 0 {
+        reply_simple(exec, OUTCOME_OK, TAG_COMMIT, affected);
+    } else {
+        reply_simple(exec, OUTCOME_OK, success_tag, affected);
     }
 }
 
@@ -2512,8 +2706,7 @@ fn after_ins_txn(exec: &mut ExecState, result: u8, body: &[u8]) {
             // `txn_coordinator` is wired, forward the SAME TXN body for
             // two-phase commit and wait for the outcome; otherwise there
             // is no coordinator and half a statement is worse than none,
-            // so refuse BY NAME. `committing_slot` (if set) rides through
-            // to `on_txn_result`, which frees it.
+            // so refuse BY NAME.
             if exec.txn_submit_out < 0 || exec.txn_result_in < 0 {
                 finish_txn_reply(exec, sql_exec::ERR_UNSUPPORTED, TAG_EMPTY, 0);
             } else {
@@ -2524,41 +2717,27 @@ fn after_ins_txn(exec: &mut ExecState, result: u8, body: &[u8]) {
     }
 }
 
-/// Read timestamp handed to the coordinator for a forwarded cross-range
-/// transaction. A nonzero constant: `may_commit` refuses zero, and a
-/// single-statement autocommit INSERT reads nothing, so it needs no
-/// snapshot behind the present. A leased timestamp from
-/// `timestamp_allocator` is what a multi-statement snapshot would require.
-const CROSS_RANGE_READ_TS: u64 = 1;
-
-/// Forward the just-built `KV_OP_TXN` body — refused as single-range — to
-/// the `txn_coordinator` for two-phase commit, and wait in `P_TXN_COORD`
-/// for `MSG_TXN_SUBMIT_RESULT`. `env` still holds the body (the reply
-/// landed in `scratch`); the submit is built in `scratch`, now free.
+/// Forward the transaction just refused as single-range to the
+/// `txn_coordinator` for two-phase commit, and wait in `P_TXN_COORD` for
+/// `MSG_TXN_SUBMIT_RESULT`. The submit is built in `scratch`, which the
+/// reply is done with:
+/// `[corr:u64][proto:u8][conn:u8][body_len:u16][body]`.
 fn forward_cross_range_txn(exec: &mut ExecState) {
-    let body_len = exec.txn_body_len as usize;
-    let payload_len = 20 + body_len; // corr8 proto1 conn1 ts8 blen2 + body
+    const SUBMIT_HEAD: usize = 12;
     let at = wire::ENVELOPE_HDR;
-    if body_len == 0 || at + payload_len > exec.scratch.len() {
+    let mut body = [0u8; kv_txn::KV_BODY_MAX];
+    let txn = outgoing_txn(&exec.txn_slots, &exec.txn, exec.committing_slot);
+    let Some(body_len) = txn.encode(&mut body) else {
         reply_simple(exec, ERR_STORE, TAG_EMPTY, 0);
         return;
-    }
-    // Copy the TXN body out of `env` first (disjoint-borrow dance).
-    let mut tmp = [0u8; 4096];
-    if body_len > tmp.len() {
-        reply_simple(exec, ERR_STORE, TAG_EMPTY, 0);
-        return;
-    }
-    tmp[..body_len].copy_from_slice(&exec.env[BODY_AT..BODY_AT + body_len]);
-
+    };
     let (corr, conn, mysql) = (exec.corr_id, exec.conn_id, exec.from_mysql);
     let sc = &mut exec.scratch;
     sc[at..at + 8].copy_from_slice(&corr.to_le_bytes());
     sc[at + 8] = u8::from(mysql);
     sc[at + 9] = conn;
-    sc[at + 10..at + 18].copy_from_slice(&CROSS_RANGE_READ_TS.to_le_bytes());
-    sc[at + 18..at + 20].copy_from_slice(&(body_len as u16).to_le_bytes());
-    sc[at + 20..at + 20 + body_len].copy_from_slice(&tmp[..body_len]);
+    sc[at + 10..at + SUBMIT_HEAD].copy_from_slice(&(body_len as u16).to_le_bytes());
+    sc[at + SUBMIT_HEAD..at + SUBMIT_HEAD + body_len].copy_from_slice(&body[..body_len]);
 
     let (ok, now) = unsafe {
         let sys = exec.syscalls;
@@ -2569,7 +2748,7 @@ fn forward_cross_range_txn(exec: &mut ExecState) {
                 &*sys,
                 exec.txn_submit_out,
                 MSG_TXN_SUBMIT,
-                payload_len,
+                SUBMIT_HEAD + body_len,
                 &mut exec.scratch,
             );
             (ok, dev_millis(&*sys))
@@ -2579,9 +2758,10 @@ fn forward_cross_range_txn(exec: &mut ExecState) {
         reply_simple(exec, ERR_STORE, TAG_EMPTY, 0);
         return;
     }
-    // Wait for the coordinator; re-arm the wedge timer for the 2PC round.
+    // Wait for the coordinator, judged by a deadline of its own.
     exec.phase = P_TXN_COORD;
     exec.inflight_since_ms = now;
+    arm_watchdog(exec);
 }
 
 /// Handle `MSG_TXN_SUBMIT_RESULT` from the coordinator: the outcome of a
@@ -2601,22 +2781,26 @@ fn on_txn_result(exec: &mut ExecState, payload: &[u8]) {
             exec.m_rows_written = exec.m_rows_written.wrapping_add(affected);
             finish_txn_reply(exec, OUTCOME_OK, TAG_INSERT, affected);
         }
-        TXN_SUBMIT_ABORTED => {
-            // A participant's absence comparison failed: a duplicate key.
-            finish_txn_reply(exec, ERR_DUPLICATE_KEY, TAG_EMPTY, 0);
-        }
-        _ => finish_txn_reply(exec, ERR_STORE, TAG_EMPTY, 0),
+        TXN_SUBMIT_KEY_EXISTS => finish_txn_reply(exec, ERR_DUPLICATE_KEY, TAG_EMPTY, 0),
+        TXN_SUBMIT_CONFLICT => finish_txn_reply(exec, sql_exec::ERR_SERIALIZATION, TAG_EMPTY, 0),
+        TXN_SUBMIT_REFUSED => finish_txn_reply(exec, ERR_STORE, TAG_EMPTY, 0),
+        TXN_SUBMIT_UNSUPPORTED => finish_txn_reply(exec, sql_exec::ERR_UNSUPPORTED, TAG_EMPTY, 0),
+        // `TXN_SUBMIT_UNKNOWN`, and any answer not known here.
+        _ => finish_txn_reply(exec, sql_exec::ERR_OUTCOME_UNKNOWN, TAG_EMPTY, 0),
     }
 }
 
-// ── Index list (one catalog page) ────────────────────────────────────
+// ── The table's indexes ──────────────────────────────────────────────
 
-/// Scan the catalog's Index-kind band and stage this table's readable
-/// synchronous indexes into `exec.idx`.
-fn send_index_list(exec: &mut ExecState) {
+/// One page of the catalog's Index-kind band: every index descriptor of
+/// this database, any table. `cursor` 0 starts the list.
+fn send_index_list(exec: &mut ExecState, cursor: u64) {
+    if cursor == 0 {
+        exec.idx_count = 0;
+        exec.idx_overflow = false;
+    }
     let mut start = [0u8; MAX_KV_KEY];
-    // Prefix: [database:u32 BE][kind:Index] — every index descriptor
-    // of this database, any table; the reply filters by table id.
+    // Prefix: [database:u32 BE][kind:Index].
     let mut body = [0u8; 5];
     body[0..4].copy_from_slice(&DATABASE_ID.to_be_bytes());
     body[4] = ObjectKind::Index as u8;
@@ -2629,65 +2813,121 @@ fn send_index_list(exec: &mut ExecState) {
         reply_simple(exec, ERR_STORE, TAG_EMPTY, 0);
         return;
     };
-    let Some(bn) = stage_range_scan(exec, &start[..sn], &end[..en], 0, 32) else {
+    let Some(bn) = stage_range_scan(exec, &start[..sn], &end[..en], cursor, CATALOG_PAGE) else {
         reply_simple(exec, ERR_STORE, TAG_EMPTY, 0);
         return;
     };
     kv_send(exec, KV_OP_RANGE_SCAN, bn, P_LIST);
 }
 
+/// A page of the list: keep this table's indexes, and go on to the next
+/// page until the cursor is spent. An index left unread is one a write
+/// would silently leave stale.
 fn after_list(exec: &mut ExecState, result: u8, body: &[u8]) {
     if result != KV_RESULT_RANGE || body.len() < 10 {
         reply_simple(exec, ERR_STORE, TAG_EMPTY, 0);
         return;
     }
-    exec.idx_count = 0;
+    let mut text = [0u8; sql_core::MAX_SQL_LEN];
+    let n = statement_text(exec, &mut text);
+    let Ok(stmt) = parse(&text[..n]) else {
+        reply_simple(exec, ERR_STORE, TAG_EMPTY, 0);
+        return;
+    };
+    // CREATE INDEX counts every index the table has and DROP TABLE drops
+    // every one, half-built ones included. The rest want the ones a write
+    // maintains.
+    let all = matches!(
+        stmt,
+        Statement::CreateIndex { .. } | Statement::DropTable { .. }
+    );
     let count = u16::from_le_bytes([body[8], body[9]]) as usize;
     let mut at = 10usize;
     for _ in 0..count {
-        if body.len() < at + 2 {
+        let Some(rec) = scan_record(body, at) else {
             reply_simple(exec, ERR_CORRUPT, TAG_EMPTY, 0);
             return;
+        };
+        at = rec.next;
+        let Some(d) = relational::IndexDescriptor::decode(rec.value) else {
+            continue;
+        };
+        let maintained = relational::write_insert_allowed(d.phase)
+            && d.exactness == relational::IndexExactness::Synchronous;
+        if d.table_id != exec.table_id || !(all || maintained) {
+            continue;
         }
-        let klen = u16::from_le_bytes([body[at], body[at + 1]]) as usize;
-        let voff = at + 2 + klen;
-        if body.len() < voff + 4 {
-            reply_simple(exec, ERR_CORRUPT, TAG_EMPTY, 0);
-            return;
+        if exec.idx_count as usize >= MAX_TABLE_INDEXES {
+            exec.idx_overflow = true;
+        } else {
+            exec.idx[exec.idx_count as usize] = d;
+            exec.idx_count += 1;
         }
-        let vlen = u32::from_le_bytes(body[voff..voff + 4].try_into().unwrap_or([0; 4])) as usize;
-        let vend = voff + 4 + vlen;
-        if body.len() < vend {
-            reply_simple(exec, ERR_CORRUPT, TAG_EMPTY, 0);
-            return;
-        }
-        if let Some(d) = relational::IndexDescriptor::decode(&body[voff + 4..vend]) {
-            if d.table_id == exec.table_id
-                && relational::write_insert_allowed(d.phase)
-                && d.exactness == relational::IndexExactness::Synchronous
-                && (exec.idx_count as usize) < MAX_TABLE_INDEXES
-            {
-                exec.idx[exec.idx_count as usize] = d;
-                exec.idx_count += 1;
-            }
-        }
-        at = vend;
     }
-    // One page bounds the survey. More indexes than a page holds is a
-    // config this executor refuses to create (MAX_TABLE_INDEXES), so a
-    // non-zero continuation cursor here means OTHER tables' indexes —
-    // fine to ignore only because the filter above is by table AND the
-    // page is 32 wide against a 4-per-table cap across a one-database
-    // catalog. Revisit when databases multiply.
-    let mut text = [0u8; sql_core::MAX_SQL_LEN];
-    let n = statement_text(exec, &mut text);
-    match parse(&text[..n]) {
-        Ok(Statement::Insert(_)) => send_insert_row(exec),
-        Ok(Statement::Select(sel)) => start_select(exec, &sel),
-        Ok(Statement::Delete(del)) => start_delete(exec, &del),
-        Ok(Statement::Update(upd)) => start_update(exec, &upd),
+    let cursor = u64::from_le_bytes(body[0..8].try_into().unwrap_or([0; 8]));
+    if cursor != 0 {
+        send_index_list(exec, cursor);
+        return;
+    }
+    // More indexes than a write can maintain: refuse it rather than leave
+    // one stale. A read picks from the ones it has.
+    if exec.idx_overflow
+        && matches!(
+            stmt,
+            Statement::Insert(_) | Statement::Update(_) | Statement::Delete(_)
+        )
+    {
+        reply_simple(exec, sql_exec::ERR_TOO_MANY_ITEMS, TAG_EMPTY, 0);
+        return;
+    }
+    match stmt {
+        Statement::Insert(ins) => send_insert(exec, &ins),
+        Statement::Select(sel) => {
+            if exec.cache_valid && exec.catalog_steady && exec.cache_table_id == exec.table_id {
+                exec.cache_td = exec.td;
+                exec.cache_idx = exec.idx;
+                exec.cache_idx_count = exec.idx_count;
+                exec.cache_descr = true;
+            }
+            start_select(exec, &sel);
+        }
+        Statement::Delete(del) => start_write(exec, Write::Delete, &del.where_),
+        Statement::Update(upd) => start_update(exec, &upd),
+        Statement::CreateIndex { name, .. } => {
+            if exec.idx_count as usize >= MAX_TABLE_INDEXES {
+                reply_simple(exec, sql_exec::ERR_TOO_MANY_ITEMS, TAG_EMPTY, 0);
+                return;
+            }
+            send_index_name_lookup(exec, name, P_CI_NAME);
+        }
+        Statement::DropTable { .. } => {
+            exec.drop_cascade = true;
+            exec.drop_ix_i = 0;
+            drop_next(exec);
+        }
         _ => reply_simple(exec, ERR_STORE, TAG_EMPTY, 0),
     }
+}
+
+/// One `[klen:u16][key][vlen:u32][value]` record of a scan page.
+struct ScanRecord<'a> {
+    key: &'a [u8],
+    value: &'a [u8],
+    /// Offset of the record after it.
+    next: usize,
+}
+
+fn scan_record(page: &[u8], at: usize) -> Option<ScanRecord<'_>> {
+    let klen = u16::from_le_bytes(page.get(at..at + 2)?.try_into().ok()?) as usize;
+    let key = page.get(at + 2..at + 2 + klen)?;
+    let voff = at + 2 + klen;
+    let vlen = u32::from_le_bytes(page.get(voff..voff + 4)?.try_into().ok()?) as usize;
+    let next = (voff + 4).checked_add(vlen)?;
+    Some(ScanRecord {
+        key,
+        value: page.get(voff + 4..next)?,
+        next,
+    })
 }
 
 // ── SELECT served by a secondary index ───────────────────────────────
@@ -2721,7 +2961,7 @@ fn send_ix_scan(exec: &mut ExecState) {
         return;
     };
     let cursor = exec.cursor;
-    let Some(bn) = stage_range_scan(exec, &prefix[..pn], &end[..en], cursor, 32) else {
+    let Some(bn) = stage_range_scan(exec, &prefix[..pn], &end[..en], cursor, IX_PAGE as u16) else {
         reply_simple(exec, ERR_STORE, TAG_EMPTY, 0);
         return;
     };
@@ -2737,42 +2977,92 @@ fn after_sel_ix(exec: &mut ExecState, result: u8, body: &[u8]) {
     let count = u16::from_le_bytes([body[8], body[9]]) as usize;
     exec.ix_pks_len = 0;
     exec.ix_pks_at = 0;
+    exec.ix_from_entries = true;
     let mut at = 10usize;
     for _ in 0..count {
-        if body.len() < at + 2 {
-            reply_simple(exec, ERR_CORRUPT, TAG_EMPTY, 0);
-            return;
-        }
-        let klen = u16::from_le_bytes([body[at], body[at + 1]]) as usize;
-        let kend = at + 2 + klen;
-        if body.len() < kend + 4 {
-            reply_simple(exec, ERR_CORRUPT, TAG_EMPTY, 0);
-            return;
-        }
-        let vlen = u32::from_le_bytes(body[kend..kend + 4].try_into().unwrap_or([0; 4])) as usize;
         // Entry keys are full user keys: [keyspace:4][composite body].
-        if klen < sql_exec::KEYSPACE_PREFIX_LEN {
-            reply_simple(exec, ERR_CORRUPT, TAG_EMPTY, 0);
-            return;
-        }
-        let kbody = &body[at + 2 + sql_exec::KEYSPACE_PREFIX_LEN..kend];
         let mut pk = [0u8; relational::MAX_PRIMARY_KEY_LEN];
-        let Some((_, pk_len)) = relational::index_user_key_primary(kbody, &mut pk) else {
+        let entry = scan_record(body, at).and_then(|rec| {
+            let kbody = rec.key.get(sql_exec::KEYSPACE_PREFIX_LEN..)?;
+            let (_, n) = relational::index_user_key_primary(kbody, &mut pk)?;
+            Some((rec.next, n))
+        });
+        let Some((next, pk_len)) = entry else {
             reply_simple(exec, ERR_CORRUPT, TAG_EMPTY, 0);
             return;
         };
-        let need = 2 + pk_len;
-        let w = exec.ix_pks_len as usize;
-        if w + need > IX_PK_BUF {
+        if !stage_pk(exec, &pk[..pk_len]) {
             reply_simple(exec, ERR_RESULT_TOO_LARGE, TAG_EMPTY, 0);
             return;
         }
-        exec.ix_pks[w..w + 2].copy_from_slice(&(pk_len as u16).to_le_bytes());
-        exec.ix_pks[w + 2..w + 2 + pk_len].copy_from_slice(&pk[..pk_len]);
-        exec.ix_pks_len = (w + need) as u16;
-        at = kend + 4 + vlen;
+        at = next;
     }
     send_next_ix_row(exec);
+}
+
+/// Stage one primary key to be fetched. `false`: there is no room.
+fn stage_pk(exec: &mut ExecState, pk: &[u8]) -> bool {
+    let w = exec.ix_pks_len as usize;
+    let Some(out) = exec.ix_pks.get_mut(w..w + 2 + pk.len()) else {
+        return false;
+    };
+    out[..2].copy_from_slice(&(pk.len() as u16).to_le_bytes());
+    out[2..].copy_from_slice(pk);
+    exec.ix_pks_len = (w + 2 + pk.len()) as u16;
+    true
+}
+
+/// `WHERE key IN (…)` on a single-column key: stage each listed key once
+/// and fetch the rows, rather than scanning the table for them.
+fn start_key_list(exec: &mut ExecState, s: &sql_core::Select<'_>) {
+    exec.ix_pks_len = 0;
+    exec.ix_pks_at = 0;
+    exec.ix_from_entries = false;
+    for i in 0..s.where_.in_count {
+        if s.where_.in_vals[i] == sql_core::Literal::Null {
+            continue; // equal to nothing
+        }
+        let mut key = [0u8; MAX_KV_KEY];
+        let kn = match bind_key(exec, s.where_.in_col, s.where_.in_vals[i], &mut key) {
+            Ok(n) => n,
+            Err(code) => {
+                reply_simple(exec, code, TAG_EMPTY, 0);
+                return;
+            }
+        };
+        let pk = &key[sql_exec::KEYSPACE_PREFIX_LEN..kn];
+        if !pk_staged(exec, pk) && !stage_pk(exec, pk) {
+            reply_simple(exec, ERR_RESULT_TOO_LARGE, TAG_EMPTY, 0);
+            return;
+        }
+    }
+    send_next_ix_row(exec);
+}
+
+/// Whether `pk` is staged already.
+fn pk_staged(exec: &ExecState, pk: &[u8]) -> bool {
+    let staged = &exec.ix_pks[..exec.ix_pks_len as usize];
+    let mut at = 0usize;
+    while let Some(len) = staged.get(at..at + 2) {
+        let n = u16::from_le_bytes([len[0], len[1]]) as usize;
+        if staged.get(at + 2..at + 2 + n) == Some(pk) {
+            return true;
+        }
+        at += 2 + n;
+    }
+    false
+}
+
+/// The row key of literal `lit` for the single key column `column`.
+fn bind_key(
+    exec: &ExecState,
+    column: &[u8],
+    lit: sql_core::Literal<'_>,
+    out: &mut [u8],
+) -> Result<usize, u8> {
+    let col = sql_core::resolve_column(&exec.td, column).map_err(error_code)?;
+    let value = sql_core::bind_value(lit, col.ty, col.nullable).map_err(error_code)?;
+    row_key(exec, value, out).ok_or(sql_exec::ERR_LITERAL_TOO_LONG)
 }
 
 /// Fetch the next staged primary key's row, or advance the scan, or
@@ -2805,28 +3095,27 @@ fn send_next_ix_row(exec: &mut ExecState) {
 
 fn after_sel_ixrow(exec: &mut ExecState, result: u8, body: &[u8]) {
     match result {
-        KV_RESULT_OK => {
-            let mut row = [0u8; MAX_ROW_BYTES];
-            let n = body.len().min(row.len());
-            row[..n].copy_from_slice(&body[..n]);
-            if !stage_row(exec, &row[..n]) {
-                reply_simple(exec, ERR_RESULT_TOO_LARGE, TAG_EMPTY, 0);
-                return;
-            }
-            send_next_ix_row(exec);
-        }
+        KV_RESULT_OK => match take_row(exec, body) {
+            Ok(true) => send_next_ix_row(exec),
+            Ok(false) => reply_rows(exec),
+            Err(code) => reply_simple(exec, code, TAG_EMPTY, 0),
+        },
         // An entry pointing at a missing row: index corruption —
         // reported, never skipped, because a silently shorter result
-        // is indistinguishable from a correct one.
-        KV_RESULT_NOT_FOUND => reply_simple(exec, ERR_CORRUPT, TAG_EMPTY, 0),
+        // is indistinguishable from a correct one. A key the statement
+        // listed is simply not there.
+        KV_RESULT_NOT_FOUND if exec.ix_from_entries => {
+            reply_simple(exec, ERR_CORRUPT, TAG_EMPTY, 0);
+        }
+        KV_RESULT_NOT_FOUND => send_next_ix_row(exec),
         _ => reply_simple(exec, ERR_STORE, TAG_EMPTY, 0),
     }
 }
 
 // ── CREATE INDEX / DROP INDEX ────────────────────────────────────────
 
-/// Start a DROP INDEX: resolve the index NAME (kind Index).
-fn start_index_name_lookup(exec: &mut ExecState, name: &[u8]) {
+/// Resolve an index NAME (kind Index), for `next_phase` to act on.
+fn send_index_name_lookup(exec: &mut ExecState, name: &[u8], next_phase: u8) {
     let mut key = [0u8; MAX_KV_KEY];
     let Some(kn) = index_name_key(&mut key, name) else {
         reply_simple(exec, sql_exec::ERR_NAME_TOO_LONG, TAG_EMPTY, 0);
@@ -2836,7 +3125,7 @@ fn start_index_name_lookup(exec: &mut ExecState, name: &[u8]) {
         reply_simple(exec, ERR_STORE, TAG_EMPTY, 0);
         return;
     };
-    kv_send(exec, KV_OP_GET, bn, P_DI_NAME);
+    kv_send(exec, KV_OP_GET, bn, next_phase);
 }
 
 /// CREATE INDEX: the index-name existence probe answered.
@@ -3000,96 +3289,17 @@ fn after_di_name(exec: &mut ExecState, result: u8, body: &[u8]) {
         }
         KV_RESULT_OK if body.len() >= 4 => {
             exec.index_id = u32::from_be_bytes([body[0], body[1], body[2], body[3]]);
-            exec.cursor = 0;
-            send_di_scan(exec);
+            send_di_descr_delete(exec);
         }
         _ => reply_simple(exec, ERR_STORE, TAG_EMPTY, 0),
     }
 }
 
-/// One page of the index's entries (whole-index prefix).
-fn send_di_scan(exec: &mut ExecState) {
-    let mut prefix = [0u8; MAX_KV_KEY];
-    let Some(pn) = index_id_prefix_user(&mut prefix, exec.index_id) else {
-        reply_simple(exec, ERR_STORE, TAG_EMPTY, 0);
-        return;
-    };
-    let mut succ = [0u8; MAX_KV_KEY];
-    let Some(sn) = prefix_successor(&prefix[..pn], &mut succ) else {
-        reply_simple(exec, ERR_STORE, TAG_EMPTY, 0);
-        return;
-    };
-    let cursor = exec.cursor;
-    let Some(bn) = stage_range_scan(exec, &prefix[..pn], &succ[..sn], cursor, 32) else {
-        reply_simple(exec, ERR_STORE, TAG_EMPTY, 0);
-        return;
-    };
-    kv_send(exec, KV_OP_RANGE_SCAN, bn, P_DI_SCAN);
-}
-
-fn after_di_scan(exec: &mut ExecState, result: u8, body: &[u8]) {
-    if result != KV_RESULT_RANGE || body.len() < 10 {
-        reply_simple(exec, ERR_STORE, TAG_EMPTY, 0);
-        return;
-    }
-    exec.cursor = u64::from_le_bytes(body[0..8].try_into().unwrap_or([0; 8]));
-    let count = u16::from_le_bytes([body[8], body[9]]);
-    if count == 0 {
-        if exec.cursor != 0 {
-            send_di_scan(exec);
-        } else {
-            send_di_descr_delete(exec);
-        }
-        return;
-    }
-    // Delete this page's keys in one multi-key DELETE.
-    let mut del = [0u8; SCRATCH_BUF];
-    let mut dn = 2usize;
-    del[0..2].copy_from_slice(&count.to_le_bytes());
-    let mut at = 10usize;
-    for _ in 0..count {
-        if body.len() < at + 2 {
-            reply_simple(exec, ERR_CORRUPT, TAG_EMPTY, 0);
-            return;
-        }
-        let klen = u16::from_le_bytes([body[at], body[at + 1]]) as usize;
-        let key_end = at + 2 + klen;
-        if body.len() < key_end + 4 {
-            reply_simple(exec, ERR_CORRUPT, TAG_EMPTY, 0);
-            return;
-        }
-        let vlen =
-            u32::from_le_bytes(body[key_end..key_end + 4].try_into().unwrap_or([0; 4])) as usize;
-        if dn + 2 + klen > del.len() {
-            reply_simple(exec, ERR_STORE, TAG_EMPTY, 0);
-            return;
-        }
-        del[dn..dn + 2].copy_from_slice(&(klen as u16).to_le_bytes());
-        del[dn + 2..dn + 2 + klen].copy_from_slice(&body[at + 2..key_end]);
-        dn += 2 + klen;
-        at = key_end + 4 + vlen;
-    }
-    let env = &mut exec.env;
-    if BODY_AT + dn > env.len() {
-        reply_simple(exec, ERR_STORE, TAG_EMPTY, 0);
-        return;
-    }
-    env[BODY_AT..BODY_AT + dn].copy_from_slice(&del[..dn]);
-    kv_send(exec, KV_OP_DELETE, dn, P_DI_DEL);
-}
-
-fn after_di_del(exec: &mut ExecState, result: u8) {
-    if result != KV_RESULT_OK && result != KV_RESULT_INTEGER {
-        reply_simple(exec, ERR_STORE, TAG_EMPTY, 0);
-        return;
-    }
-    if exec.cursor != 0 {
-        send_di_scan(exec);
-    } else {
-        send_di_descr_delete(exec);
-    }
-}
-
+/// The descriptor goes first: from then on no statement maintains the
+/// index and the backfill worker, if it is building this one, finds it
+/// gone and stops, so the sweep that follows is of entries nothing adds
+/// to. The name goes last, because a drop that failed part way is
+/// finished by dropping the name again.
 fn send_di_descr_delete(exec: &mut ExecState) {
     let mut key = [0u8; MAX_KV_KEY];
     let Some(kn) = index_descr_key(&mut key, exec.index_id) else {
@@ -3109,6 +3319,19 @@ fn after_di_descr(exec: &mut ExecState, result: u8) {
         reply_simple(exec, ERR_STORE, TAG_EMPTY, 0);
         return;
     }
+    let mut prefix = [0u8; MAX_KV_KEY];
+    let mut succ = [0u8; MAX_KV_KEY];
+    let bounds = index_id_prefix_user(&mut prefix, exec.index_id)
+        .and_then(|pn| prefix_successor(&prefix[..pn], &mut succ).map(|sn| (pn, sn)));
+    let Some((pn, sn)) = bounds else {
+        reply_simple(exec, ERR_STORE, TAG_EMPTY, 0);
+        return;
+    };
+    start_sweep(exec, Write::DropEntries, &prefix[..pn], &succ[..sn]);
+}
+
+/// The index's entries are gone: delete its name.
+fn send_di_name_delete(exec: &mut ExecState) {
     // The index NAME: in a DROP TABLE cascade it comes from the staged
     // descriptor (there is no DROP INDEX statement to parse); a plain
     // DROP INDEX takes it from the statement, as ever. Both paths go
@@ -3150,7 +3373,7 @@ fn after_di_name_w(exec: &mut ExecState, result: u8) {
             // One cascaded index fully gone; on to the next (or to the
             // table's own descriptor + name).
             exec.drop_ix_i += 1;
-            dt_cascade_next(exec);
+            drop_next(exec);
         } else {
             reply_simple(exec, OUTCOME_OK, sql_exec::TAG_DROP_INDEX, 0);
         }
@@ -3170,91 +3393,38 @@ fn index_id_prefix_user(out: &mut [u8], index_id: u32) -> Option<usize> {
     )
 }
 
-fn send_insert_row(exec: &mut ExecState) {
-    let mut text = [0u8; sql_core::MAX_SQL_LEN];
-    let n = statement_text(exec, &mut text);
-    let Ok(Statement::Insert(ins)) = parse(&text[..n]) else {
-        reply_simple(exec, ERR_STORE, TAG_EMPTY, 0);
-        return;
+fn send_insert(exec: &mut ExecState, ins: &sql_core::Insert<'_>) {
+    // With autocommit off, the first INSERT opens the transaction.
+    let id = session_id(exec);
+    let slot = match open_txn(exec, id) {
+        None if manual_commit(exec, id) => {
+            let opened = alloc_txn(exec, id);
+            if opened.is_none() {
+                reply_simple(exec, ERR_BUSY, TAG_EMPTY, 0);
+                return;
+            }
+            opened
+        }
+        open => open,
     };
     // Statement atomicity: more than one row — or ANY row of a
     // table with secondary indexes (index entries update in the
     // same transaction as primary records) — goes as ONE atomic TXN
-    // command instead of a resumable PUT loop. Inside an open `BEGIN …
-    // COMMIT` EVERY insert takes the TXN path too, so its comparisons and
-    // PUTs are buffered into the transaction rather than written now.
-    if (ins.row_count() > 1 || exec.idx_count > 0 || find_active_slot(exec, exec.conn_id).is_some())
-        && exec.row_index == 0
-    {
-        send_insert_txn(exec, &ins);
+    // command. So does every insert inside a transaction, which buffers
+    // it.
+    if ins.row_count() > 1 || exec.idx_count > 0 || slot.is_some() {
+        send_insert_txn(exec, ins, slot);
         return;
     }
-    if exec.row_index as usize >= ins.row_count() {
-        let affected = exec.affected;
-        exec.m_rows_written = exec.m_rows_written.wrapping_add(affected);
-        reply_simple(exec, OUTCOME_OK, TAG_INSERT, affected);
-        return;
-    }
-
-    let mut bound = [BoundColumn {
-        column_id: 0,
-        ty: LogicalType::Null,
-        value: Value::Null,
-    }; MAX_COLUMNS];
-    let bn = match bind_insert_row(&exec.td, &ins, exec.row_index as usize, &mut bound) {
-        Ok(k) => k,
-        Err(e) => {
-            reply_simple(exec, error_code(e), TAG_EMPTY, 0);
-            return;
-        }
-    };
-
-    // Key: [keyspace][table_id][ordered key columns], in KEY order.
-    let mut kv = [Value::Null; MAX_KEY_COLUMNS];
-    let kn = match bound_row_key_values(&exec.td, &bound[..bn], &mut kv) {
-        Ok(k) => k,
-        Err(e) => {
-            reply_simple(exec, error_code(e), TAG_EMPTY, 0);
-            return;
-        }
-    };
-    let mut ktypes = [LogicalType::Null; MAX_KEY_COLUMNS];
-    let Some(tn) = exec.td.primary_key_types(&mut ktypes) else {
-        reply_simple(exec, ERR_CORRUPT, TAG_EMPTY, 0);
-        return;
-    };
-    let mut keybody = [0u8; MAX_PRIMARY_KEY_LEN];
-    let Some(kb) =
-        relational::encode_primary_key(&mut keybody, exec.table_id, &ktypes[..tn], &kv[..kn])
-    else {
-        reply_simple(exec, sql_exec::ERR_LITERAL_TOO_LONG, TAG_EMPTY, 0);
-        return;
-    };
     let mut key = [0u8; MAX_KV_KEY];
-    let Some(kk) = kv_key(&mut key, relational::KS_RELATIONAL_TABLE, &keybody[..kb]) else {
-        reply_simple(exec, ERR_STORE, TAG_EMPTY, 0);
-        return;
-    };
-
-    // Value: the row.
-    let mut cols = [relational::ColumnValue {
-        column_id: 0,
-        ty: LogicalType::Null,
-        value: Value::Null,
-    }; MAX_COLUMNS];
-    for i in 0..bn {
-        cols[i] = relational::ColumnValue {
-            column_id: bound[i].column_id,
-            ty: bound[i].ty,
-            value: bound[i].value,
-        };
-    }
     let mut row = [0u8; MAX_ROW_BYTES];
-    let Some(rn) = relational::encode_row(&mut row, &cols[..bn]) else {
-        reply_simple(exec, sql_exec::ERR_TOO_MANY_ITEMS, TAG_EMPTY, 0);
-        return;
+    let (kk, rn) = match encode_insert_row(exec, ins, 0, &mut key, &mut row) {
+        Ok(v) => v,
+        Err(code) => {
+            reply_simple(exec, code, TAG_EMPTY, 0);
+            return;
+        }
     };
-
     // NX: an INSERT must not silently replace an existing row. SQL
     // spells that as a duplicate-key error, and without the flag an
     // INSERT would behave as an UPSERT — losing data the client never
@@ -3273,9 +3443,8 @@ fn send_insert_row(exec: &mut ExecState) {
 fn after_ins_row(exec: &mut ExecState, result: u8) {
     match result {
         KV_RESULT_OK => {
-            exec.affected += 1;
-            exec.row_index += 1;
-            send_insert_row(exec);
+            exec.m_rows_written = exec.m_rows_written.wrapping_add(1);
+            reply_simple(exec, OUTCOME_OK, TAG_INSERT, 1);
         }
         // NX refused because the key is already there. The engine spells
         // that `CAS_FAILED` — the NX flag IS a compare-and-set against
@@ -3365,116 +3534,75 @@ fn start_select(exec: &mut ExecState, s: &sql_core::Select<'_>) {
             return;
         }
     };
-    match access {
-        Access::PointRead(v) => {
-            let mut ktypes = [LogicalType::Null; MAX_KEY_COLUMNS];
-            let Some(tn) = exec.td.primary_key_types(&mut ktypes) else {
-                reply_simple(exec, ERR_CORRUPT, TAG_EMPTY, 0);
-                return;
-            };
-            let mut keybody = [0u8; MAX_PRIMARY_KEY_LEN];
-            let Some(kb) =
-                relational::encode_primary_key(&mut keybody, exec.table_id, &ktypes[..tn], &[v])
-            else {
-                reply_simple(exec, sql_exec::ERR_LITERAL_TOO_LONG, TAG_EMPTY, 0);
-                return;
-            };
-            let mut key = [0u8; MAX_KV_KEY];
-            let Some(kk) = kv_key(&mut key, relational::KS_RELATIONAL_TABLE, &keybody[..kb]) else {
-                reply_simple(exec, ERR_STORE, TAG_EMPTY, 0);
-                return;
-            };
-            let Some(bn) = stage_get(exec, &key[..kk]) else {
-                reply_simple(exec, ERR_STORE, TAG_EMPTY, 0);
-                return;
-            };
-            kv_send(exec, KV_OP_GET, bn, P_SEL_POINT);
-        }
-        Access::KeyPrefix(v) => {
-            // A leading key column of a composite key: scan the prefix
-            // it pins rather than the whole table.
-            let mut ktypes = [LogicalType::Null; MAX_KEY_COLUMNS];
-            let Some(tn) = exec.td.primary_key_types(&mut ktypes) else {
-                reply_simple(exec, ERR_CORRUPT, TAG_EMPTY, 0);
-                return;
-            };
-            let mut pbody = [0u8; MAX_PRIMARY_KEY_LEN];
-            let Some(pb) = relational::encode_primary_key_prefix(
-                &mut pbody,
-                exec.table_id,
-                &ktypes[..tn],
-                &[v],
-            ) else {
-                reply_simple(exec, sql_exec::ERR_LITERAL_TOO_LONG, TAG_EMPTY, 0);
-                return;
-            };
-            let mut start = [0u8; MAX_KV_KEY];
-            let Some(sn) = kv_key(&mut start, relational::KS_RELATIONAL_TABLE, &pbody[..pb]) else {
-                reply_simple(exec, ERR_STORE, TAG_EMPTY, 0);
-                return;
-            };
-            let mut end = [0u8; MAX_KV_KEY];
-            let Some(en) = prefix_successor(&start[..sn], &mut end) else {
-                reply_simple(exec, ERR_STORE, TAG_EMPTY, 0);
-                return;
-            };
-            send_scan(exec, &start[..sn], &end[..en], P_SEL_SCAN);
-        }
-        Access::KeyRange { op, value } => {
-            // A range on the (single-column) primary key: turn the
-            // comparison into byte bounds and scan just that slice. The
-            // primary-key encoding is order-preserving, so value order is
-            // key-byte order.
-            let mut start = [0u8; MAX_KV_KEY];
-            let mut end = [0u8; MAX_KV_KEY];
-            let Some((sn, en)) = key_range_bounds(exec, op, value, &mut start, &mut end) else {
-                reply_simple(exec, ERR_STORE, TAG_EMPTY, 0);
-                return;
-            };
-            send_scan(exec, &start[..sn], &end[..en], P_SEL_SCAN);
-        }
-        Access::FilteredScan {
-            column_id,
-            ty,
-            op,
-            value,
-        } => {
-            // The predicate is already installed as a residual filter, so
-            // both paths below return exactly the client's WHERE. The only
-            // choice here is HOW to find candidate rows.
-            //
-            // An exact, readable index on this column serves an EQUALITY
-            // predicate in `(value, primary key)` order instead of a full
-            // scan + post-filter (the secondary index's reason to
-            // exist). A range
-            // predicate has no such single-probe form here, so it falls
-            // through to the filtered full scan. An active ORDER BY also
-            // takes the full-scan path, which captures a sort key per row;
-            // the index path stages through point reads and would not. A
-            // multi-predicate conjunction also takes the full scan — the
-            // index would narrow by one predicate but the others still need
-            // the row, and the point-read fan-out is not worth it here.
-            if op == sql_core::CmpOp::Eq && !exec.sort_active && exec.filt_count == 1 {
-                if let Some(d) = index_on(exec, column_id) {
-                    let index_id = d.index_id;
-                    let mut valbuf = [0u8; relational::MAX_INDEX_VALUE_LEN];
-                    let Some(ivn) = relational::encode_index_value(&mut valbuf, &[ty], &[value])
-                    else {
-                        reply_simple(exec, sql_exec::ERR_TYPE_MISMATCH, TAG_EMPTY, 0);
-                        return;
-                    };
-                    exec.index_id = index_id;
-                    exec.filter_ix[..ivn].copy_from_slice(&valbuf[..ivn]);
-                    exec.filter_ix_len = ivn as u16;
-                    exec.cursor = 0;
-                    send_ix_scan(exec);
-                    return;
-                }
-            }
-            start_full_scan(exec);
-        }
-        Access::FullScan => start_full_scan(exec),
+    if let Access::PointRead(v) = access {
+        let mut key = [0u8; MAX_KV_KEY];
+        let Some(kn) = row_key(exec, v, &mut key) else {
+            reply_simple(exec, sql_exec::ERR_LITERAL_TOO_LONG, TAG_EMPTY, 0);
+            return;
+        };
+        let Some(bn) = stage_get(exec, &key[..kn]) else {
+            reply_simple(exec, ERR_STORE, TAG_EMPTY, 0);
+            return;
+        };
+        kv_send(exec, KV_OP_GET, bn, P_SEL_POINT);
+        return;
     }
+    if exec.in_active && !exec.in_negate && exec.td.primary_key() == [exec.in_col] {
+        start_key_list(exec, s);
+        return;
+    }
+    // An exact, readable index serves an EQUALITY on its column: the rows
+    // it names are fetched by primary key instead of the whole table being
+    // scanned. Every predicate is still applied to each, so the rest of
+    // the conjunction needs no plan of its own. A range has no such form:
+    // each row it selects costs a round trip, against a scan's page of
+    // them.
+    if matches!(access, Access::FullScan) {
+        match find_index_probe(exec, &s.where_) {
+            Ok(true) => {
+                send_ix_scan(exec);
+                return;
+            }
+            Ok(false) => {}
+            Err(code) => {
+                reply_simple(exec, code, TAG_EMPTY, 0);
+                return;
+            }
+        }
+    }
+    scan_access(exec, access, P_SEL_SCAN, SCAN_PAGE);
+}
+
+/// Look for an equality a readable index can serve, and set up the probe:
+/// `exec.index_id` and the ordered value in `exec.filter_ix`.
+fn find_index_probe(exec: &mut ExecState, w: &sql_core::Where<'_>) -> Result<bool, u8> {
+    for p in w.as_slice() {
+        if p.op != sql_core::CmpOp::Eq || p.value == sql_core::Literal::Null {
+            continue;
+        }
+        let col = sql_core::resolve_column(&exec.td, p.column).map_err(error_code)?;
+        let Some(index_id) = index_on(exec, col.column_id).map(|d| d.index_id) else {
+            continue;
+        };
+        let value = sql_core::bind_value(p.value, col.ty, col.nullable).map_err(error_code)?;
+        let n = relational::encode_index_value(&mut exec.filter_ix, &[col.ty], &[value])
+            .ok_or(sql_exec::ERR_TYPE_MISMATCH)?;
+        exec.index_id = index_id;
+        exec.filter_ix_len = n as u16;
+        return Ok(true);
+    }
+    Ok(false)
+}
+
+/// Scan the rows `access` reaches, from the cursor `exec` holds.
+fn scan_access(exec: &mut ExecState, access: Access<'_>, phase: u8, page: u16) {
+    let mut start = [0u8; MAX_KV_KEY];
+    let mut end = [0u8; MAX_KV_KEY];
+    let Some((sn, en)) = access_bounds(exec, access, &mut start, &mut end) else {
+        reply_simple(exec, sql_exec::ERR_LITERAL_TOO_LONG, TAG_EMPTY, 0);
+        return;
+    };
+    send_scan_paged(exec, &start[..sn], &end[..en], phase, page);
 }
 
 /// Stable byte code for a comparison operator, stored in `filter_op`.
@@ -3490,72 +3618,54 @@ fn cmp_discriminant(op: sql_core::CmpOp) -> u8 {
     }
 }
 
-/// Byte bounds `[start, end)` for a range on the single-column primary
-/// key. The key encoding is order-preserving, so value order is key order
-/// and the comparison becomes a byte slice of the table's key space.
-///
-/// `> x` starts one byte past `K(x)` (the immediate byte successor,
-/// `K(x)` with a trailing `0x00`) so `K(x)` itself is excluded while every
-/// proper extension of it — a longer key that sorts after `x` — is kept.
-/// `<= x` ends at that same successor so `K(x)` is included and its
-/// extensions are not.
-fn key_range_bounds(
+/// The row key — or, for a composite key, the prefix — whose leading key
+/// column is `value`.
+fn row_key(exec: &ExecState, value: Value<'_>, out: &mut [u8]) -> Option<usize> {
+    let mut ktypes = [LogicalType::Null; MAX_KEY_COLUMNS];
+    let tn = exec.td.primary_key_types(&mut ktypes)?;
+    let mut body = [0u8; MAX_PRIMARY_KEY_LEN];
+    let n =
+        relational::encode_primary_key_prefix(&mut body, exec.table_id, &ktypes[..tn], &[value])?;
+    kv_key(out, relational::KS_RELATIONAL_TABLE, &body[..n])
+}
+
+/// Byte bounds `[start, end)` of the rows `access` reaches. The key
+/// encoding preserves order and no value's encoding is a prefix of
+/// another's, so every row at a leading value lies in
+/// `[key, prefix_successor(key))`, and an exclusive bound differs from an
+/// inclusive one in which end of that span it takes.
+fn access_bounds(
     exec: &ExecState,
-    op: sql_core::CmpOp,
-    value: relational::Value<'_>,
+    access: Access<'_>,
     start: &mut [u8],
     end: &mut [u8],
 ) -> Option<(usize, usize)> {
-    let mut lo = [0u8; MAX_KV_KEY];
-    let mut hi = [0u8; MAX_KV_KEY];
-    let (lon, hin) = table_bounds(exec.table_id, &mut lo, &mut hi)?;
-
-    // K(value): the wrapped row key for this exact primary-key value.
-    let mut ktypes = [LogicalType::Null; MAX_KEY_COLUMNS];
-    let tn = exec.td.primary_key_types(&mut ktypes)?;
-    let mut kbody = [0u8; MAX_PRIMARY_KEY_LEN];
-    let kb = relational::encode_primary_key(&mut kbody, exec.table_id, &ktypes[..tn], &[value])?;
-    let mut k = [0u8; MAX_KV_KEY];
-    let kn = kv_key(&mut k, relational::KS_RELATIONAL_TABLE, &kbody[..kb])?;
-    if kn + 1 > k.len() {
-        return None;
-    }
-
-    // A copy of K(value) with a trailing 0x00: the smallest key strictly
-    // greater than K(value).
-    let mut ksucc = [0u8; MAX_KV_KEY];
-    ksucc[..kn].copy_from_slice(&k[..kn]);
-    ksucc[kn] = 0;
-    let ksn = kn + 1;
-
-    let (s, e): (&[u8], &[u8]) = match op {
-        sql_core::CmpOp::Gt => (&ksucc[..ksn], &hi[..hin]),
-        sql_core::CmpOp::Ge => (&k[..kn], &hi[..hin]),
-        sql_core::CmpOp::Lt => (&lo[..lon], &k[..kn]),
-        sql_core::CmpOp::Le => (&lo[..lon], &ksucc[..ksn]),
-        // Equality never reaches here: bind_access maps `= x` on a
-        // single-column key to a PointRead, not a KeyRange. Null tests are
-        // filters, never key bounds — also unreachable.
-        sql_core::CmpOp::Eq | sql_core::CmpOp::IsNull | sql_core::CmpOp::IsNotNull => {
-            (&k[..kn], &ksucc[..ksn])
+    let edge = |value: Value<'_>, after: bool, out: &mut [u8]| {
+        let mut key = [0u8; MAX_KV_KEY];
+        let n = row_key(exec, value, &mut key)?;
+        if after {
+            return prefix_successor(&key[..n], out);
         }
+        out.get_mut(..n)?.copy_from_slice(&key[..n]);
+        Some(n)
     };
-    if s.len() > start.len() || e.len() > end.len() {
-        return None;
+    let (mut sn, mut en) = table_bounds(exec.table_id, start, end)?;
+    match access {
+        Access::FullScan => {}
+        Access::PointRead(v) | Access::KeyPrefix(v) => {
+            sn = edge(v, false, start)?;
+            en = edge(v, true, end)?;
+        }
+        Access::KeyRange { lo, hi } => {
+            if let Some(b) = lo {
+                sn = edge(b.value, !b.inclusive, start)?;
+            }
+            if let Some(b) = hi {
+                en = edge(b.value, b.inclusive, end)?;
+            }
+        }
     }
-    start[..s.len()].copy_from_slice(s);
-    end[..e.len()].copy_from_slice(e);
-    Some((s.len(), e.len()))
-}
-
-fn start_full_scan(exec: &mut ExecState) {
-    let mut start = [0u8; MAX_KV_KEY];
-    let mut end = [0u8; MAX_KV_KEY];
-    let Some((sn, en)) = table_bounds(exec.table_id, &mut start, &mut end) else {
-        reply_simple(exec, ERR_STORE, TAG_EMPTY, 0);
-        return;
-    };
-    send_scan(exec, &start[..sn], &end[..en], P_SEL_SCAN);
+    Some((sn, en))
 }
 
 fn send_scan(exec: &mut ExecState, start: &[u8], end: &[u8], phase: u8) {
@@ -3628,11 +3738,12 @@ fn after_join_left(exec: &mut ExecState, result: u8, body: &[u8]) {
     let count = u16::from_le_bytes([body[8], body[9]]) as usize;
     let mut p = 10usize;
     for _ in 0..count {
-        let Some((row, np)) = read_scan_row(body, p) else {
+        let Some(rec) = scan_record(body, p) else {
             reply_simple(exec, ERR_STORE, TAG_EMPTY, 0);
             return;
         };
-        p = np;
+        p = rec.next;
+        let row = rec.value;
         // Buffer the raw row.
         let i = exec.join_left_count as usize;
         let at = exec.join_left_off[i] as usize;
@@ -3698,11 +3809,12 @@ fn after_join_right(exec: &mut ExecState, result: u8, body: &[u8]) {
     let count = u16::from_le_bytes([body[8], body[9]]) as usize;
     let mut p = 10usize;
     for _ in 0..count {
-        let Some((urow, np)) = read_scan_row(body, p) else {
+        let Some(rec) = scan_record(body, p) else {
             reply_simple(exec, ERR_STORE, TAG_EMPTY, 0);
             return;
         };
-        p = np;
+        p = rec.next;
+        let urow = rec.value;
         let mut ukey = [0u8; relational::MAX_ORDERED_VALUE_LEN];
         let Some(ukn) = join_key_bytes(&exec.td, urow, exec.join_rcol, &mut ukey) else {
             continue; // NULL join key never matches
@@ -3711,15 +3823,17 @@ fn after_join_right(exec: &mut ExecState, result: u8, body: &[u8]) {
         for i in 0..exec.join_left_count as usize {
             let lo = exec.join_left_off[i] as usize;
             let hi = exec.join_left_off[i + 1] as usize;
-            let mut lrow = [0u8; MAX_ROW_BYTES];
-            let ln = (hi - lo).min(lrow.len());
-            lrow[..ln].copy_from_slice(&exec.join_left[lo..lo + ln]);
             let mut lkey = [0u8; relational::MAX_ORDERED_VALUE_LEN];
-            let Some(lkn) = join_key_bytes(&exec.td_left, &lrow[..ln], exec.join_lcol, &mut lkey)
-            else {
+            let lrow = &exec.join_left[lo..hi];
+            let lkn = join_key_bytes(&exec.td_left, lrow, exec.join_lcol, &mut lkey);
+            if lkn.is_none_or(|n| lkey[..n] != ukey[..ukn]) {
                 continue;
-            };
-            if lkey[..lkn] == ukey[..ukn] && !stage_join_row(exec, &lrow[..ln], urow) {
+            }
+            // Copied out for the match alone: staging writes `exec`.
+            let mut row = [0u8; MAX_ROW_BYTES];
+            let ln = hi - lo;
+            row[..ln].copy_from_slice(&exec.join_left[lo..hi]);
+            if !stage_join_row(exec, &row[..ln], urow) {
                 reply_simple(exec, ERR_RESULT_TOO_LARGE, TAG_EMPTY, 0);
                 return;
             }
@@ -3737,24 +3851,6 @@ fn after_join_right(exec: &mut ExecState, result: u8, body: &[u8]) {
         return;
     }
     reply_join(exec);
-}
-
-/// Extract one scan-page record's row (value) bytes, returning (row, next-p).
-fn read_scan_row(body: &[u8], p: usize) -> Option<(&[u8], usize)> {
-    let klen = u16::from_le_bytes([*body.get(p)?, *body.get(p + 1)?]) as usize;
-    let voff = p + 2 + klen;
-    let vlen = u32::from_le_bytes([
-        *body.get(voff)?,
-        *body.get(voff + 1)?,
-        *body.get(voff + 2)?,
-        *body.get(voff + 3)?,
-    ]) as usize;
-    let vstart = voff + 4;
-    let vend = vstart + vlen;
-    if vend > body.len() {
-        return None;
-    }
-    Some((&body[vstart..vend], vend))
 }
 
 /// The order-preserving encoding of a row's join column, or `None` for NULL.
@@ -3814,6 +3910,9 @@ fn stage_join_row(exec: &mut ExecState, lrow: &[u8], urow: &[u8]) -> bool {
 /// Reply a JOIN result: the column descriptors are every outer column then
 /// every inner column, and the staged rows already match that shape.
 fn reply_join(exec: &mut ExecState) {
+    if answer_unproven(exec) {
+        return;
+    }
     let (corr, conn, from_mysql) = (exec.corr_id, exec.conn_id, exec.from_mysql);
     let (count, rows_len) = (exec.row_count, exec.rows_len);
     let mut cols: [&ColumnDescriptor; MAX_COLUMNS] = [&ColumnDescriptor::EMPTY; MAX_COLUMNS];
@@ -3859,10 +3958,7 @@ fn reply_join(exec: &mut ExecState) {
     }
 }
 
-/// `send_scan` with an explicit page size. A DELETE/UPDATE must scan in
-/// pages no larger than the per-transaction write cap (`DELETE_PAGE`):
-/// UPDATE advances its cursor by the whole page, so a page bigger than the
-/// cap would leave the rows past the cap unwritten AND skipped.
+/// `send_scan` with an explicit page size.
 fn send_scan_paged(exec: &mut ExecState, start: &[u8], end: &[u8], phase: u8, page: u16) {
     // Remember the bounds so every continuation page reproduces them.
     // Without this, paging a prefix or range scan would silently widen to
@@ -4119,6 +4215,9 @@ fn cmp_values(a: relational::Value<'_>, b: relational::Value<'_>) -> Option<core
     }
 }
 
+/// `filt_op` of a comparison no row satisfies.
+const FILT_NEVER: u8 = 7;
+
 /// Resolve and encode a `WHERE` — its conjunct predicates and any `IN`
 /// list — into the residual-filter slots, checked against each scan row.
 fn install_filters(
@@ -4130,15 +4229,22 @@ fn install_filters(
         let col = sql_core::resolve_column(&exec.td, w.in_col)?;
         exec.in_col = col.column_id;
         exec.in_negate = w.in_negate;
-        exec.in_count = w.in_count as u8;
-        for i in 0..w.in_count {
-            let value = sql_core::bind_value(w.in_vals[i], col.ty, col.nullable)?;
+        exec.in_null = false;
+        exec.in_count = 0;
+        for lit in &w.in_vals[..w.in_count] {
+            if *lit == sql_core::Literal::Null {
+                exec.in_null = true;
+                continue;
+            }
+            let value = sql_core::bind_value(*lit, col.ty, col.nullable)?;
             let mut vbuf = [0u8; relational::MAX_PLAIN_VALUE_LEN];
             let Some(vn) = relational::encode_value_plain(&mut vbuf, col.ty, value) else {
                 return Err(sql_core::SqlError::TypeMismatch);
             };
+            let i = exec.in_count as usize;
             exec.in_val_len[i] = vn as u16;
             exec.in_vals[i][..vn].copy_from_slice(&vbuf[..vn]);
+            exec.in_count += 1;
         }
         exec.in_active = true;
     }
@@ -4155,6 +4261,10 @@ fn install_filters(
             sql_core::CmpOp::IsNull | sql_core::CmpOp::IsNotNull
         ) {
             exec.filt_len[i] = 0;
+        } else if pred.value == sql_core::Literal::Null {
+            // `col OP NULL` is UNKNOWN for every row.
+            exec.filt_len[i] = 0;
+            exec.filt_op[i] = FILT_NEVER;
         } else {
             let value = sql_core::bind_value(pred.value, col.ty, col.nullable)?;
             let mut vbuf = [0u8; relational::MAX_PLAIN_VALUE_LEN];
@@ -4185,7 +4295,8 @@ fn passes_filter(exec: &ExecState, row: &[u8]) -> bool {
 
 /// Membership test for `col [NOT] IN (…)`. A NULL/absent column matches
 /// nothing (SQL three-valued logic), so it fails IN and — because the
-/// value is UNKNOWN, not FALSE — fails NOT IN too.
+/// value is UNKNOWN, not FALSE — fails NOT IN too. For the same reason a
+/// NULL in the list leaves NOT IN nothing to be true of.
 fn passes_in(exec: &ExecState, row: &[u8]) -> bool {
     let Some(col) = exec.td.column(exec.in_col) else {
         return false;
@@ -4209,7 +4320,7 @@ fn passes_in(exec: &ExecState, row: &[u8]) -> bool {
         }
     }
     if exec.in_negate {
-        !found
+        !found && !exec.in_null
     } else {
         found
     }
@@ -4229,6 +4340,7 @@ fn passes_one(exec: &ExecState, i: usize, row: &[u8]) -> bool {
     match exec.filt_op[i] {
         5 => return !present, // IS NULL: absent or NULL
         6 => return present,  // IS NOT NULL
+        FILT_NEVER => return false,
         _ => {}
     }
     match relational::row_lookup(row, filt_col, col.ty) {
@@ -4276,78 +4388,25 @@ fn after_sel_scan(exec: &mut ExecState, result: u8, body: &[u8]) {
 
     let mut p = 10usize;
     for _ in 0..count {
-        if body.len() < p + 2 {
+        let Some(rec) = scan_record(body, p) else {
             reply_simple(exec, ERR_STORE, TAG_EMPTY, 0);
             return;
-        }
-        let klen = u16::from_le_bytes([body[p], body[p + 1]]) as usize;
-        let key_off = p + 2;
-        p += 2 + klen;
-        if body.len() < p + 4 {
-            reply_simple(exec, ERR_STORE, TAG_EMPTY, 0);
-            return;
-        }
-        let vlen = u32::from_le_bytes([body[p], body[p + 1], body[p + 2], body[p + 3]]) as usize;
-        p += 4;
-        if body.len() < p + vlen {
-            reply_simple(exec, ERR_STORE, TAG_EMPTY, 0);
-            return;
-        }
-        // Copy the row out: `stage_row` borrows `exec` mutably.
-        let mut row = [0u8; MAX_ROW_BYTES];
-        if vlen > row.len() {
-            reply_simple(exec, ERR_CORRUPT, TAG_EMPTY, 0);
-            return;
-        }
-        row[..vlen].copy_from_slice(&body[p..p + vlen]);
-        p += vlen;
-
-        if !passes_filter(exec, &row[..vlen]) {
-            continue;
-        }
-        let _ = key_off;
-        // ORDER BY / DISTINCT / OFFSET all need every matching row staged
-        // before the result is shaped, so the in-scan LIMIT early-stop is
-        // disabled for them. Without any of those the store's order is the
-        // answer and the limit can stop the scan early.
-        if !defer_limit(exec) && u64::from(exec.row_count) >= u64::from(exec.limit) {
-            reply_rows(exec);
-            return;
-        }
-        // Capture the sort key — the ORDER BY column's order-preserving
-        // encoding — BEFORE staging, so its index lines up with the row.
-        if exec.sort_active {
-            let mut skey = [0u8; relational::MAX_ORDERED_VALUE_LEN];
-            let sn = match relational::row_lookup(&row[..vlen], exec.sort_col, exec.sort_ty) {
-                Some(relational::ColumnLookup::Present(v)) => {
-                    relational::encode_value_ordered(&mut skey, exec.sort_ty, v)
-                }
-                // Absent/NULL: the NULL key, which sorts first (last under
-                // DESC) — a defined, stable place, never interleaved.
-                _ => relational::encode_value_ordered(
-                    &mut skey,
-                    exec.sort_ty,
-                    relational::Value::Null,
-                ),
-            };
-            let Some(sn) = sn else {
-                reply_simple(exec, ERR_CORRUPT, TAG_EMPTY, 0);
+        };
+        p = rec.next;
+        match take_row(exec, rec.value) {
+            Ok(true) => {}
+            Ok(false) => {
+                reply_rows(exec);
                 return;
-            };
-            if !capture_sort_key(exec, &skey[..sn]) {
-                reply_simple(exec, ERR_RESULT_TOO_LARGE, TAG_EMPTY, 0);
+            }
+            Err(code) => {
+                reply_simple(exec, code, TAG_EMPTY, 0);
                 return;
             }
         }
-        if !stage_row(exec, &row[..vlen]) {
-            reply_simple(exec, ERR_RESULT_TOO_LARGE, TAG_EMPTY, 0);
-            return;
-        }
     }
 
-    if next_cursor == 0
-        || (!defer_limit(exec) && u64::from(exec.row_count) >= u64::from(exec.limit))
-    {
+    if next_cursor == 0 || limit_reached(exec) {
         reply_rows(exec);
         return;
     }
@@ -4364,21 +4423,53 @@ fn after_sel_scan(exec: &mut ExecState, result: u8, body: &[u8]) {
     send_scan(exec, &start[..sn], &end[..en], P_SEL_SCAN);
 }
 
+/// Whether the rows staged are the whole answer. Not while ORDER BY,
+/// DISTINCT or OFFSET still has to see every matching row; without them
+/// the order the rows arrive in is the answer's.
+fn limit_reached(exec: &ExecState) -> bool {
+    !defer_limit(exec) && u64::from(exec.row_count) >= u64::from(exec.limit)
+}
+
+/// Put one fetched row through the rest of the statement, however it was
+/// found: every predicate of the `WHERE`, the sort key, the staging.
+/// Returns whether more rows are wanted, or the code to refuse with.
+fn take_row(exec: &mut ExecState, row: &[u8]) -> Result<bool, u8> {
+    if limit_reached(exec) {
+        return Ok(false);
+    }
+    if !passes_filter(exec, row) {
+        return Ok(true);
+    }
+    // Capture the sort key — the ORDER BY column's order-preserving
+    // encoding — BEFORE staging, so its index lines up with the row.
+    if exec.sort_active {
+        // Absent/NULL: the NULL key, which sorts first (last under
+        // DESC) — a defined, stable place, never interleaved.
+        let value = match relational::row_lookup(row, exec.sort_col, exec.sort_ty) {
+            Some(relational::ColumnLookup::Present(v)) => v,
+            _ => Value::Null,
+        };
+        let mut skey = [0u8; relational::MAX_ORDERED_VALUE_LEN];
+        let n =
+            relational::encode_value_ordered(&mut skey, exec.sort_ty, value).ok_or(ERR_CORRUPT)?;
+        if !capture_sort_key(exec, &skey[..n]) {
+            return Err(ERR_RESULT_TOO_LARGE);
+        }
+    }
+    if !stage_row(exec, row) {
+        return Err(ERR_RESULT_TOO_LARGE);
+    }
+    Ok(!limit_reached(exec))
+}
+
 fn after_sel_point(exec: &mut ExecState, result: u8, body: &[u8]) {
     match result {
-        KV_RESULT_OK => {
-            let mut row = [0u8; MAX_ROW_BYTES];
-            let n = body.len().min(row.len());
-            row[..n].copy_from_slice(&body[..n]);
-            // A point read pins the row by its primary key, but the
-            // conjunction may carry further predicates on other columns —
-            // apply them, or the extra clauses would be silently dropped.
-            if passes_filter(exec, &row[..n]) && !stage_row(exec, &row[..n]) {
-                reply_simple(exec, ERR_RESULT_TOO_LARGE, TAG_EMPTY, 0);
-                return;
-            }
-            reply_rows(exec);
-        }
+        // A point read pins the row by its primary key, but the
+        // conjunction may carry further predicates on other columns.
+        KV_RESULT_OK => match take_row(exec, body) {
+            Ok(_) => reply_rows(exec),
+            Err(code) => reply_simple(exec, code, TAG_EMPTY, 0),
+        },
         // No row at that key: an EMPTY result set, not an error. A
         // `SELECT` that matches nothing succeeded.
         KV_RESULT_NOT_FOUND => reply_rows(exec),
@@ -4399,16 +4490,16 @@ fn is_numeric(ty: LogicalType) -> bool {
     )
 }
 
-/// Read a column's value as an `f64` for numeric folding. `None` for
-/// absent, NULL, or non-numeric — those do not contribute to SUM/AVG/etc.
-fn value_as_f64(row: &[u8], col_id: u16, ty: LogicalType) -> Option<f64> {
+/// Read a column's value for numeric folding. `None` for absent, NULL,
+/// or non-numeric — those do not contribute to SUM/AVG/etc.
+fn value_as_num(row: &[u8], col_id: u16, ty: LogicalType) -> Option<Num> {
     match relational::row_lookup(row, col_id, ty) {
-        Some(relational::ColumnLookup::Present(v)) if !v.is_null() => match v {
-            relational::Value::SmallInt(x) => Some(x as f64),
-            relational::Value::Int(x) => Some(x as f64),
-            relational::Value::BigInt(x) => Some(x as f64),
-            relational::Value::Float(x) => Some(x as f64),
-            relational::Value::Double(x) => Some(x),
+        Some(relational::ColumnLookup::Present(v)) => match v {
+            Value::SmallInt(x) => Some(Num::Int(i128::from(x))),
+            Value::Int(x) => Some(Num::Int(i128::from(x))),
+            Value::BigInt(x) => Some(Num::Int(i128::from(x))),
+            Value::Float(x) => Some(Num::Real(f64::from(x))),
+            Value::Double(x) => Some(Num::Real(x)),
             _ => None,
         },
         _ => None,
@@ -4551,24 +4642,14 @@ fn start_aggregate(exec: &mut ExecState, s: &sql_core::Select<'_>) {
         exec.agg_grp_key_len[0] = 0;
         clear_group_acc(exec, 0);
     }
-    let mut start = [0u8; MAX_KV_KEY];
-    let mut end = [0u8; MAX_KV_KEY];
-    let Some((sn, en)) = table_bounds(exec.table_id, &mut start, &mut end) else {
-        reply_simple(exec, ERR_STORE, TAG_EMPTY, 0);
-        return;
-    };
-    send_scan(exec, &start[..sn], &end[..en], P_AGG_SCAN);
+    match sql_core::plan_access(&exec.td, &s.where_) {
+        Ok(access) => scan_access(exec, access, P_AGG_SCAN, SCAN_PAGE),
+        Err(e) => reply_simple(exec, error_code(e), TAG_EMPTY, 0),
+    }
 }
 
 fn clear_group_acc(exec: &mut ExecState, g: usize) {
-    for i in 0..MAX_AGG_ITEMS {
-        let b = g * MAX_AGG_ITEMS + i;
-        exec.acc_count[b] = 0;
-        exec.acc_sum[b] = 0.0;
-        exec.acc_min[b] = 0.0;
-        exec.acc_max[b] = 0.0;
-        exec.acc_seen[b] = false;
-    }
+    exec.acc[g * MAX_AGG_ITEMS..(g + 1) * MAX_AGG_ITEMS].fill(Acc::EMPTY);
 }
 
 /// Find the group for `row`, creating it if new. Returns its index, or
@@ -4612,30 +4693,17 @@ fn fold_row(exec: &mut ExecState, row: &[u8]) -> bool {
             AGG_NONE => {}
             AGG_COUNT => {
                 if exec.agg_item_col[i] == 0 {
-                    exec.acc_count[b] += 1; // COUNT(*)
+                    exec.acc[b].count += 1; // COUNT(*)
                 } else if matches!(
                     relational::row_lookup(row, exec.agg_item_col[i], exec.agg_item_ty[i]),
                     Some(relational::ColumnLookup::Present(v)) if !v.is_null()
                 ) {
-                    exec.acc_count[b] += 1; // COUNT(col): non-nulls
+                    exec.acc[b].count += 1; // COUNT(col): non-nulls
                 }
             }
             _ => {
-                if let Some(v) = value_as_f64(row, exec.agg_item_col[i], exec.agg_item_ty[i]) {
-                    if !exec.acc_seen[b] {
-                        exec.acc_min[b] = v;
-                        exec.acc_max[b] = v;
-                        exec.acc_seen[b] = true;
-                    } else {
-                        if v < exec.acc_min[b] {
-                            exec.acc_min[b] = v;
-                        }
-                        if v > exec.acc_max[b] {
-                            exec.acc_max[b] = v;
-                        }
-                    }
-                    exec.acc_sum[b] += v;
-                    exec.acc_count[b] += 1;
+                if let Some(v) = value_as_num(row, exec.agg_item_col[i], exec.agg_item_ty[i]) {
+                    exec.acc[b].fold(v);
                 }
             }
         }
@@ -4652,34 +4720,12 @@ fn after_agg_scan(exec: &mut ExecState, result: u8, body: &[u8]) {
     let count = u16::from_le_bytes([body[8], body[9]]) as usize;
     let mut p = 10usize;
     for _ in 0..count {
-        let Some(klen) = body
-            .get(p..p + 2)
-            .map(|b| u16::from_le_bytes([b[0], b[1]]) as usize)
-        else {
+        let Some(rec) = scan_record(body, p) else {
             reply_simple(exec, ERR_STORE, TAG_EMPTY, 0);
             return;
         };
-        p += 2 + klen;
-        let Some(vlen) = body
-            .get(p..p + 4)
-            .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]) as usize)
-        else {
-            reply_simple(exec, ERR_STORE, TAG_EMPTY, 0);
-            return;
-        };
-        p += 4;
-        if p + vlen > body.len() {
-            reply_simple(exec, ERR_STORE, TAG_EMPTY, 0);
-            return;
-        }
-        let mut rowbuf = [0u8; MAX_ROW_BYTES];
-        if vlen > rowbuf.len() {
-            reply_simple(exec, ERR_CORRUPT, TAG_EMPTY, 0);
-            return;
-        }
-        rowbuf[..vlen].copy_from_slice(&body[p..p + vlen]);
-        p += vlen;
-        if passes_filter(exec, &rowbuf[..vlen]) && !fold_row(exec, &rowbuf[..vlen]) {
+        p = rec.next;
+        if passes_filter(exec, rec.value) && !fold_row(exec, rec.value) {
             reply_simple(exec, ERR_RESULT_TOO_LARGE, TAG_EMPTY, 0);
             return;
         }
@@ -4742,6 +4788,9 @@ fn agg_stage_cell(exec: &mut ExecState, cell: Option<&[u8]>) -> bool {
 }
 
 fn reply_agg(exec: &mut ExecState) {
+    if answer_unproven(exec) {
+        return;
+    }
     let (corr, conn, from_mysql) = (exec.corr_id, exec.conn_id, exec.from_mysql);
     let n = exec.agg_n as usize;
     let groups = exec.agg_grp_count as usize;
@@ -4760,52 +4809,13 @@ fn reply_agg(exec: &mut ExecState) {
                     buf[..kl].copy_from_slice(&exec.agg_grp_key[g][..kl]);
                     agg_stage_cell(exec, Some(&buf[..kl]))
                 }
-                AGG_COUNT => match encode_i64_cell(&mut buf, exec.acc_count[base] as i64) {
-                    Some(k) => agg_stage_cell(exec, Some(&buf[..k])),
-                    None => false,
+                func => match encode_agg(&mut buf, func, agg_result_ty(exec, i), &exec.acc[base]) {
+                    Ok(k) => agg_stage_cell(exec, k.map(|k| &buf[..k])),
+                    Err(code) => {
+                        reply_simple(exec, code, TAG_EMPTY, 0);
+                        return;
+                    }
                 },
-                AGG_AVG => {
-                    if exec.acc_count[base] == 0 {
-                        agg_stage_cell(exec, None)
-                    } else {
-                        let avg = exec.acc_sum[base] / exec.acc_count[base] as f64;
-                        match encode_f64_cell(&mut buf, avg) {
-                            Some(k) => agg_stage_cell(exec, Some(&buf[..k])),
-                            None => false,
-                        }
-                    }
-                }
-                AGG_SUM => {
-                    if exec.acc_count[base] == 0 {
-                        agg_stage_cell(exec, None) // SUM over no rows is NULL
-                    } else if matches!(agg_result_ty(exec, i), LogicalType::Double) {
-                        match encode_f64_cell(&mut buf, exec.acc_sum[base]) {
-                            Some(k) => agg_stage_cell(exec, Some(&buf[..k])),
-                            None => false,
-                        }
-                    } else {
-                        match encode_i64_cell(&mut buf, exec.acc_sum[base] as i64) {
-                            Some(k) => agg_stage_cell(exec, Some(&buf[..k])),
-                            None => false,
-                        }
-                    }
-                }
-                AGG_MIN | AGG_MAX => {
-                    if !exec.acc_seen[base] {
-                        agg_stage_cell(exec, None)
-                    } else {
-                        let v = if exec.agg_item_func[i] == AGG_MIN {
-                            exec.acc_min[base]
-                        } else {
-                            exec.acc_max[base]
-                        };
-                        match encode_numeric_cell(&mut buf, exec.agg_item_ty[i], v) {
-                            Some(k) => agg_stage_cell(exec, Some(&buf[..k])),
-                            None => false,
-                        }
-                    }
-                }
-                _ => false,
             };
             if !staged {
                 reply_simple(exec, ERR_RESULT_TOO_LARGE, TAG_EMPTY, 0);
@@ -4858,190 +4868,73 @@ fn reply_agg(exec: &mut ExecState) {
     }
 }
 
-/// Encode a scalar into a plain result cell (the `encode_value_plain`
-/// form the row path uses), for the aggregate reply.
-fn encode_i64_cell(out: &mut [u8], v: i64) -> Option<usize> {
-    relational::encode_value_plain(out, LogicalType::BigInt, relational::Value::BigInt(v))
-}
-fn encode_f64_cell(out: &mut [u8], v: f64) -> Option<usize> {
-    relational::encode_value_plain(out, LogicalType::Double, relational::Value::Double(v))
-}
-fn encode_numeric_cell(out: &mut [u8], ty: LogicalType, v: f64) -> Option<usize> {
-    let value = match ty {
-        LogicalType::SmallInt => relational::Value::SmallInt(v as i16),
-        LogicalType::Int => relational::Value::Int(v as i32),
-        LogicalType::BigInt => relational::Value::BigInt(v as i64),
-        LogicalType::Float => relational::Value::Float(v as f32),
-        LogicalType::Double => relational::Value::Double(v),
-        _ => return None,
+/// Encode one computed aggregate as a plain result cell of type `ty`.
+/// `None` is SQL NULL: everything but COUNT over no rows.
+fn encode_agg(out: &mut [u8], func: u8, ty: LogicalType, acc: &Acc) -> Result<Option<usize>, u8> {
+    let num = match func {
+        AGG_COUNT => Num::Int(i128::from(acc.count)),
+        _ if acc.count == 0 => return Ok(None),
+        AGG_SUM => acc.sum,
+        AGG_AVG => Num::Real(acc.sum.to_f64() / acc.count as f64),
+        AGG_MIN => acc.min,
+        _ => acc.max,
     };
-    relational::encode_value_plain(out, ty, value)
+    // A sum of integers is an integer, and one past the result type is
+    // refused: the nearest value that fits is a wrong answer.
+    let value = match (ty, num) {
+        (LogicalType::SmallInt, Num::Int(v)) => i16::try_from(v).ok().map(Value::SmallInt),
+        (LogicalType::Int, Num::Int(v)) => i32::try_from(v).ok().map(Value::Int),
+        (LogicalType::BigInt, Num::Int(v)) => i64::try_from(v).ok().map(Value::BigInt),
+        (LogicalType::Float, v) => Some(Value::Float(v.to_f64() as f32)),
+        (LogicalType::Double, v) => Some(Value::Double(v.to_f64())),
+        _ => None,
+    };
+    value
+        .and_then(|v| relational::encode_value_plain(out, ty, v))
+        .map(Some)
+        .ok_or(ERR_RESULT_TOO_LARGE)
 }
 
 // ── DROP TABLE ────────────────────────────────────────────────────────
 
-fn start_drop_scan(exec: &mut ExecState) {
-    exec.cursor = 0;
+/// Take DROP TABLE's next step: each index in turn through the DROP INDEX
+/// steps (descriptor, entries, name), then the table's rows, then its
+/// descriptor and name. An index left behind would hold its name against
+/// a later CREATE INDEX for good.
+fn drop_next(exec: &mut ExecState) {
+    if (exec.drop_ix_i as usize) < exec.idx_count as usize {
+        exec.index_id = exec.idx[exec.drop_ix_i as usize].index_id;
+        send_di_descr_delete(exec);
+        return;
+    }
+    if exec.idx_overflow {
+        // Those were all that fit. They are gone, so the list now holds
+        // others.
+        send_index_list(exec, 0);
+        return;
+    }
     exec.drop_cascade = false;
-    exec.drop_ix_i = 0;
     let mut start = [0u8; MAX_KV_KEY];
     let mut end = [0u8; MAX_KV_KEY];
     let Some((sn, en)) = table_bounds(exec.table_id, &mut start, &mut end) else {
         reply_simple(exec, ERR_STORE, TAG_EMPTY, 0);
         return;
     };
-    send_scan(exec, &start[..sn], &end[..en], P_DROP_SCAN);
+    start_sweep(exec, Write::DropRows, &start[..sn], &end[..en]);
 }
 
-/// A page of row keys came back; delete them.
-///
-/// The scan always restarts from cursor 0. After a page is deleted those
-/// rows are gone, so the next scan from the start returns the next page —
-/// and carrying a cursor across a mutation would be wrong anyway, since
-/// the provider's cursor is an ordinal over live entries and deleting
-/// shifts it.
-fn after_drop_scan(exec: &mut ExecState, result: u8, body: &[u8]) {
-    if result != KV_RESULT_RANGE || body.len() < 10 {
-        reply_simple(exec, ERR_STORE, TAG_EMPTY, 0);
-        return;
-    }
-    let count = u16::from_le_bytes([body[8], body[9]]) as usize;
-    if count == 0 {
-        // No rows left. Before the descriptor and name go, CASCADE to
-        // the table's indexes: entries, descriptor and name of each —
-        // otherwise a re-CREATE INDEX of a dropped table's index name
-        // refuses with 42P07 forever and the entry data orphans.
-        send_dt_ixlist(exec);
-        return;
-    }
-
-    // Collect up to DELETE_PAGE keys and delete them in one op.
-    let mut keys = [[0u8; MAX_KV_KEY]; DELETE_PAGE];
-    let mut klens = [0usize; DELETE_PAGE];
-    let mut nk = 0usize;
-    let mut p = 10usize;
-    for _ in 0..count {
-        if nk >= DELETE_PAGE {
-            break;
-        }
-        if body.len() < p + 2 {
-            reply_simple(exec, ERR_STORE, TAG_EMPTY, 0);
-            return;
-        }
-        let klen = u16::from_le_bytes([body[p], body[p + 1]]) as usize;
-        p += 2;
-        if body.len() < p + klen + 4 || klen > MAX_KV_KEY {
-            reply_simple(exec, ERR_STORE, TAG_EMPTY, 0);
-            return;
-        }
-        keys[nk][..klen].copy_from_slice(&body[p..p + klen]);
-        klens[nk] = klen;
-        nk += 1;
-        p += klen;
-        let vlen = u32::from_le_bytes([body[p], body[p + 1], body[p + 2], body[p + 3]]) as usize;
-        p += 4 + vlen;
-    }
-
-    let mut refs: [&[u8]; DELETE_PAGE] = [&[]; DELETE_PAGE];
-    for i in 0..nk {
-        refs[i] = &keys[i][..klens[i]];
-    }
-    // Split the borrow: `stage_delete` needs `&mut exec` while `refs`
-    // borrows the local key array, which is fine — the array is local.
-    let Some(bn) = stage_delete(exec, &refs[..nk]) else {
+/// The table's rows are gone: delete its descriptor.
+fn send_drop_descr(exec: &mut ExecState) {
+    let mut key = [0u8; MAX_KV_KEY];
+    let Some(kn) = descr_key(&mut key, exec.table_id) else {
         reply_simple(exec, ERR_STORE, TAG_EMPTY, 0);
         return;
     };
-    exec.affected += nk as u64;
-    kv_send(exec, KV_OP_DELETE, bn, P_DROP_DEL);
-}
-
-/// DROP TABLE cascade step 1: one catalog page of Index-kind
-/// descriptors (the same bounded survey `send_index_list` runs for
-/// writes; a table cannot carry more indexes than one page holds).
-fn send_dt_ixlist(exec: &mut ExecState) {
-    let mut start = [0u8; MAX_KV_KEY];
-    let mut body = [0u8; 5];
-    body[0..4].copy_from_slice(&DATABASE_ID.to_be_bytes());
-    body[4] = ObjectKind::Index as u8;
-    let Some(sn) = kv_key(&mut start, relational::KS_RELATIONAL_CATALOG, &body) else {
+    let Some(bn) = stage_delete(exec, &[&key[..kn]]) else {
         reply_simple(exec, ERR_STORE, TAG_EMPTY, 0);
         return;
     };
-    let mut end = [0u8; MAX_KV_KEY];
-    let Some(en) = prefix_successor(&start[..sn], &mut end) else {
-        reply_simple(exec, ERR_STORE, TAG_EMPTY, 0);
-        return;
-    };
-    let Some(bn) = stage_range_scan(exec, &start[..sn], &end[..en], 0, 32) else {
-        reply_simple(exec, ERR_STORE, TAG_EMPTY, 0);
-        return;
-    };
-    kv_send(exec, KV_OP_RANGE_SCAN, bn, P_DT_IXLIST);
-}
-
-/// The survey answered: stage EVERY index of this table (no phase or
-/// exactness filter — a cascade removes half-built and asynchronous
-/// indexes too) and start the per-index teardown.
-fn after_dt_ixlist(exec: &mut ExecState, result: u8, body: &[u8]) {
-    if result != KV_RESULT_RANGE || body.len() < 10 {
-        reply_simple(exec, ERR_STORE, TAG_EMPTY, 0);
-        return;
-    }
-    exec.idx_count = 0;
-    let count = u16::from_le_bytes([body[8], body[9]]) as usize;
-    let mut at = 10usize;
-    for _ in 0..count {
-        if body.len() < at + 2 {
-            reply_simple(exec, ERR_CORRUPT, TAG_EMPTY, 0);
-            return;
-        }
-        let klen = u16::from_le_bytes([body[at], body[at + 1]]) as usize;
-        let voff = at + 2 + klen;
-        if body.len() < voff + 4 {
-            reply_simple(exec, ERR_CORRUPT, TAG_EMPTY, 0);
-            return;
-        }
-        let vlen = u32::from_le_bytes(body[voff..voff + 4].try_into().unwrap_or([0; 4])) as usize;
-        let vend = voff + 4 + vlen;
-        if body.len() < vend {
-            reply_simple(exec, ERR_CORRUPT, TAG_EMPTY, 0);
-            return;
-        }
-        if let Some(d) = relational::IndexDescriptor::decode(&body[voff + 4..vend]) {
-            if d.table_id == exec.table_id && (exec.idx_count as usize) < MAX_TABLE_INDEXES {
-                exec.idx[exec.idx_count as usize] = d;
-                exec.idx_count += 1;
-            }
-        }
-        at = vend;
-    }
-    exec.drop_cascade = true;
-    exec.drop_ix_i = 0;
-    dt_cascade_next(exec);
-}
-
-/// Tear down the next cascaded index through the existing P_DI_* chain
-/// (entries → descriptor → name), or — all indexes gone — proceed to
-/// the table descriptor + name deletions.
-fn dt_cascade_next(exec: &mut ExecState) {
-    if exec.drop_ix_i as usize >= exec.idx_count as usize {
-        exec.drop_cascade = false;
-        let mut key = [0u8; MAX_KV_KEY];
-        let Some(kn) = descr_key(&mut key, exec.table_id) else {
-            reply_simple(exec, ERR_STORE, TAG_EMPTY, 0);
-            return;
-        };
-        let Some(bn) = stage_delete(exec, &[&key[..kn]]) else {
-            reply_simple(exec, ERR_STORE, TAG_EMPTY, 0);
-            return;
-        };
-        kv_send(exec, KV_OP_DELETE, bn, P_DROP_DESCR);
-        return;
-    }
-    exec.index_id = exec.idx[exec.drop_ix_i as usize].index_id;
-    exec.cursor = 0;
-    send_di_scan(exec);
+    kv_send(exec, KV_OP_DELETE, bn, P_DROP_DESCR);
 }
 
 /// Stage a `KV_OP_DELETE` body: `[key_count:u16]` then per key
@@ -5066,719 +4959,352 @@ fn stage_delete(exec: &mut ExecState, keys: &[&[u8]]) -> Option<usize> {
     Some(need)
 }
 
-fn after_drop_del(exec: &mut ExecState, result: u8) {
-    if result != KV_RESULT_OK && result != KV_RESULT_INTEGER {
-        reply_simple(exec, ERR_STORE, TAG_EMPTY, 0);
-        return;
-    }
-    start_drop_scan(exec);
-}
-
-// ── DELETE ────────────────────────────────────────────────────────────
+// ── DELETE, UPDATE and the sweeps of a drop ──────────────────────────
 //
-// `DELETE FROM t [WHERE pk = literal]`. A whole-table delete and a
-// single-primary-key delete are one code path: both resolve to a scan
-// range (the whole table, or one row's `[key, successor)`) and delete
-// every row the scan returns, plus each row's secondary-index entries
-// (rebuilt from the stored row). Like DROP, each page re-scans from
-// cursor 0 — deleting shifts the provider's ordinal. A predicate on a
-// non-key column, or a leading column of a composite key, is refused BY
-// NAME for now; those want the scan-and-filter path the range-predicate
-// work will add.
+// Read-modify-write over a span of keys: scan a page, then write it back
+// as transactions, as many as its rows need, each holding whole rows. A
+// DELETE takes a row's index entries with it, rebuilt from the stored
+// row; an UPDATE moves the entry of every indexed column it changes. A
+// DELETE or UPDATE commits only if each row is still the version the scan
+// read — the store's revision at the scan is compared against each row's
+// — and reads the page again if one is not. A SET on a primary-key
+// column, which would move the row, is refused by name.
 
-/// Write `[key_len:u16][key…]` into `env` at `*p`, bumping `*p`.
-fn put_key(env: &mut [u8], p: &mut usize, key: &[u8]) -> Option<()> {
-    if *p + 2 + key.len() > env.len() {
-        return None;
-    }
-    env[*p..*p + 2].copy_from_slice(&(key.len() as u16).to_le_bytes());
-    *p += 2;
-    env[*p..*p + key.len()].copy_from_slice(key);
-    *p += key.len();
-    Some(())
-}
-
-fn start_delete(exec: &mut ExecState, _d: &sql_core::Delete) {
-    exec.affected = 0;
-    start_delete_scan(exec);
-}
-
-/// (Re)scan the DELETE's target range from cursor 0 and delete the next
-/// page. `affected` is NOT reset here (only in `start_delete`) so it
-/// accumulates across pages.
-fn start_delete_scan(exec: &mut ExecState) {
-    exec.cursor = 0;
-    let mut text = [0u8; sql_core::MAX_SQL_LEN];
-    let n = statement_text(exec, &mut text);
-    let Ok(Statement::Delete(d)) = parse(&text[..n]) else {
-        reply_simple(exec, ERR_STORE, TAG_EMPTY, 0);
-        return;
-    };
-    if let Err(e) = install_filters(exec, &d.where_) {
+/// Begin a DELETE or UPDATE over the rows its `WHERE` reaches.
+fn start_write(exec: &mut ExecState, write: Write, w: &sql_core::Where<'_>) {
+    if let Err(e) = install_filters(exec, w) {
         reply_simple(exec, error_code(e), TAG_EMPTY, 0);
         return;
     }
-    let access = match sql_core::plan_access(&exec.td, &d.where_) {
+    let access = match sql_core::plan_access(&exec.td, w) {
         Ok(a) => a,
         Err(e) => {
             reply_simple(exec, error_code(e), TAG_EMPTY, 0);
             return;
         }
     };
-    let mut start = [0u8; MAX_KV_KEY];
-    let mut end = [0u8; MAX_KV_KEY];
-    match access {
-        // A non-key predicate (or a lone composite-key prefix) drives no
-        // tighter bound than the whole table; the residual filters select
-        // the rows. A key prefix does narrow the scan, so keep it.
-        Access::FullScan | Access::FilteredScan { .. } => {
-            let Some((sn, en)) = table_bounds(exec.table_id, &mut start, &mut end) else {
-                reply_simple(exec, ERR_STORE, TAG_EMPTY, 0);
-                return;
-            };
-            send_scan_paged(
-                exec,
-                &start[..sn],
-                &end[..en],
-                P_DEL_SCAN,
-                DELETE_PAGE as u16,
-            );
-        }
-        Access::KeyPrefix(v) => {
-            let mut ktypes = [LogicalType::Null; MAX_KEY_COLUMNS];
-            let Some(tn) = exec.td.primary_key_types(&mut ktypes) else {
-                reply_simple(exec, ERR_CORRUPT, TAG_EMPTY, 0);
-                return;
-            };
-            let mut pbody = [0u8; MAX_PRIMARY_KEY_LEN];
-            let Some(pb) = relational::encode_primary_key_prefix(
-                &mut pbody,
-                exec.table_id,
-                &ktypes[..tn],
-                &[v],
-            ) else {
-                reply_simple(exec, sql_exec::ERR_LITERAL_TOO_LONG, TAG_EMPTY, 0);
-                return;
-            };
-            let Some(sn) = kv_key(&mut start, relational::KS_RELATIONAL_TABLE, &pbody[..pb]) else {
-                reply_simple(exec, ERR_STORE, TAG_EMPTY, 0);
-                return;
-            };
-            let Some(en) = prefix_successor(&start[..sn], &mut end) else {
-                reply_simple(exec, ERR_STORE, TAG_EMPTY, 0);
-                return;
-            };
-            send_scan_paged(
-                exec,
-                &start[..sn],
-                &end[..en],
-                P_DEL_SCAN,
-                DELETE_PAGE as u16,
-            );
-        }
-        Access::PointRead(v) => {
-            let mut ktypes = [LogicalType::Null; MAX_KEY_COLUMNS];
-            let Some(tn) = exec.td.primary_key_types(&mut ktypes) else {
-                reply_simple(exec, ERR_CORRUPT, TAG_EMPTY, 0);
-                return;
-            };
-            let mut keybody = [0u8; MAX_PRIMARY_KEY_LEN];
-            let Some(kb) =
-                relational::encode_primary_key(&mut keybody, exec.table_id, &ktypes[..tn], &[v])
-            else {
-                reply_simple(exec, sql_exec::ERR_LITERAL_TOO_LONG, TAG_EMPTY, 0);
-                return;
-            };
-            let Some(sn) = kv_key(&mut start, relational::KS_RELATIONAL_TABLE, &keybody[..kb])
-            else {
-                reply_simple(exec, ERR_STORE, TAG_EMPTY, 0);
-                return;
-            };
-            let Some(en) = prefix_successor(&start[..sn], &mut end) else {
-                reply_simple(exec, ERR_STORE, TAG_EMPTY, 0);
-                return;
-            };
-            send_scan_paged(
-                exec,
-                &start[..sn],
-                &end[..en],
-                P_DEL_SCAN,
-                DELETE_PAGE as u16,
-            );
-        }
-        Access::KeyRange { op, value } => {
-            // A range on the primary key deletes every row in the byte
-            // slice it names. The re-scan-from-zero loop shrinks the same
-            // bounds each pass until the slice is empty.
-            let Some((sn, en)) = key_range_bounds(exec, op, value, &mut start, &mut end) else {
-                reply_simple(exec, ERR_STORE, TAG_EMPTY, 0);
-                return;
-            };
-            send_scan_paged(
-                exec,
-                &start[..sn],
-                &end[..en],
-                P_DEL_SCAN,
-                DELETE_PAGE as u16,
-            );
-        }
-    }
+    reset_write(exec, write);
+    scan_access(exec, access, P_WRITE_SCAN, WRITE_PAGE);
 }
 
-/// A page of matched rows came back. Delete each row key plus its index
-/// entries in one `KV_OP_DELETE`, then loop.
-fn after_del_scan(exec: &mut ExecState, result: u8, body: &[u8]) {
-    if result != KV_RESULT_RANGE || body.len() < 10 {
-        reply_simple(exec, sql_exec::ERR_TYPE_MISMATCH, TAG_EMPTY, 0);
-        return;
+/// Delete every key in `[start, end)` for a drop, then take its next
+/// step.
+fn start_sweep(exec: &mut ExecState, write: Write, start: &[u8], end: &[u8]) {
+    reset_write(exec, write);
+    send_scan_paged(exec, start, end, P_WRITE_SCAN, WRITE_PAGE);
+}
+
+fn reset_write(exec: &mut ExecState, write: Write) {
+    exec.write = write;
+    exec.cursor = 0;
+    exec.affected = 0;
+    exec.done_len = 0;
+    exec.page_retries = 0;
+    exec.pass_again = false;
+}
+
+/// Validate the SET list once, before anything is written: every column
+/// exists, none is part of the primary key, and every literal binds.
+fn start_update(exec: &mut ExecState, u: &sql_core::Update<'_>) {
+    for set in &u.sets[..u.set_count] {
+        let checked = sql_core::resolve_column(&exec.td, set.column).and_then(|col| {
+            if exec.td.primary_key().contains(&col.column_id) {
+                return Err(sql_core::SqlError::Unsupported);
+            }
+            sql_core::bind_value(set.value, col.ty, col.nullable).map(|_| ())
+        });
+        if let Err(e) = checked {
+            reply_simple(exec, error_code(e), TAG_EMPTY, 0);
+            return;
+        }
     }
-    let count = u16::from_le_bytes([body[8], body[9]]);
-    if count == 0 {
-        reply_simple(exec, OUTCOME_OK, sql_exec::TAG_DELETE, exec.affected);
-        return;
-    }
-    let next_cursor = u64::from_le_bytes(body[0..8].try_into().unwrap_or([0; 8]));
-    let Some((bn, rows)) = stage_page_deletes(exec, body) else {
-        reply_simple(exec, ERR_STORE, TAG_EMPTY, 0);
-        return;
-    };
-    if rows > 0 {
-        // Something to delete: remove it, then restart the scan from zero —
-        // the delete shifts store ordinals, so the cursor is invalid.
-        exec.affected += rows;
-        kv_send(exec, KV_OP_DELETE, bn, P_DEL_DEL);
-        return;
-    }
-    // The page held no rows the WHERE keeps. Advance the cursor to continue
-    // this pass; a full pass with nothing to delete ends the statement.
-    // (Without a residual filter every scanned row matches, so this branch
-    // is only reached once the range is exhausted.)
-    if next_cursor == 0 {
-        reply_simple(exec, OUTCOME_OK, sql_exec::TAG_DELETE, exec.affected);
-        return;
-    }
-    exec.cursor = next_cursor;
+    start_write(exec, Write::Update, &u.where_);
+}
+
+/// Scan the page at `exec.cursor` with the bounds the statement began
+/// with.
+fn send_write_scan(exec: &mut ExecState) {
     let mut start = [0u8; MAX_KV_KEY];
     let mut end = [0u8; MAX_KV_KEY];
     let Some((sn, en)) = current_scan_bounds(exec, &mut start, &mut end) else {
         reply_simple(exec, ERR_STORE, TAG_EMPTY, 0);
         return;
     };
-    send_scan_paged(
-        exec,
-        &start[..sn],
-        &end[..en],
-        P_DEL_SCAN,
-        DELETE_PAGE as u16,
-    );
+    send_scan_paged(exec, &start[..sn], &end[..en], P_WRITE_SCAN, WRITE_PAGE);
 }
 
-fn after_del_del(exec: &mut ExecState, result: u8) {
-    if result != KV_RESULT_OK && result != KV_RESULT_INTEGER {
+fn after_write_scan(exec: &mut ExecState, result: u8, body: &[u8]) {
+    // A page the store answered at no revision has nothing to hold its
+    // rows to.
+    let versioned = exec.last_revision != 0 || exec.write.sweeps();
+    if result != KV_RESULT_RANGE || body.len() < 10 || body.len() > exec.rows.len() || !versioned {
         reply_simple(exec, ERR_STORE, TAG_EMPTY, 0);
         return;
     }
-    start_delete_scan(exec);
-}
-
-/// Build a `KV_OP_DELETE` body in `exec.env` covering every row in the
-/// scan `body` plus each row's secondary-index entries, rebuilt from the
-/// stored row via `row_lookup`. Returns `(body_len, rows_deleted)`.
-fn stage_page_deletes(exec: &mut ExecState, body: &[u8]) -> Option<(usize, u64)> {
-    let count = u16::from_le_bytes([body[8], body[9]]) as usize;
-    let mut p = BODY_AT + 2; // reserve the [key_count:u16] header
-    let mut keys: u64 = 0;
-    let mut rows: u64 = 0;
-    let mut at = 10usize;
-    for _ in 0..count {
-        if rows as usize >= DELETE_PAGE {
-            break;
-        }
-        let klen = u16::from_le_bytes([*body.get(at)?, *body.get(at + 1)?]) as usize;
-        let koff = at + 2;
-        let kend = koff + klen;
-        let vlen = u32::from_le_bytes(body.get(kend..kend + 4)?.try_into().ok()?) as usize;
-        let voff = kend + 4;
-        let vend = voff + vlen;
-        if vend > body.len() {
-            return None;
-        }
-        // Residual predicates: delete only rows the whole WHERE keeps. A
-        // page with no match advances the scan cursor instead of looping.
-        if !passes_filter(exec, &body[voff..vend]) {
-            at = vend;
-            continue;
-        }
-        // Row key.
-        put_key(&mut exec.env, &mut p, &body[koff..kend])?;
-        keys += 1;
-        // Index entries: the primary key is the row key minus its
-        // keyspace prefix (encode_primary_key's output).
-        let pk_body_start = koff + sql_exec::KEYSPACE_PREFIX_LEN;
-        let idxn = exec.idx_count as usize;
-        for i in 0..idxn {
-            let d = exec.idx[i];
-            let col = *d.key_columns().first()?;
-            let ty = exec.td.column(col)?.ty;
-            let v = match relational::row_lookup(&body[voff..vend], col, ty) {
-                Some(relational::ColumnLookup::Present(v)) => v,
-                _ => continue, // an absent/null indexed column has no entry
-            };
-            let mut valbuf = [0u8; 256];
-            let ivn = relational::encode_index_value(&mut valbuf, &[ty], &[v])?;
-            let mut ibody = [0u8; MAX_KV_KEY];
-            let ibn = relational::index_user_key(
-                d.index_id,
-                &valbuf[..ivn],
-                &body[pk_body_start..kend],
-                &mut ibody,
-            )?;
-            let mut ikey = [0u8; MAX_KV_KEY];
-            let ikn = kv_key(&mut ikey, relational::KS_RELATIONAL_INDEX, &ibody[..ibn])?;
-            put_key(&mut exec.env, &mut p, &ikey[..ikn])?;
-            keys += 1;
-        }
-        rows += 1;
-        at = vend;
+    exec.rows[..body.len()].copy_from_slice(body);
+    exec.rows_len = body.len();
+    exec.page_next = u64::from_le_bytes(body[0..8].try_into().unwrap_or([0; 8]));
+    exec.page_left = u16::from_le_bytes([body[8], body[9]]);
+    exec.page_at = 10;
+    exec.done_at = 0;
+    exec.page_revision = exec.last_revision;
+    if exec.done_len > 0 && !skip_done(exec) {
+        reply_simple(exec, ERR_CORRUPT, TAG_EMPTY, 0);
+        return;
     }
-    exec.env[BODY_AT..BODY_AT + 2].copy_from_slice(&(keys as u16).to_le_bytes());
-    Some((p - BODY_AT, rows))
+    send_write_batch(exec);
 }
 
-// ── UPDATE ────────────────────────────────────────────────────────────
-//
-// `UPDATE t SET c = v [, …] [WHERE pk = literal]`. Read-modify-write:
-// scan the target range (one row or the whole table), and for each page
-// build ONE transaction that PUTs each row's new value and, for every
-// SET column that is indexed, DELETEs the old index entry and PUTs the
-// new one — so the index tracks the value. Unlike DELETE the row set is
-// stable (a PUT keeps the key), so pages advance by cursor, not restart.
-// A SET on a primary-key column (which would move the row) and a
-// non-key / composite-prefix predicate are refused BY NAME for now.
-
-/// Append a PUT sub-op to a TXN `then` branch.
-fn put_op(env: &mut [u8], p: &mut usize, key: &[u8], value: &[u8]) -> Option<()> {
-    let put_len = 2 + key.len() + 4 + value.len() + 1 + 8;
-    if *p + 1 + 2 + put_len > env.len() {
-        return None;
+/// Pass over the records of a page scanned again up to the last row an
+/// UPDATE already wrote, so none is counted twice. If that row is gone
+/// the page is taken from its start: writing the same values again is
+/// harmless. `false`: the page does not parse.
+fn skip_done(exec: &mut ExecState) -> bool {
+    let (mut at, mut left) = (exec.page_at, exec.page_left);
+    while left > 0 {
+        let Some(rec) = scan_record(&exec.rows[..exec.rows_len], at) else {
+            return false;
+        };
+        left -= 1;
+        if rec.key == &exec.done_key[..exec.done_len as usize] {
+            exec.done_at = at;
+            exec.page_at = rec.next;
+            exec.page_left = left;
+            return true;
+        }
+        at = rec.next;
     }
-    env[*p] = KV_OP_PUT;
-    *p += 1;
-    env[*p..*p + 2].copy_from_slice(&(put_len as u16).to_le_bytes());
-    *p += 2;
-    env[*p..*p + 2].copy_from_slice(&(key.len() as u16).to_le_bytes());
-    *p += 2;
-    env[*p..*p + key.len()].copy_from_slice(key);
-    *p += key.len();
-    env[*p..*p + 4].copy_from_slice(&(value.len() as u32).to_le_bytes());
-    *p += 4;
-    env[*p..*p + value.len()].copy_from_slice(value);
-    *p += value.len();
-    env[*p] = 0; // flags
-    *p += 1;
-    env[*p..*p + 8].copy_from_slice(&0u64.to_le_bytes()); // expiry
-    *p += 8;
-    Some(())
+    true
 }
 
-/// Append a single-key DELETE sub-op to a TXN `then` branch.
-fn del_op(env: &mut [u8], p: &mut usize, key: &[u8]) -> Option<()> {
-    let del_len = 2 + 2 + key.len(); // [key_count:u16][key_len:u16][key]
-    if *p + 1 + 2 + del_len > env.len() {
-        return None;
+/// Send the next transaction of the page, or go on to the next page, or
+/// finish.
+///
+/// A page may hold nothing and still have a page after it (a range of a
+/// split table with no rows in the span), so only a spent cursor ends the
+/// statement.
+fn send_write_batch(exec: &mut ExecState) {
+    match fill_write_batch(exec) {
+        Err(code) => {
+            reply_simple(exec, code, TAG_EMPTY, 0);
+            return;
+        }
+        Ok(0) => {}
+        Ok(rows) => {
+            exec.batch_rows = rows;
+            send_txn(exec, P_WRITE_TXN);
+            return;
+        }
     }
-    env[*p] = KV_OP_DELETE;
-    *p += 1;
-    env[*p..*p + 2].copy_from_slice(&(del_len as u16).to_le_bytes());
-    *p += 2;
-    env[*p..*p + 2].copy_from_slice(&1u16.to_le_bytes());
-    *p += 2;
-    env[*p..*p + 2].copy_from_slice(&(key.len() as u16).to_le_bytes());
-    *p += 2;
-    env[*p..*p + key.len()].copy_from_slice(key);
-    *p += key.len();
-    Some(())
+    exec.done_len = 0;
+    exec.page_retries = 0;
+    exec.cursor = exec.page_next;
+    if exec.cursor == 0 && !exec.pass_again {
+        finish_write(exec);
+        return;
+    }
+    if exec.cursor == 0 {
+        exec.pass_again = false;
+    }
+    send_write_scan(exec);
 }
 
-fn start_update(exec: &mut ExecState, _u: &sql_core::Update) {
-    exec.affected = 0;
-    exec.cursor = 0;
-    start_update_scan(exec);
+fn finish_write(exec: &mut ExecState) {
+    let tag = match exec.write {
+        Write::Delete => sql_exec::TAG_DELETE,
+        Write::Update => sql_exec::TAG_UPDATE,
+        Write::DropRows => return send_drop_descr(exec),
+        Write::DropEntries => return send_di_name_delete(exec),
+    };
+    let affected = exec.affected;
+    exec.m_rows_written = exec.m_rows_written.wrapping_add(affected);
+    reply_simple(exec, OUTCOME_OK, tag, affected);
 }
 
-/// Scan the UPDATE's target range from the current cursor. Bounds are
-/// re-derived each page; the cursor advances normally (updates keep keys).
-fn start_update_scan(exec: &mut ExecState) {
+/// Build the next transaction from the page: as many whole rows as fit.
+/// Returns how many it writes — 0 when the page has no more that the
+/// `WHERE` keeps — or the code to refuse the statement with.
+fn fill_write_batch(exec: &mut ExecState) -> Result<u16, u8> {
+    exec.txn.clear();
+    // Re-parsed for the SET list, whose values borrow the text.
     let mut text = [0u8; sql_core::MAX_SQL_LEN];
     let n = statement_text(exec, &mut text);
-    let Ok(Statement::Update(u)) = parse(&text[..n]) else {
-        reply_simple(exec, ERR_STORE, TAG_EMPTY, 0);
-        return;
-    };
-    // Validate the SET list: every column exists, none is part of the
-    // primary key (moving a row is a future feature).
-    for i in 0..u.set_count {
-        let col = match sql_core::resolve_column(&exec.td, u.sets[i].column) {
-            Ok(c) => c,
-            Err(e) => {
-                reply_simple(exec, error_code(e), TAG_EMPTY, 0);
-                return;
+    let stmt = parse(&text[..n]).map_err(error_code)?;
+    let mut sets = [relational::ColumnValue {
+        column_id: 0,
+        ty: LogicalType::Null,
+        value: Value::Null,
+    }; sql_core::MAX_LIST_COLS];
+    let mut set_count = 0usize;
+    if let Statement::Update(u) = &stmt {
+        for set in &u.sets[..u.set_count] {
+            let col = sql_core::resolve_column(&exec.td, set.column).map_err(error_code)?;
+            sets[set_count] = relational::ColumnValue {
+                column_id: col.column_id,
+                ty: col.ty,
+                value: sql_core::bind_value(set.value, col.ty, col.nullable).map_err(error_code)?,
+            };
+            set_count += 1;
+        }
+    }
+    let mut rows = 0u16;
+    while exec.page_left > 0 {
+        let rec = scan_record(&exec.rows[..exec.rows_len], exec.page_at).ok_or(ERR_CORRUPT)?;
+        let next = rec.next;
+        if exec.write.sweeps() || passes_filter(exec, rec.value) {
+            let mark = exec.txn.mark();
+            if !add_write(exec, &sets[..set_count])? {
+                exec.txn.rewind(mark);
+                // A row that does not fit an empty transaction never will.
+                return if rows == 0 {
+                    Err(sql_exec::ERR_TOO_MANY_ITEMS)
+                } else {
+                    Ok(rows)
+                };
             }
-        };
-        if exec.td.primary_key().contains(&col.column_id) {
-            reply_simple(
-                exec,
-                error_code(sql_core::SqlError::Unsupported),
-                TAG_EMPTY,
-                0,
-            );
-            return;
+            exec.batch_at = exec.page_at;
+            rows += 1;
         }
-        // Type-check the literal against the column now (fail before any
-        // write), the same binding the write path will use.
-        if sql_core::bind_value(u.sets[i].value, col.ty, col.nullable).is_err() {
-            reply_simple(exec, sql_exec::ERR_TYPE_MISMATCH, TAG_EMPTY, 0);
-            return;
-        }
+        exec.page_at = next;
+        exec.page_left -= 1;
     }
-    if let Err(e) = install_filters(exec, &u.where_) {
-        reply_simple(exec, error_code(e), TAG_EMPTY, 0);
-        return;
-    }
-    let access = match sql_core::plan_access(&exec.td, &u.where_) {
-        Ok(a) => a,
-        Err(e) => {
-            reply_simple(exec, error_code(e), TAG_EMPTY, 0);
-            return;
-        }
-    };
-    let mut start = [0u8; MAX_KV_KEY];
-    let mut end = [0u8; MAX_KV_KEY];
-    match access {
-        // A non-key predicate names no tighter bound than the whole table;
-        // the residual filters, applied per row in `stage_page_update`,
-        // select which rows to write.
-        Access::FullScan | Access::FilteredScan { .. } => {
-            let Some((sn, en)) = table_bounds(exec.table_id, &mut start, &mut end) else {
-                reply_simple(exec, ERR_STORE, TAG_EMPTY, 0);
-                return;
-            };
-            send_scan_paged(
-                exec,
-                &start[..sn],
-                &end[..en],
-                P_UPD_SCAN,
-                DELETE_PAGE as u16,
-            );
-        }
-        Access::KeyPrefix(v) => {
-            let mut ktypes = [LogicalType::Null; MAX_KEY_COLUMNS];
-            let Some(tn) = exec.td.primary_key_types(&mut ktypes) else {
-                reply_simple(exec, ERR_CORRUPT, TAG_EMPTY, 0);
-                return;
-            };
-            let mut pbody = [0u8; MAX_PRIMARY_KEY_LEN];
-            let Some(pb) = relational::encode_primary_key_prefix(
-                &mut pbody,
-                exec.table_id,
-                &ktypes[..tn],
-                &[v],
-            ) else {
-                reply_simple(exec, sql_exec::ERR_LITERAL_TOO_LONG, TAG_EMPTY, 0);
-                return;
-            };
-            let Some(sn) = kv_key(&mut start, relational::KS_RELATIONAL_TABLE, &pbody[..pb]) else {
-                reply_simple(exec, ERR_STORE, TAG_EMPTY, 0);
-                return;
-            };
-            let Some(en) = prefix_successor(&start[..sn], &mut end) else {
-                reply_simple(exec, ERR_STORE, TAG_EMPTY, 0);
-                return;
-            };
-            send_scan_paged(
-                exec,
-                &start[..sn],
-                &end[..en],
-                P_UPD_SCAN,
-                DELETE_PAGE as u16,
-            );
-        }
-        Access::PointRead(v) => {
-            let mut ktypes = [LogicalType::Null; MAX_KEY_COLUMNS];
-            let Some(tn) = exec.td.primary_key_types(&mut ktypes) else {
-                reply_simple(exec, ERR_CORRUPT, TAG_EMPTY, 0);
-                return;
-            };
-            let mut keybody = [0u8; MAX_PRIMARY_KEY_LEN];
-            let Some(kb) =
-                relational::encode_primary_key(&mut keybody, exec.table_id, &ktypes[..tn], &[v])
-            else {
-                reply_simple(exec, sql_exec::ERR_LITERAL_TOO_LONG, TAG_EMPTY, 0);
-                return;
-            };
-            let Some(sn) = kv_key(&mut start, relational::KS_RELATIONAL_TABLE, &keybody[..kb])
-            else {
-                reply_simple(exec, ERR_STORE, TAG_EMPTY, 0);
-                return;
-            };
-            let Some(en) = prefix_successor(&start[..sn], &mut end) else {
-                reply_simple(exec, ERR_STORE, TAG_EMPTY, 0);
-                return;
-            };
-            send_scan_paged(
-                exec,
-                &start[..sn],
-                &end[..en],
-                P_UPD_SCAN,
-                DELETE_PAGE as u16,
-            );
-        }
-        Access::KeyRange { op, value } => {
-            // A range on the primary key updates every row in the byte
-            // slice it names. Bounds are re-derived identically each page;
-            // the cursor advances because an UPDATE keeps the row key.
-            let Some((sn, en)) = key_range_bounds(exec, op, value, &mut start, &mut end) else {
-                reply_simple(exec, ERR_STORE, TAG_EMPTY, 0);
-                return;
-            };
-            send_scan_paged(
-                exec,
-                &start[..sn],
-                &end[..en],
-                P_UPD_SCAN,
-                DELETE_PAGE as u16,
-            );
-        }
-    }
+    Ok(rows)
 }
 
-fn after_upd_scan(exec: &mut ExecState, result: u8, body: &[u8]) {
-    if result != KV_RESULT_RANGE || body.len() < 10 {
-        reply_simple(exec, ERR_STORE, TAG_EMPTY, 0);
-        return;
+/// Add the writes of the record at `page_at`. `false`: they do not all
+/// fit, and the caller rewinds.
+fn add_write(exec: &mut ExecState, sets: &[relational::ColumnValue<'_>]) -> Result<bool, u8> {
+    let page = &exec.rows[..exec.rows_len];
+    let rec = scan_record(page, exec.page_at).ok_or(ERR_CORRUPT)?;
+    if exec.write.sweeps() {
+        return Ok(exec.txn.delete(rec.key));
     }
-    let count = u16::from_le_bytes([body[8], body[9]]);
-    if count == 0 {
-        reply_simple(exec, OUTCOME_OK, sql_exec::TAG_UPDATE, exec.affected);
-        return;
-    }
-    // Remember where to resume: the page's next cursor.
-    exec.cursor = u64::from_le_bytes(body[0..8].try_into().unwrap_or([0; 8]));
-    let (bn, rows, code) = stage_page_update(exec, body);
-    if code != OUTCOME_OK {
-        reply_simple(exec, code, TAG_EMPTY, 0);
-        return;
-    }
-    exec.affected += rows;
-    kv_send(exec, types::KV_OP_TXN, bn, P_UPD_WRITE);
-}
-
-fn after_upd_write(exec: &mut ExecState, result: u8, body: &[u8]) {
-    // The TXN had no comparisons, so success is KV_RESULT_TXN with the
-    // committed flag set. Anything else is a store fault.
-    let committed = result == types::KV_RESULT_TXN && !body.is_empty() && body[0] == 1;
-    if !committed {
-        reply_simple(exec, ERR_STORE, TAG_EMPTY, 0);
-        return;
-    }
-    if exec.cursor != 0 {
-        start_update_scan(exec);
+    let mut fits = exec.txn.unchanged_since(rec.key, exec.page_revision);
+    let td = &exec.td;
+    // The new value of a column the SET list names.
+    let set_of = |id: u16| sets.iter().find(|s| s.column_id == id).map(|s| s.value);
+    if exec.write == Write::Delete {
+        fits = fits && exec.txn.delete(rec.key);
     } else {
-        reply_simple(exec, OUTCOME_OK, sql_exec::TAG_UPDATE, exec.affected);
-    }
-}
-
-/// Build the per-page UPDATE transaction into `exec.env`. Returns
-/// `(body_len, rows, outcome)`; a non-`OUTCOME_OK` outcome means the
-/// caller should reply that error instead of sending.
-fn stage_page_update(exec: &mut ExecState, page: &[u8]) -> (usize, u64, u8) {
-    // Re-parse to recover the SET list (its Values borrow `text`, which
-    // must live for the whole build).
-    let mut text = [0u8; sql_core::MAX_SQL_LEN];
-    let n = statement_text(exec, &mut text);
-    let Ok(Statement::Update(u)) = parse(&text[..n]) else {
-        return (0, 0, ERR_STORE);
-    };
-
-    // Resolve the SET assignments to (column_id, ty, bound value).
-    let mut set_id = [0u16; MAX_COLUMNS];
-    let mut set_ty = [LogicalType::Null; MAX_COLUMNS];
-    let mut set_val = [Value::Null; MAX_COLUMNS];
-    let sc = u.set_count;
-    for i in 0..sc {
-        let Ok(col) = sql_core::resolve_column(&exec.td, u.sets[i].column) else {
-            return (0, 0, ERR_CORRUPT);
-        };
-        let Ok(v) = sql_core::bind_value(u.sets[i].value, col.ty, col.nullable) else {
-            return (0, 0, sql_exec::ERR_TYPE_MISMATCH);
-        };
-        set_id[i] = col.column_id;
-        set_ty[i] = col.ty;
-        set_val[i] = v;
-    }
-    let set_of = |cid: u16| -> Option<usize> { (0..sc).find(|&i| set_id[i] == cid) };
-
-    // Copy the column and index metadata out so the row loop borrows
-    // only `exec.env` (mut) and the local `page`.
-    let mut col_id = [0u16; MAX_COLUMNS];
-    let mut col_ty = [LogicalType::Null; MAX_COLUMNS];
-    let ncol = exec.td.columns().len().min(MAX_COLUMNS);
-    for (i, c) in exec.td.columns().iter().take(ncol).enumerate() {
-        col_id[i] = c.column_id;
-        col_ty[i] = c.ty;
-    }
-    let nidx = exec.idx_count as usize;
-    let mut ix_id = [0u32; MAX_TABLE_INDEXES];
-    let mut ix_col = [0u16; MAX_TABLE_INDEXES];
-    let mut ix_ty = [LogicalType::Null; MAX_TABLE_INDEXES];
-    for i in 0..nidx {
-        let d = exec.idx[i];
-        let Some(&c) = d.key_columns().first() else {
-            return (0, 0, ERR_CORRUPT);
-        };
-        let Some(cd) = exec.td.column(c) else {
-            return (0, 0, ERR_CORRUPT);
-        };
-        ix_id[i] = d.index_id;
-        ix_col[i] = c;
-        ix_ty[i] = cd.ty;
-    }
-
-    // TXN header: [cmp_count=0][then_count placeholder][ops][else_count=0].
-    let mut p = BODY_AT;
-    exec.env[p..p + 2].copy_from_slice(&0u16.to_le_bytes());
-    p += 2;
-    let then_at = p;
-    p += 2; // then_count backfilled at the end
-    let mut then_count: u64 = 0;
-    let mut rows: u64 = 0;
-
-    let count = u16::from_le_bytes([page[8], page[9]]) as usize;
-    let mut at = 10usize;
-    for _ in 0..count {
-        if rows as usize >= DELETE_PAGE {
-            break;
-        }
-        let klen = match page.get(at..at + 2) {
-            Some(b) => u16::from_le_bytes([b[0], b[1]]) as usize,
-            None => return (0, 0, ERR_STORE),
-        };
-        let koff = at + 2;
-        let kend = koff + klen;
-        let vlen = match page.get(kend..kend + 4) {
-            Some(b) => u32::from_le_bytes([b[0], b[1], b[2], b[3]]) as usize,
-            None => return (0, 0, ERR_STORE),
-        };
-        let voff = kend + 4;
-        let vend = voff + vlen;
-        if vend > page.len() {
-            return (0, 0, ERR_STORE);
-        }
-        let row_key = &page[koff..kend];
-        let old_row = &page[voff..vend];
-        let pk_body = &page[koff + sql_exec::KEYSPACE_PREFIX_LEN..kend];
-
-        // Residual predicates: write only rows the whole WHERE keeps. The
-        // cursor advances past skipped rows, so no restart is needed.
-        if !passes_filter(exec, old_row) {
-            at = vend;
-            continue;
-        }
-
-        // New row = each present column, with SET columns overridden.
+        // New row = each column the old one has, with SET columns
+        // overridden. A column the row predates stays absent.
         let mut cols = [relational::ColumnValue {
             column_id: 0,
             ty: LogicalType::Null,
             value: Value::Null,
         }; MAX_COLUMNS];
         let mut nc = 0usize;
-        for c in 0..ncol {
-            let value = if let Some(si) = set_of(col_id[c]) {
-                set_val[si]
-            } else {
-                match relational::row_lookup(old_row, col_id[c], col_ty[c]) {
+        for c in td.columns() {
+            let value = match set_of(c.column_id) {
+                Some(v) => v,
+                None => match relational::row_lookup(rec.value, c.column_id, c.ty) {
                     Some(relational::ColumnLookup::Present(v)) => v,
-                    _ => continue, // column not in this row — leave it out
-                }
+                    Some(relational::ColumnLookup::Absent) => continue,
+                    None => return Err(ERR_CORRUPT),
+                },
             };
             cols[nc] = relational::ColumnValue {
-                column_id: col_id[c],
-                ty: col_ty[c],
+                column_id: c.column_id,
+                ty: c.ty,
                 value,
             };
             nc += 1;
         }
-        let mut newrow = [0u8; MAX_ROW_BYTES];
-        let Some(rn) = relational::encode_row(&mut newrow, &cols[..nc]) else {
-            return (0, 0, sql_exec::ERR_TOO_MANY_ITEMS);
+        let mut row = [0u8; MAX_ROW_BYTES];
+        let rn =
+            relational::encode_row(&mut row, &cols[..nc]).ok_or(sql_exec::ERR_TOO_MANY_ITEMS)?;
+        fits = fits && exec.txn.put(rec.key, &row[..rn]);
+    }
+    for d in &exec.idx[..exec.idx_count as usize] {
+        let col = d
+            .key_columns()
+            .first()
+            .and_then(|&id| td.column(id))
+            .ok_or(ERR_CORRUPT)?;
+        // A row that predates the column is indexed at NULL, as the
+        // backfill indexes it.
+        let old = match relational::row_lookup(rec.value, col.column_id, col.ty) {
+            Some(relational::ColumnLookup::Present(v)) => v,
+            Some(relational::ColumnLookup::Absent) => Value::Null,
+            None => return Err(ERR_CORRUPT),
         };
-        if put_op(&mut exec.env, &mut p, row_key, &newrow[..rn]).is_none() {
-            return (0, 0, sql_exec::ERR_TOO_MANY_ITEMS);
-        }
-        then_count += 1;
-
-        // Index maintenance for every SET column that is indexed and
-        // whose value actually changed.
-        for i in 0..nidx {
-            let Some(si) = set_of(ix_col[i]) else {
-                continue; // this index's column is not being SET
-            };
-            let old_v = match relational::row_lookup(old_row, ix_col[i], ix_ty[i]) {
-                Some(relational::ColumnLookup::Present(v)) => v,
-                _ => Value::Null,
-            };
-            let new_v = set_val[si];
-            if old_v == new_v {
-                continue; // key unchanged — nothing to fix
+        let new = if exec.write == Write::Delete {
+            None
+        } else {
+            match set_of(col.column_id) {
+                Some(v) if v != old => Some(v),
+                _ => continue, // the entry is already right
             }
-            // Delete the old entry, add the new one.
-            let mut ov = [0u8; 256];
-            let mut nvb = [0u8; 256];
-            let (Some(on), Some(nn)) = (
-                relational::encode_index_value(&mut ov, &[ix_ty[i]], &[old_v]),
-                relational::encode_index_value(&mut nvb, &[ix_ty[i]], &[new_v]),
-            ) else {
-                return (0, 0, ERR_STORE);
-            };
-            let mut obody = [0u8; MAX_KV_KEY];
-            let mut nbody = [0u8; MAX_KV_KEY];
-            let (Some(obn), Some(nbn)) = (
-                relational::index_user_key(ix_id[i], &ov[..on], pk_body, &mut obody),
-                relational::index_user_key(ix_id[i], &nvb[..nn], pk_body, &mut nbody),
-            ) else {
-                return (0, 0, ERR_STORE);
-            };
-            let mut okey = [0u8; MAX_KV_KEY];
-            let mut nkey = [0u8; MAX_KV_KEY];
-            let (Some(okn), Some(nkn)) = (
-                kv_key(&mut okey, relational::KS_RELATIONAL_INDEX, &obody[..obn]),
-                kv_key(&mut nkey, relational::KS_RELATIONAL_INDEX, &nbody[..nbn]),
-            ) else {
-                return (0, 0, ERR_STORE);
-            };
-            if del_op(&mut exec.env, &mut p, &okey[..okn]).is_none()
-                || put_op(&mut exec.env, &mut p, &nkey[..nkn], &[]).is_none()
-            {
-                return (0, 0, sql_exec::ERR_TOO_MANY_ITEMS);
-            }
-            then_count += 2;
+        };
+        let pk = rec
+            .key
+            .get(sql_exec::KEYSPACE_PREFIX_LEN..)
+            .ok_or(ERR_CORRUPT)?;
+        let mut key = [0u8; MAX_KV_KEY];
+        let n = entry_key(d.index_id, col.ty, old, pk, &mut key)?;
+        fits = fits && exec.txn.delete(&key[..n]);
+        if let Some(v) = new {
+            let n = entry_key(d.index_id, col.ty, v, pk, &mut key)?;
+            fits = fits && exec.txn.put(&key[..n], &[]);
         }
+    }
+    Ok(fits)
+}
 
-        rows += 1;
-        at = vend;
-    }
+/// The KV key of the entry for `value` at primary key `pk`:
+/// `kv_key(KS_RELATIONAL_INDEX, index_user_key(id, ordered(value), pk))`.
+fn entry_key(
+    index_id: u32,
+    ty: LogicalType,
+    value: Value<'_>,
+    pk: &[u8],
+    out: &mut [u8; MAX_KV_KEY],
+) -> Result<usize, u8> {
+    let mut val = [0u8; relational::MAX_INDEX_VALUE_LEN];
+    let vn = relational::encode_index_value(&mut val, &[ty], &[value])
+        .ok_or(sql_exec::ERR_LITERAL_TOO_LONG)?;
+    let mut body = [0u8; MAX_KV_KEY];
+    let bn = relational::index_user_key(index_id, &val[..vn], pk, &mut body)
+        .ok_or(sql_exec::ERR_LITERAL_TOO_LONG)?;
+    kv_key(out, relational::KS_RELATIONAL_INDEX, &body[..bn]).ok_or(ERR_STORE)
+}
 
-    if then_count > u16::MAX as u64 {
-        return (0, 0, sql_exec::ERR_TOO_MANY_ITEMS);
+fn after_write_txn(exec: &mut ExecState, result: u8, body: &[u8]) {
+    match (result, body.first()) {
+        (types::KV_RESULT_TXN, Some(1)) => {
+            exec.affected += u64::from(exec.batch_rows);
+            exec.done_at = exec.batch_at;
+            if exec.write != Write::Update && exec.page_next != 0 {
+                exec.pass_again = true;
+            }
+            send_write_batch(exec);
+        }
+        // Another writer reached one of the rows first. Nothing of this
+        // transaction was written: read the page again. The rows an UPDATE
+        // already wrote are passed over, or they would be counted twice;
+        // the ones a DELETE wrote are gone.
+        (types::KV_RESULT_TXN, _) => {
+            if exec.page_retries >= MAX_PAGE_RETRIES {
+                reply_simple(exec, ERR_BUSY, TAG_EMPTY, 0);
+                return;
+            }
+            exec.page_retries += 1;
+            if exec.write == Write::Update && exec.done_at != 0 {
+                if let Some(rec) = scan_record(&exec.rows[..exec.rows_len], exec.done_at) {
+                    let n = rec.key.len().min(exec.done_key.len());
+                    exec.done_key[..n].copy_from_slice(&rec.key[..n]);
+                    exec.done_len = n as u16;
+                }
+            }
+            send_write_scan(exec);
+        }
+        // A row and its index entries in different ranges of a split
+        // table. The coordinator takes only inserts.
+        (types::KV_RESULT_CROSS_RANGE, _) => {
+            reply_simple(exec, sql_exec::ERR_UNSUPPORTED, TAG_EMPTY, 0);
+        }
+        _ => reply_simple(exec, ERR_STORE, TAG_EMPTY, 0),
     }
-    exec.env[then_at..then_at + 2].copy_from_slice(&(then_count as u16).to_le_bytes());
-    // else_count = 0.
-    if p + 2 > exec.env.len() {
-        return (0, 0, sql_exec::ERR_TOO_MANY_ITEMS);
-    }
-    exec.env[p..p + 2].copy_from_slice(&0u16.to_le_bytes());
-    p += 2;
-    (p - BODY_AT, rows, OUTCOME_OK)
 }
 
 fn after_drop_descr(exec: &mut ExecState, result: u8) {
@@ -5839,7 +5365,7 @@ pub extern "C" fn module_new(
     exec.init(sys_ptr);
 
     // inputs:  pg_in[0], mysql_in[1], kv_in[2], txn_result_in[3]
-    // outputs: pg_out[0], mysql_out[1], kv_out[2], metrics[3], txn_submit_out[4]
+    // outputs: pg_out[0], mysql_out[1], kv_out[2], txn_submit_out[4]
     exec.pg_in = in_chan;
     exec.pg_out = out_chan;
     unsafe {
@@ -5853,7 +5379,6 @@ pub extern "C" fn module_new(
         exec.txn_result_in = dev_channel_port(sys, 0, 3);
         exec.mysql_out = dev_channel_port(sys, 1, 1);
         exec.kv_out = dev_channel_port(sys, 1, 2);
-        exec.metrics_out = dev_channel_port(sys, 1, 3);
         exec.txn_submit_out = dev_channel_port(sys, 1, 4);
     }
     // Without a KV path the module can parse but never execute, and a
@@ -6023,7 +5548,14 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
             let now = dev_millis(sys);
             if now != 0 && now.saturating_sub(exec.inflight_since_ms) > WEDGE_TIMEOUT_MS {
                 exec.m_stmt_timeouts = exec.m_stmt_timeouts.wrapping_add(1);
-                reply_simple(exec, ERR_TIMEOUT, TAG_EMPTY, 0);
+                exec.unproven = false;
+                // The coordinator has the transaction, and may commit it yet.
+                let code = if exec.phase == P_TXN_COORD {
+                    sql_exec::ERR_OUTCOME_UNKNOWN
+                } else {
+                    ERR_TIMEOUT
+                };
+                reply_simple(exec, code, TAG_EMPTY, 0);
             }
         }
 
@@ -6031,7 +5563,6 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
         if exec.step_ctr.is_multiple_of(5000) {
             telemetry::emit_counters(
                 sys,
-                exec.metrics_out,
                 &[
                     exec.m_statements,
                     exec.m_rows_returned,

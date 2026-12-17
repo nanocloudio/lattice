@@ -251,3 +251,100 @@ impl<V, const N: usize> Drop for InflightTable<V, N> {
         }
     }
 }
+
+/// Fixed table of at most 256 values, each addressed by the slot it was
+/// given: what a caller stamps into a message is found again when the
+/// answer echoes it, without a search.
+///
+/// A slot's id is `[generation:u8][index:u8]`. The generation changes each
+/// time the slot is reused and is never 0, so an id is never 0, and free
+/// slots are reused oldest first, so an id comes round again only after
+/// some `255 * N` inserts: an answer that arrives long after its value was
+/// taken out finds nothing rather than a stranger.
+pub struct SlotTable<V: Copy, const N: usize> {
+    vals: [MaybeUninit<V>; N],
+    used: [bool; N],
+    gens: [u8; N],
+    /// Free slots, a ring of `N - len` from `free_head`.
+    free: [u8; N],
+    free_head: usize,
+    len: usize,
+}
+
+impl<V: Copy, const N: usize> SlotTable<V, N> {
+    const FITS: () = assert!(N > 0 && N <= 256, "a slot index is one byte");
+
+    /// Empty the table in place: a table of large values is never built on
+    /// the stack. Zeroed memory is valid before it.
+    pub fn reset(&mut self) {
+        let () = Self::FITS;
+        for (i, (used, f)) in self.used.iter_mut().zip(self.free.iter_mut()).enumerate() {
+            *used = false;
+            *f = i as u8;
+        }
+        self.free_head = 0;
+        self.len = 0;
+    }
+
+    pub fn len(&self) -> usize {
+        self.len
+    }
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    /// Insert the value `make` builds for the id it is told. `None`, and
+    /// `make` not called, when the table is full.
+    pub fn insert_with(&mut self, make: impl FnOnce(u16) -> V) -> Option<usize> {
+        if self.len >= N {
+            return None;
+        }
+        let i = *self.free.get(self.free_head)? as usize;
+        let gen = self.gens.get_mut(i)?;
+        *gen = gen.wrapping_add(1).max(1);
+        let id = u16::from_le_bytes([i as u8, *gen]);
+        self.vals.get_mut(i)?.write(make(id));
+        *self.used.get_mut(i)? = true;
+        self.free_head = (self.free_head + 1) % N;
+        self.len += 1;
+        Some(i)
+    }
+
+    /// The slot `id` names, while the value inserted under it is there.
+    pub fn find(&self, id: u16) -> Option<usize> {
+        let [i, gen] = id.to_le_bytes();
+        let i = i as usize;
+        (*self.used.get(i)? && *self.gens.get(i)? == gen).then_some(i)
+    }
+
+    pub fn get(&self, i: usize) -> Option<&V> {
+        if !*self.used.get(i)? {
+            return None;
+        }
+        // SAFETY: the slot is marked used, so `insert_with` wrote it.
+        Some(unsafe { self.vals.get(i)?.assume_init_ref() })
+    }
+
+    pub fn get_mut(&mut self, i: usize) -> Option<&mut V> {
+        if !*self.used.get(i)? {
+            return None;
+        }
+        // SAFETY: as `get`.
+        Some(unsafe { self.vals.get_mut(i)?.assume_init_mut() })
+    }
+
+    pub fn remove(&mut self, i: usize) -> Option<V> {
+        let v = *self.get(i)?;
+        *self.used.get_mut(i)? = false;
+        self.len -= 1;
+        // The ring holds `N - len` free slots: this one goes last.
+        let at = (self.free_head + (N - 1 - self.len)) % N;
+        *self.free.get_mut(at)? = i as u8;
+        Some(v)
+    }
+
+    /// Live values and their slots, in slot order.
+    pub fn iter(&self) -> impl Iterator<Item = (usize, &V)> + '_ {
+        (0..N).filter_map(move |i| Some((i, self.get(i)?)))
+    }
+}

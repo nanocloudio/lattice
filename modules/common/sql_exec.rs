@@ -104,13 +104,36 @@ pub fn prefix_successor(prefix: &[u8], out: &mut [u8]) -> Option<usize> {
 // ── Request / response envelope ───────────────────────────────────────
 
 /// Fixed head of a `MSG_SQL_REQUEST` payload:
-/// `[corr_id:u64][dialect:u8][tenant_id:u32][conn_id:u8][sql_len:u16]`.
-pub const SQL_REQUEST_HEAD: usize = 8 + 1 + 4 + 1 + 2;
+/// `[corr_id:u64][dialect:u8][tenant_id:u32][conn_id:u8][session:u32]
+///  [kind:u8][sql_len:u16]`.
+pub const SQL_REQUEST_HEAD: usize = 8 + 1 + 4 + 1 + 4 + 1 + 2;
+
+/// `kind` byte of a request: a statement to run, or notice that the
+/// session is over.
+///
+/// `conn_id` is a connection SLOT, and the next client to connect gets
+/// the slot the last one left. Whatever the executor holds for a client
+/// between statements — an open transaction, its autocommit setting —
+/// therefore belongs to `(dialect, conn_id, session)`, where `session`
+/// is the connector's count of connections accepted, and a connector
+/// sends `SESSION_END` when one goes away so that nothing is held for a
+/// client that cannot come back for it. An end carries no text and gets
+/// no answer.
+pub const KIND_STATEMENT: u8 = 0;
+pub const KIND_SESSION_END: u8 = 1;
 
 /// Fixed head of a `MSG_SQL_RESPONSE` payload:
 /// `[corr_id:u64][conn_id:u8][outcome:u8][tag:u8][affected:u64]
-///  [col_count:u16]`.
-pub const SQL_RESPONSE_HEAD: usize = 8 + 1 + 1 + 1 + 8 + 2;
+///  [col_count:u16][session_state:u8]`.
+pub const SQL_RESPONSE_HEAD: usize = 8 + 1 + 1 + 1 + 8 + 2 + 1;
+const SESSION_STATE_AT: usize = SQL_RESPONSE_HEAD - 1;
+
+/// `session_state` bits: what the statement left the session in. Both
+/// protocols report it with every answer and clients act on it, and only
+/// the executor knows it — a failed COMMIT closes a transaction, and with
+/// autocommit off an INSERT opens one.
+pub const SESSION_IN_TRANSACTION: u8 = 1;
+pub const SESSION_MANUAL_COMMIT: u8 = 2;
 
 /// `dialect` byte values: the connector whose protocol carried the text.
 pub const DIALECT_POSTGRES: u8 = 0;
@@ -196,6 +219,13 @@ pub const ERR_CORRUPT: u8 = 38;
 /// behind one lost or never-arriving KV reply — the liveness backstop.
 /// A client should retry, exactly as for `ERR_BUSY`.
 pub const ERR_TIMEOUT: u8 = 39;
+/// The transaction met another one that has not decided yet. Nothing was
+/// written; running it again is the cure, and the codes both protocols
+/// answer it with make a driver do so.
+pub const ERR_SERIALIZATION: u8 = 40;
+/// The store took the write and cannot say whether it was applied, so
+/// running it again may apply it twice.
+pub const ERR_OUTCOME_UNKNOWN: u8 = 41;
 
 /// A decoded `MSG_SQL_REQUEST`.
 pub struct SqlRequest<'a> {
@@ -203,16 +233,19 @@ pub struct SqlRequest<'a> {
     pub dialect: u8,
     pub tenant_id: u32,
     pub conn_id: u8,
+    pub session: u32,
+    pub kind: u8,
     pub sql: &'a [u8],
 }
 
-/// Encode a `MSG_SQL_REQUEST` payload.
+/// Encode a `MSG_SQL_REQUEST` payload carrying a statement.
 pub fn encode_sql_request(
     out: &mut [u8],
     corr_id: u64,
     dialect: u8,
     tenant_id: u32,
     conn_id: u8,
+    session: u32,
     sql: &[u8],
 ) -> Option<usize> {
     let need = SQL_REQUEST_HEAD + sql.len();
@@ -223,9 +256,18 @@ pub fn encode_sql_request(
     out[8] = dialect;
     out[9..13].copy_from_slice(&tenant_id.to_le_bytes());
     out[13] = conn_id;
-    out[14..16].copy_from_slice(&(sql.len() as u16).to_le_bytes());
+    out[14..18].copy_from_slice(&session.to_le_bytes());
+    out[18] = KIND_STATEMENT;
+    out[19..21].copy_from_slice(&(sql.len() as u16).to_le_bytes());
     out[SQL_REQUEST_HEAD..need].copy_from_slice(sql);
     Some(need)
+}
+
+/// Encode a `MSG_SQL_REQUEST` payload ending `session`.
+pub fn encode_session_end(out: &mut [u8], dialect: u8, conn_id: u8, session: u32) -> Option<usize> {
+    let n = encode_sql_request(out, 0, dialect, 0, conn_id, session, &[])?;
+    out[18] = KIND_SESSION_END;
+    Some(n)
 }
 
 /// Decode a `MSG_SQL_REQUEST` payload. Fails closed on a truncated
@@ -235,7 +277,7 @@ pub fn decode_sql_request(payload: &[u8]) -> Option<SqlRequest<'_>> {
     if payload.len() < SQL_REQUEST_HEAD {
         return None;
     }
-    let sql_len = u16::from_le_bytes([payload[14], payload[15]]) as usize;
+    let sql_len = u16::from_le_bytes([payload[19], payload[20]]) as usize;
     if payload.len() < SQL_REQUEST_HEAD + sql_len {
         return None;
     }
@@ -244,6 +286,8 @@ pub fn decode_sql_request(payload: &[u8]) -> Option<SqlRequest<'_>> {
         dialect: payload[8],
         tenant_id: u32::from_le_bytes(payload[9..13].try_into().ok()?),
         conn_id: payload[13],
+        session: u32::from_le_bytes(payload[14..18].try_into().ok()?),
+        kind: payload[18],
         sql: &payload[SQL_REQUEST_HEAD..SQL_REQUEST_HEAD + sql_len],
     })
 }
@@ -286,6 +330,7 @@ impl<'b> ResponseBuilder<'b> {
         buf[10] = tag;
         buf[11..19].copy_from_slice(&affected.to_le_bytes());
         buf[19..21].copy_from_slice(&(columns.len() as u16).to_le_bytes());
+        buf[SESSION_STATE_AT] = 0;
         let mut len = SQL_RESPONSE_HEAD;
         for c in columns {
             // [type:TYPE_WIRE_LEN][name_len:u8][name…]
@@ -410,6 +455,14 @@ pub struct ResponseHeader {
     pub tag: u8,
     pub affected: u64,
     pub col_count: u16,
+    pub session_state: u8,
+}
+
+/// Stamp a finished response with the state its session is left in.
+pub fn set_session_state(payload: &mut [u8], state: u8) {
+    if let Some(b) = payload.get_mut(SESSION_STATE_AT) {
+        *b = state;
+    }
 }
 
 pub fn decode_response_header(payload: &[u8]) -> Option<ResponseHeader> {
@@ -423,6 +476,7 @@ pub fn decode_response_header(payload: &[u8]) -> Option<ResponseHeader> {
         tag: payload[10],
         affected: u64::from_le_bytes(payload[11..19].try_into().ok()?),
         col_count: u16::from_le_bytes([payload[19], payload[20]]),
+        session_state: payload[SESSION_STATE_AT],
     })
 }
 
@@ -479,4 +533,80 @@ pub fn walk_response_rows<'a>(
         }
     }
     Some(row_count)
+}
+
+// ── Aggregates ────────────────────────────────────────────────────────
+
+/// A number being folded, kept in the family its column has. An integer
+/// carried through `f64` loses its low digits past 2^53.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Num {
+    Int(i128),
+    Real(f64),
+}
+
+impl Num {
+    pub fn to_f64(self) -> f64 {
+        match self {
+            // By halves: a module is linked without the library routine a
+            // whole-width conversion calls.
+            Self::Int(v) => {
+                const HIGH: f64 = 18_446_744_073_709_551_616.0; // 2^64
+                let m = v.unsigned_abs();
+                let f = (m >> 64) as u64 as f64 * HIGH + m as u64 as f64;
+                if v < 0 {
+                    -f
+                } else {
+                    f
+                }
+            }
+            Self::Real(v) => v,
+        }
+    }
+
+    fn less(self, other: Self) -> bool {
+        match (self, other) {
+            (Self::Int(a), Self::Int(b)) => a < b,
+            (a, b) => a.to_f64() < b.to_f64(),
+        }
+    }
+}
+
+/// One aggregate of one group. `sum`, `min` and `max` mean something only
+/// once `count` is non-zero.
+#[derive(Clone, Copy, Debug)]
+pub struct Acc {
+    pub count: u64,
+    pub sum: Num,
+    pub min: Num,
+    pub max: Num,
+}
+
+impl Acc {
+    pub const EMPTY: Self = Self {
+        count: 0,
+        sum: Num::Int(0),
+        min: Num::Int(0),
+        max: Num::Int(0),
+    };
+
+    /// Fold one non-NULL value in. An `i128` holds the sum of more `i64`s
+    /// than a table can have rows.
+    pub fn fold(&mut self, v: Num) {
+        if self.count == 0 {
+            (self.sum, self.min, self.max) = (v, v, v);
+        } else {
+            self.sum = match (self.sum, v) {
+                (Num::Int(a), Num::Int(b)) => Num::Int(a.saturating_add(b)),
+                (a, b) => Num::Real(a.to_f64() + b.to_f64()),
+            };
+            if v.less(self.min) {
+                self.min = v;
+            }
+            if self.max.less(v) {
+                self.max = v;
+            }
+        }
+        self.count += 1;
+    }
 }

@@ -48,6 +48,9 @@
 #[path = "relational.rs"]
 pub mod relational;
 
+#[path = "float_text.rs"]
+pub mod float_text;
+
 use relational::{
     ColumnDescriptor, LogicalType, Name, TableDescriptor, MAX_COLUMNS, MAX_KEY_COLUMNS,
     MAX_NAME_LEN, MAX_TEXT_LEN,
@@ -118,6 +121,198 @@ pub enum SqlError {
 
 // ── Lexer ─────────────────────────────────────────────────────────────
 
+/// Which connector's protocol carried the statement. It decides how the
+/// text is cut into tokens, and nothing after that: what a backslash or
+/// a double quote means differs between the two, and reading one
+/// client's escaping by the other's rules ends a literal early and turns
+/// the rest of the user's data into SQL.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Dialect {
+    Postgres,
+    MySql,
+}
+
+/// Marks a string literal in canonical text: `[STR_MARK][len:u8][bytes]`.
+/// [`canonicalize`] refuses the byte anywhere else, so a client cannot
+/// write one.
+const STR_MARK: u8 = 0;
+
+/// Rewrite a statement in place into the one form [`parse`] reads,
+/// applying the dialect's quoting rules. The length does not change;
+/// what a rewrite saves is filled with spaces.
+///
+/// - Every string literal becomes `[STR_MARK][len][bytes]` with its
+///   escapes resolved. That never needs more room than the quotes it
+///   replaces, and it lets the parser borrow a value that contains a
+///   quote.
+/// - Comments become spaces.
+///
+/// PostgreSQL: `'…'` takes a backslash literally, `E'…'` honours it, a
+/// block comment nests, and `"…"` is an identifier. MySQL: `'…'` and
+/// `"…"` are both strings and both honour backslashes, `#` starts a
+/// comment, and `--` does only when a blank follows.
+pub fn canonicalize(text: &mut [u8], dialect: Dialect) -> Result<(), SqlError> {
+    if text.len() > MAX_SQL_LEN {
+        return Err(SqlError::TooLong);
+    }
+    let mysql = dialect == Dialect::MySql;
+    let mut at = 0usize;
+    // Whether the previous byte belongs to a word, so the `E` of `E'…'`
+    // is not taken from the end of one.
+    let mut in_word = false;
+    while at < text.len() {
+        let b = text[at];
+        let next = text.get(at + 1).copied();
+        let word_before = in_word;
+        in_word = is_ident_char(b);
+        match b {
+            STR_MARK => return Err(SqlError::Syntax),
+            b'\'' => at = canonical_string(text, at, at, mysql, mysql)?,
+            b'"' if mysql => at = canonical_string(text, at, at, true, mysql)?,
+            b'e' | b'E' if !mysql && !word_before && next == Some(b'\'') => {
+                at = canonical_string(text, at, at + 1, true, mysql)?;
+                in_word = false;
+            }
+            b'"' | b'`' => {
+                let mut end = at + 1;
+                while text.get(end).is_some_and(|&c| c != b) {
+                    if text[end] == STR_MARK {
+                        return Err(SqlError::Syntax);
+                    }
+                    end += 1;
+                }
+                if end >= text.len() {
+                    return Err(SqlError::UnterminatedLiteral);
+                }
+                // A doubled quote is one quote inside the name. The name
+                // is borrowed from the text, so it cannot be written.
+                if text.get(end + 1) == Some(&b) {
+                    return Err(SqlError::Unsupported);
+                }
+                at = end + 1;
+            }
+            b'#' if mysql => at = blank_line(text, at),
+            b'-' if next == Some(b'-')
+                && (!mysql || text.get(at + 2).is_none_or(|&c| c <= b' ')) =>
+            {
+                at = blank_line(text, at);
+            }
+            b'/' if next == Some(b'*') => at = blank_block(text, at, !mysql)?,
+            _ => at += 1,
+        }
+    }
+    Ok(())
+}
+
+/// Blank a comment that runs to the end of its line.
+fn blank_line(text: &mut [u8], mut at: usize) -> usize {
+    while at < text.len() && text[at] != b'\n' {
+        text[at] = b' ';
+        at += 1;
+    }
+    at
+}
+
+/// Blank a `/* … */` comment. An unclosed one is refused: where it was
+/// meant to end is not knowable.
+fn blank_block(text: &mut [u8], start: usize, nests: bool) -> Result<usize, SqlError> {
+    let mut depth = 1usize;
+    let mut at = start + 2;
+    while depth > 0 {
+        match (text.get(at), text.get(at + 1)) {
+            (Some(b'*'), Some(b'/')) => {
+                depth -= 1;
+                at += 2;
+            }
+            (Some(b'/'), Some(b'*')) if nests => {
+                depth += 1;
+                at += 2;
+            }
+            (Some(_), Some(_)) => at += 1,
+            _ => return Err(SqlError::UnterminatedLiteral),
+        }
+    }
+    text[start..at].fill(b' ');
+    Ok(at)
+}
+
+/// Rewrite the string literal whose opening quote is at `open` so that
+/// it starts at `start`, and return the index just past it. `escapes`
+/// says whether a backslash escapes the byte after it.
+fn canonical_string(
+    text: &mut [u8],
+    start: usize,
+    open: usize,
+    escapes: bool,
+    mysql: bool,
+) -> Result<usize, SqlError> {
+    let quote = text[open];
+    let mut read = open + 1;
+    // Never ahead of `read`: two bytes of head replace one quote, so the
+    // writes trail by one until the closing quote pays for it.
+    let body = start + 2;
+    let mut len = 0usize;
+    let mut held: Option<u8> = None;
+    let put = |text: &mut [u8], held: &mut Option<u8>, len: &mut usize, b: u8| {
+        // The first body byte lands where the next unread byte may be,
+        // so each write is delayed until that byte has been read.
+        if let Some(prev) = held.replace(b) {
+            text[body + *len] = prev;
+            *len += 1;
+        }
+    };
+    loop {
+        let Some(&b) = text.get(read) else {
+            return Err(SqlError::UnterminatedLiteral);
+        };
+        read += 1;
+        if b == quote {
+            if text.get(read) != Some(&quote) {
+                break;
+            }
+            read += 1;
+            put(text, &mut held, &mut len, quote);
+        } else if b == b'\\' && escapes {
+            let Some(&c) = text.get(read) else {
+                return Err(SqlError::UnterminatedLiteral);
+            };
+            read += 1;
+            let plain = match c {
+                b'b' => 0x08,
+                b'n' => b'\n',
+                b'r' => b'\r',
+                b't' => b'\t',
+                b'0' if mysql => 0,
+                b'Z' if mysql => 0x1A,
+                // Wildcard escapes keep their backslash for a pattern
+                // match to read.
+                b'%' | b'_' if mysql => {
+                    put(text, &mut held, &mut len, b'\\');
+                    c
+                }
+                b'f' if !mysql => 0x0C,
+                // Octal, hex and Unicode escapes.
+                b'0'..=b'7' | b'x' | b'u' | b'U' if !mysql => return Err(SqlError::Unsupported),
+                _ => c,
+            };
+            put(text, &mut held, &mut len, plain);
+        } else {
+            put(text, &mut held, &mut len, b);
+        }
+    }
+    if let Some(last) = held {
+        text[body + len] = last;
+        len += 1;
+    }
+    if len > MAX_TEXT_LEN {
+        return Err(SqlError::LiteralTooLong);
+    }
+    text[start] = STR_MARK;
+    text[start + 1] = len as u8;
+    text[body + len..read].fill(b' ');
+    Ok(read)
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Tok<'a> {
     /// A bare or quoted identifier. Bare identifiers are NOT
@@ -184,50 +379,23 @@ impl<'a> Lexer<'a> {
         Self { src, at: 0 }
     }
 
-    fn skip_trivia(&mut self) {
-        loop {
-            while self.at < self.src.len() && is_space(self.src[self.at]) {
-                self.at += 1;
-            }
-            // `-- line comment`
-            if self.at + 1 < self.src.len()
-                && self.src[self.at] == b'-'
-                && self.src[self.at + 1] == b'-'
-            {
-                while self.at < self.src.len() && self.src[self.at] != b'\n' {
-                    self.at += 1;
-                }
-                continue;
-            }
-            // `/* block comment */`
-            if self.at + 1 < self.src.len()
-                && self.src[self.at] == b'/'
-                && self.src[self.at + 1] == b'*'
-            {
-                self.at += 2;
-                while self.at + 1 < self.src.len()
-                    && !(self.src[self.at] == b'*' && self.src[self.at + 1] == b'/')
-                {
-                    self.at += 1;
-                }
-                self.at = (self.at + 2).min(self.src.len());
-                continue;
-            }
-            return;
+    /// Comments are already blank: see [`canonicalize`].
+    fn skip_blanks(&mut self) {
+        while self.src.get(self.at).copied().is_some_and(is_space) {
+            self.at += 1;
         }
     }
 
     fn next(&mut self) -> Result<Option<Tok<'a>>, SqlError> {
-        self.skip_trivia();
+        self.skip_blanks();
         if self.at >= self.src.len() {
             return Ok(None);
         }
         let b = self.src[self.at];
 
-        // Quoted identifier: `"pg"` or `` `mysql` ``. Both accepted in
-        // both dialects — accepting the other's quoting costs nothing
-        // and refusing it would reject valid-looking client SQL for no
-        // benefit.
+        // Quoted identifier: `` `mysql` `` from either connector, `"pg"`
+        // from PostgreSQL only, since MySQL's double quotes are strings
+        // and no longer here.
         if b == b'"' || b == b'`' {
             let close = b;
             self.at += 1;
@@ -246,33 +414,15 @@ impl<'a> Lexer<'a> {
             return Ok(Some(Tok::Ident(s)));
         }
 
-        // String literal. `''` inside is an escaped quote, so a literal
-        // containing a quote must not terminate early — but this subset
-        // cannot represent the unescaped form in a borrowed slice, so it
-        // refuses rather than returning the wrong bytes.
-        if b == b'\'' {
-            self.at += 1;
-            let start = self.at;
-            while self.at < self.src.len() {
-                if self.src[self.at] == b'\'' {
-                    if self.at + 1 < self.src.len() && self.src[self.at + 1] == b'\'' {
-                        // Escaped quote: unrepresentable without a copy,
-                        // and returning the raw `''` would hand back a
-                        // value with a character the user did not write.
-                        return Err(SqlError::Unsupported);
-                    }
-                    break;
-                }
-                self.at += 1;
-            }
-            if self.at >= self.src.len() {
-                return Err(SqlError::UnterminatedLiteral);
-            }
-            let s = &self.src[start..self.at];
-            self.at += 1;
-            if s.len() > MAX_TEXT_LEN {
-                return Err(SqlError::LiteralTooLong);
-            }
+        // String literal, escapes already resolved.
+        if b == STR_MARK {
+            let len = *self.src.get(self.at + 1).ok_or(SqlError::Syntax)? as usize;
+            let start = self.at + 2;
+            let s = self
+                .src
+                .get(start..start + len)
+                .ok_or(SqlError::UnterminatedLiteral)?;
+            self.at = start + len;
             return Ok(Some(Tok::Str(s)));
         }
 
@@ -332,7 +482,9 @@ impl<'a> Lexer<'a> {
         }
         let text = &self.src[start..self.at];
         if is_float {
-            Ok(Some(Tok::Float(parse_f64(text).ok_or(SqlError::Syntax)?)))
+            Ok(Some(Tok::Float(
+                float_text::parse_decimal(text).ok_or(SqlError::Syntax)?,
+            )))
         } else {
             Ok(Some(Tok::Int(parse_i64(text).ok_or(SqlError::Syntax)?)))
         }
@@ -366,45 +518,6 @@ pub(crate) fn parse_i64(text: &[u8]) -> Option<i64> {
         };
     }
     Some(acc)
-}
-
-/// Parse a decimal float. Deliberately simple (no exponent form): the
-/// forms this subset accepts are the forms it can round-trip, and an
-/// exponent literal is `Unsupported` rather than mis-parsed.
-fn parse_f64(text: &[u8]) -> Option<f64> {
-    let (neg, rest) = match text.split_first() {
-        Some((b'-', r)) => (true, r),
-        _ => (false, text),
-    };
-    let mut int_part: f64 = 0.0;
-    let mut frac: f64 = 0.0;
-    let mut scale: f64 = 1.0;
-    let mut seen_dot = false;
-    let mut digits = 0usize;
-    for &c in rest {
-        if c == b'.' {
-            if seen_dot {
-                return None;
-            }
-            seen_dot = true;
-            continue;
-        }
-        if !is_digit(c) {
-            return None;
-        }
-        digits += 1;
-        if seen_dot {
-            scale *= 10.0;
-            frac = frac * 10.0 + (c - b'0') as f64;
-        } else {
-            int_part = int_part * 10.0 + (c - b'0') as f64;
-        }
-    }
-    if digits == 0 {
-        return None;
-    }
-    let v = int_part + frac / scale;
-    Some(if neg { -v } else { v })
 }
 
 // ── Token stream with one-token lookahead ─────────────────────────────
@@ -799,13 +912,14 @@ pub enum SessionStatement<'a> {
     Begin,
     Commit,
     Rollback,
-    /// `SET …` — accepted and ignored. Safe to ignore because the
-    /// variables clients set at startup (`client_encoding`,
-    /// `autocommit`, timezone display) do not change any semantics this
-    /// build implements. A `SET` that WOULD change semantics would have
-    /// to be refused instead, which is why this is a distinct variant
-    /// rather than folded into a generic no-op.
-    Set,
+    /// `SET …` — accepted and ignored, because the variables clients set
+    /// at startup (`client_encoding`, timezone display) change nothing
+    /// this build implements. The exceptions are `autocommit`, reported
+    /// here for the executor to honour, and the settings that change how
+    /// a literal is read, which [`parse_set`] refuses.
+    Set {
+        autocommit: Option<bool>,
+    },
     /// A constant-expression select (`SELECT 1`, `SELECT version()`)
     /// with an optional alias. Answered from the connector.
     SelectConstant {
@@ -1040,7 +1154,7 @@ fn parse_type(p: &mut Parser<'_>) -> Result<LogicalType, SqlError> {
 
 // ── Parse ─────────────────────────────────────────────────────────────
 
-/// Parse one statement. A trailing `;` is accepted; anything after it
+/// Parse one statement, already through [`canonicalize`]. A trailing `;` is accepted; anything after it
 /// must be blank, because a multi-statement string executed as one would
 /// silently run something the caller did not see.
 pub fn parse(sql: &[u8]) -> Result<Statement<'_>, SqlError> {
@@ -1063,7 +1177,15 @@ pub fn parse(sql: &[u8]) -> Result<Statement<'_>, SqlError> {
         return parse_drop(&mut p);
     }
     if p.eat_kw(b"insert")? {
-        return parse_insert(&mut p);
+        let or_replace = p.eat_kw(b"or")?;
+        if or_replace {
+            p.expect_kw(b"replace")?;
+        }
+        return parse_insert(&mut p, or_replace);
+    }
+    // MySQL's spelling of the same statement.
+    if p.eat_kw(b"replace")? {
+        return parse_insert(&mut p, true);
     }
     if p.eat_kw(b"select")? {
         return parse_select(&mut p);
@@ -1098,11 +1220,7 @@ pub fn parse(sql: &[u8]) -> Result<Statement<'_>, SqlError> {
         return finish(&mut p, Statement::Session(SessionStatement::Rollback));
     }
     if p.eat_kw(b"set")? {
-        // Consume the rest without interpreting it — see the
-        // `SessionStatement::Set` doc for why ignoring is safe HERE and
-        // would not be in general.
-        while p.bump()?.is_some() {}
-        return Ok(Statement::Session(SessionStatement::Set));
+        return parse_set(&mut p);
     }
     if p.eat_kw(b"show")? {
         let what = match p.peek()? {
@@ -1116,6 +1234,52 @@ pub fn parse(sql: &[u8]) -> Result<Statement<'_>, SqlError> {
         return Ok(Statement::Session(SessionStatement::Show(what)));
     }
     Err(SqlError::Unsupported)
+}
+
+/// `SET …`. Reads past whatever it does not recognise, but not past a
+/// setting that would make [`canonicalize`] wrong about this session's
+/// later statements: a client told `OK` would then escape its data by
+/// rules this build does not follow.
+fn parse_set<'a>(p: &mut Parser<'a>) -> Result<Statement<'a>, SqlError> {
+    let mut autocommit = None;
+    let mut name: &[u8] = b"";
+    while let Some(t) = p.bump()? {
+        match t {
+            Tok::Punct(b'=') => {}
+            Tok::Word(w) if eq_ident(w, b"to") => {}
+            _ if eq_ident(name, b"autocommit") => {
+                autocommit = Some(!is_off(t));
+                name = b"";
+            }
+            _ if eq_ident(name, b"standard_conforming_strings") && is_off(t) => {
+                return Err(SqlError::Unsupported);
+            }
+            Tok::Word(w) | Tok::Ident(w) | Tok::Str(w) => {
+                if contains_ident(w, b"no_backslash_escapes") || contains_ident(w, b"ansi") {
+                    return Err(SqlError::Unsupported);
+                }
+                name = w;
+            }
+            _ => {}
+        }
+    }
+    Ok(Statement::Session(SessionStatement::Set { autocommit }))
+}
+
+/// A setting value that means "off" in either dialect.
+fn is_off(t: Tok<'_>) -> bool {
+    match t {
+        Tok::Int(v) => v == 0,
+        Tok::Word(w) | Tok::Ident(w) | Tok::Str(w) => {
+            eq_ident(w, b"off") || eq_ident(w, b"false") || eq_ident(w, b"0")
+        }
+        _ => false,
+    }
+}
+
+/// True iff `needle` occurs in `hay`, ignoring ASCII case.
+fn contains_ident(hay: &[u8], needle: &[u8]) -> bool {
+    hay.windows(needle.len()).any(|w| eq_ident(w, needle))
 }
 
 /// Consume an optional trailing `;` and require the input to end.
@@ -1343,13 +1507,7 @@ fn literal<'a>(p: &mut Parser<'a>) -> Result<Literal<'a>, SqlError> {
     }
 }
 
-fn parse_insert<'a>(p: &mut Parser<'a>) -> Result<Statement<'a>, SqlError> {
-    let or_replace = if p.eat_kw(b"or")? {
-        p.expect_kw(b"replace")?;
-        true
-    } else {
-        false
-    };
+fn parse_insert<'a>(p: &mut Parser<'a>, or_replace: bool) -> Result<Statement<'a>, SqlError> {
     p.expect_kw(b"into")?;
     let table = p.table_name()?;
     let mut ins = Insert {
@@ -2185,119 +2343,112 @@ pub fn bind_projection<'t>(
     }
 }
 
-/// How a bound `SELECT` predicate can be executed.
+/// Which rows a `WHERE` can be answered from.
+///
+/// Always a superset of the rows it selects: the executor applies every
+/// predicate to every row it reads, so a plan only decides how many that
+/// is.
 pub enum Access<'a> {
-    /// Every row of the table: a scan of the `[table_id]` prefix.
+    /// Every row of the table.
     FullScan,
-    /// The predicate pins the complete primary key — a point read.
+    /// The complete primary key is pinned: one row.
     PointRead(relational::Value<'a>),
-    /// The predicate names a leading key column but not the whole key:
-    /// a bounded prefix scan.
+    /// The leading column of a composite key is pinned.
     KeyPrefix(relational::Value<'a>),
-    /// A comparison on the single-column primary key: a bounded scan of
-    /// the half of the table the operator names.
+    /// The leading key column is bounded, on one side or both.
     KeyRange {
-        op: CmpOp,
-        value: relational::Value<'a>,
-    },
-    /// The predicate names a non-key column. Executable only as a scan
-    /// with a post-filter, which the executor must apply — reported
-    /// distinctly so it cannot be mistaken for `FullScan` and have the
-    /// filter dropped.
-    FilteredScan {
-        column_id: u16,
-        ty: LogicalType,
-        op: CmpOp,
-        value: relational::Value<'a>,
+        lo: Option<KeyBound<'a>>,
+        hi: Option<KeyBound<'a>>,
     },
 }
 
-/// Decide how to execute a `SELECT`'s predicate.
-pub fn bind_access<'a>(
-    td: &TableDescriptor,
-    pred: Option<&Predicate<'a>>,
-) -> Result<Access<'a>, SqlError> {
-    let Some(pred) = pred else {
-        return Ok(Access::FullScan);
-    };
-    let col = resolve_column(td, pred.column)?;
-    // A null test is a filter over any scan, never a key bound, and its
-    // `value` is unused (so it needs no binding).
-    if matches!(pred.op, CmpOp::IsNull | CmpOp::IsNotNull) {
-        return Ok(Access::FilteredScan {
-            column_id: col.column_id,
-            ty: col.ty,
-            op: pred.op,
-            value: relational::Value::Null,
-        });
-    }
-    let value = bind_value(pred.value, col.ty, col.nullable)?;
+/// One end of a key range.
+#[derive(Clone, Copy)]
+pub struct KeyBound<'a> {
+    pub value: relational::Value<'a>,
+    pub inclusive: bool,
+}
+
+/// Choose the key range a conjunction is answered from.
+///
+/// In order: an equality on the leading primary-key column, then the
+/// tightest pair of bounds its comparisons or its `IN` list put on it,
+/// then the whole table. A predicate on any other column bounds nothing
+/// here; whether an index can serve it is the executor's to decide,
+/// which knows the indexes.
+pub fn plan_access<'a>(td: &TableDescriptor, w: &Where<'a>) -> Result<Access<'a>, SqlError> {
     let pk = td.primary_key();
-    if pk.first() == Some(&col.column_id) {
-        return match pred.op {
-            // Equality pins a point of the key.
-            CmpOp::Eq => Ok(if pk.len() == 1 {
-                Access::PointRead(value)
-            } else {
-                Access::KeyPrefix(value)
-            }),
-            // A comparison bounds a range — but only on a single-column
-            // key, where the key order IS the column order. On a
-            // composite key a range on the first column is a prefix
-            // range this cut does not build; refuse by name.
-            _ if pk.len() == 1 => Ok(Access::KeyRange { op: pred.op, value }),
-            _ => Err(SqlError::Unsupported),
-        };
+    let mut lo: Option<KeyBound<'a>> = None;
+    let mut hi: Option<KeyBound<'a>> = None;
+    let mut point = None;
+    // Every predicate is bound even once one of them has settled the
+    // range: an unknown column or a mistyped literal is an error
+    // wherever it stands.
+    for p in w.as_slice() {
+        let col = resolve_column(td, p.column)?;
+        if matches!(p.op, CmpOp::IsNull | CmpOp::IsNotNull) || p.value == Literal::Null {
+            continue;
+        }
+        let value = bind_value(p.value, col.ty, col.nullable)?;
+        if pk.first() != Some(&col.column_id) {
+            continue;
+        }
+        let bound = |inclusive| KeyBound { value, inclusive };
+        match p.op {
+            CmpOp::Eq => point = point.or(Some(value)),
+            CmpOp::Gt => tighten(&mut lo, bound(false), true),
+            CmpOp::Ge => tighten(&mut lo, bound(true), true),
+            CmpOp::Lt => tighten(&mut hi, bound(false), false),
+            CmpOp::Le => tighten(&mut hi, bound(true), false),
+            CmpOp::IsNull | CmpOp::IsNotNull => {}
+        }
     }
-    Ok(Access::FilteredScan {
-        column_id: col.column_id,
-        ty: col.ty,
-        op: pred.op,
-        value,
+    if w.in_active {
+        let col = resolve_column(td, w.in_col)?;
+        let bounds = !w.in_negate && pk.first() == Some(&col.column_id);
+        // The span from the smallest listed value to the largest.
+        let (mut least, mut most) = (None, None);
+        for lit in &w.in_vals[..w.in_count] {
+            if *lit == Literal::Null {
+                continue;
+            }
+            let value = bind_value(*lit, col.ty, col.nullable)?;
+            let bound = KeyBound {
+                value,
+                inclusive: true,
+            };
+            tighten(&mut least, bound, false);
+            tighten(&mut most, bound, true);
+        }
+        if let (true, Some(least), Some(most)) = (bounds, least, most) {
+            tighten(&mut lo, least, true);
+            tighten(&mut hi, most, false);
+        }
+    }
+    Ok(match point {
+        Some(v) if pk.len() == 1 => Access::PointRead(v),
+        Some(v) => Access::KeyPrefix(v),
+        None if lo.is_some() || hi.is_some() => Access::KeyRange { lo, hi },
+        None => Access::FullScan,
     })
 }
 
-/// Choose the scan for a conjunction. One predicate drives the access
-/// path; the executor applies EVERY predicate as a residual filter (the
-/// driving one redundantly, which is cheap and keeps the plan simple), so
-/// the answer is the full conjunction regardless of which predicate is
-/// picked here.
-///
-/// Preference order, most selective first: an equality on the primary key
-/// (a point read), then a range on the single-column key (bounded scan), a
-/// composite-key prefix equality, any single non-key predicate (a filtered
-/// scan the executor may serve from an index), and finally a full scan.
-pub fn plan_access<'a>(td: &TableDescriptor, w: &Where<'a>) -> Result<Access<'a>, SqlError> {
-    if w.count == 0 {
-        return Ok(Access::FullScan);
-    }
-    // Validate every predicate binds (unknown column / type mismatch is an
-    // error even if some other predicate could drive the scan). A null test
-    // carries no value to bind.
-    for p in w.as_slice() {
-        let col = resolve_column(td, p.column)?;
-        if !matches!(p.op, CmpOp::IsNull | CmpOp::IsNotNull) {
-            bind_value(p.value, col.ty, col.nullable)?;
-        }
-    }
-    let pk = td.primary_key();
-    let is_pk = |p: &Predicate<'_>| {
-        resolve_column(td, p.column).ok().map(|c| c.column_id) == pk.first().copied()
+/// Replace `held` by `bound` when it is the greater (`greatest`) or the
+/// lesser of the two. Values with no order between them leave it alone.
+fn tighten<'a>(held: &mut Option<KeyBound<'a>>, bound: KeyBound<'a>, greatest: bool) {
+    use core::cmp::Ordering::{Equal, Greater, Less};
+    let replace = match held {
+        None => true,
+        Some(h) => match relational::logical_cmp(bound.value, h.value) {
+            Some(Greater) => greatest,
+            Some(Less) => !greatest,
+            Some(Equal) => !bound.inclusive,
+            None => false,
+        },
     };
-    let is_range = |op: CmpOp| matches!(op, CmpOp::Lt | CmpOp::Le | CmpOp::Gt | CmpOp::Ge);
-    // 1. PK equality → point read (or composite prefix).
-    if let Some(p) = w.as_slice().iter().find(|p| is_pk(p) && p.op == CmpOp::Eq) {
-        return bind_access(td, Some(p));
+    if replace {
+        *held = Some(bound);
     }
-    // 2. PK range on a single-column key → bounded range. A null test on
-    // the key does not bound it, so it is not a driver.
-    if pk.len() == 1 {
-        if let Some(p) = w.as_slice().iter().find(|p| is_pk(p) && is_range(p.op)) {
-            return bind_access(td, Some(p));
-        }
-    }
-    // 3. Any single predicate as a filtered/prefix scan.
-    bind_access(td, Some(&w.preds[0]))
 }
 
 /// Map a front-end error to its wire code (`sql_exec::ERR_*`).

@@ -77,6 +77,13 @@ pub enum StorageError {
     /// ask continues it. Never a failure, never end-of-data, never
     /// absence.
     Again,
+    /// The device has no room for the rest of this `create`, `append` or
+    /// `write_at` (a fence never answers it: bytes accepted have their
+    /// room). Like `Again`, whatever moved is kept and the same call asked
+    /// again continues it, once there is room; unlike `Again`, room comes
+    /// from a delete or an operator, so a caller that can do without the
+    /// file abandons it rather than wait.
+    NoSpace,
     /// A durability barrier could not be guaranteed. Distinct from
     /// `IoFault` so callers can surface "your data may not survive
     /// power loss" precisely.

@@ -49,16 +49,12 @@ direction = "output"
 content_type = "OctetStream"
 buffer_size = 16384
 
-[[ports]]
-name = "metrics"
-direction = "output"
-content_type = "OctetStream"
-
 # Opt-in execution: the recommended relocation as a command frame.
 # Output index 2; unwired unless the operator opts in, so the rebalancer
 # is advice-only by default.
 [[ports]]
 name = "exec_out"
+index = 2
 direction = "output"
 content_type = "OctetStream"
 buffer_size = 16384

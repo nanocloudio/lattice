@@ -69,8 +69,8 @@ when no authority is available.
 
 ## Measuring
 
-Judge changes by the node's own telemetry: scrape `/metrics` on the
-`operations` port and decode with `lattice-scrape` (`tools/load`).
-The export carries per-module counters and step histograms, so a
+Judge changes by the node's own telemetry: collect its metrics with
+`fluxor-collect` ([running.md](running.md#metrics)) and record a window
+of them with `lattice-scrape` (`tools/load`). They carry per-module counters and step histograms, so a
 pacing change shows up as shifted step and flush distributions, not
 just end-to-end numbers.

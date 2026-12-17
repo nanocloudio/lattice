@@ -85,9 +85,9 @@ pub const KV_REQUEST_PAYLOAD_MAX: usize = 4160;
 ///   `MSG_KV_APPLIED` reply. Identity must travel with the epoch, and
 ///   this is the identity half.
 /// - `durability` — [`crate::db_context::Durability`]'s byte. A
-///   consensus-path write reports `ReplicatedVolatile`: a committed
-///   Raft entry IS replicated to a quorum, and the router does not
-///   observe the fsync proof that would justify `ReplicatedDurable`.
+///   consensus-path write reports `ReplicatedVolatile`, a committed Raft
+///   entry being on a quorum, or `ReplicatedDurable` while clustor's
+///   `leader_state` says the group's quorum syncs before it commits.
 ///   Everything else reports `Volatile`. Reads make nothing durable.
 /// - `catalog_generation` — the schema generation, counted by
 ///   the worker (see `kv_state_worker`) and relayed from
@@ -181,14 +181,15 @@ pub const KV_PENDING_LEN: usize = 9;
 
 /// Connector → executor: one statement to execute.
 /// Payload: `[corr_id:u64 LE][dialect:u8][tenant_id:u32 LE][conn_id:u8]
-///           [sql_len:u16 LE][sql…]`
+///           [session:u32 LE][kind:u8][sql_len:u16 LE][sql…]`,
+/// `kind` a statement or the end of the session.
 /// See `modules/common/sql_exec.rs` for the codec.
 pub const MSG_SQL_REQUEST: u8 = 0xC4;
 
 /// Executor → connector: the outcome, and the result set when there is
 /// one.
 /// Payload: `[corr_id:u64 LE][conn_id:u8][outcome:u8][tag:u8]
-///           [affected:u64 LE][col_count:u16 LE]`
+///           [affected:u64 LE][col_count:u16 LE][session_state:u8]`
 ///          then per column `[type:3][name_len:u8][name…]`
 ///          then `[row_count:u16 LE]` and per cell
 ///          `[len:u32 LE | 0xFFFFFFFF = NULL][value…]`
@@ -198,14 +199,14 @@ pub const MSG_SQL_REQUEST: u8 = 0xC4;
 pub const MSG_SQL_RESPONSE: u8 = 0xC5;
 
 /// Dialect → document executor: one canonical document operation.
-/// Payload: `[corr_id:u64 LE][dialect:u8][tenant_id:u32 LE][conn_id:u8]
-///           [op:u8][flags:u8]` then `{[field:u8][len:u32 LE][body]}…`.
+/// Payload: `[corr_id:u64 LE][dialect:u8][tenant_id:u32 LE]
+///           [conn_id:u32 LE][op:u8][flags:u8]` then `{[field:u8][len:u32 LE][body]}…`.
 /// See `modules/common/doc_exec.rs` for the codec.
 pub const MSG_DOC_REQUEST: u8 = 0xC9;
 
 /// Document executor → dialect: the outcome, the documents, and a
 /// continuation when the answer is partial.
-/// Payload: `[corr_id:u64 LE][conn_id:u8][outcome:u8][flags:u8]
+/// Payload: `[corr_id:u64 LE][conn_id:u32 LE][outcome:u8][flags:u8]
 ///           [revision:u64 LE]` then `{[field:u8][len:u32 LE][body]}…`.
 pub const MSG_DOC_RESPONSE: u8 = 0xF0;
 
@@ -231,7 +232,7 @@ pub const MSG_JSON_DOC_RESPONSE: u8 = 0xF3;
 /// the coordinator needs no partition map. It answers
 /// `MSG_TXN_SUBMIT_RESULT` with the outcome.
 ///
-/// Payload: `[client_corr:u64 LE][proto:u8][conn:u8][read_ts:u64 LE]
+/// Payload: `[client_corr:u64 LE][proto:u8][conn:u8]
 ///           [txn_body_len:u16 LE][txn_body…]`, where `txn_body` is a
 /// `KV_OP_TXN` body: `[cmp_count:u16][cmps…][then_count:u16][puts…]
 /// [else_count:u16][elses…]`. The initial coordinator handles the
@@ -242,15 +243,27 @@ pub const MSG_TXN_SUBMIT: u8 = 0xC6;
 /// txn_coordinator → relational_executor: the outcome of a submitted
 /// cross-range transaction. `client_corr`/`proto`/`conn` echo the submit
 /// so the executor finds the originating statement.
-/// Payload: `[client_corr:u64 LE][proto:u8][conn:u8][outcome:u8]`
-/// where outcome: 0 = committed, 1 = aborted (a comparison failed —
-/// duplicate key), 2 = error (fault; no decision reached).
+/// Payload: `[client_corr:u64 LE][proto:u8][conn:u8][outcome:u8]`,
+/// `outcome` one of the `TXN_SUBMIT_*` bytes.
 pub const MSG_TXN_SUBMIT_RESULT: u8 = 0xC7;
 
-/// Outcome bytes for `MSG_TXN_SUBMIT_RESULT`.
+/// Every write of the transaction is committed, on every range.
 pub const TXN_SUBMIT_COMMITTED: u8 = 0;
-pub const TXN_SUBMIT_ABORTED: u8 = 1;
-pub const TXN_SUBMIT_ERROR: u8 = 2;
+// The next four: none of its writes is applied, nor will be.
+/// A comparison failed: a key the transaction needs absent is there.
+pub const TXN_SUBMIT_KEY_EXISTS: u8 = 1;
+/// Another transaction, undecided, holds one of the keys. Submitting again
+/// is the cure.
+pub const TXN_SUBMIT_CONFLICT: u8 = 2;
+/// A fault, a range that could not be reached in time, or no timestamp to
+/// commit at. Submitting again may do.
+pub const TXN_SUBMIT_REFUSED: u8 = 3;
+/// A shape the coordinator does not take (more rows than participants,
+/// index entries, an operand too long). Submitting again will not do.
+pub const TXN_SUBMIT_UNSUPPORTED: u8 = 4;
+/// The coordinator lost sight of its own decision: the writes may all be
+/// applied, or none.
+pub const TXN_SUBMIT_UNKNOWN: u8 = 5;
 
 /// placement_advisor → range_supervisor: execute a split at
 /// `split_key` NOW. The advisor emits this only under an explicit
@@ -409,8 +422,9 @@ pub const LEASE_STATE_GONE: u8 = 1;
 /// message samples a local timer for a TTL decision.
 pub const MSG_LEASE_TICK: u8 = 0xD2;
 
-/// Manager → etcd anchor: a lease ended, revoked or expired. The
-/// anchor deletes the keys attached to it (`KV_OP_LEASE_REVOKE`).
+/// Manager → etcd anchor: a lease's TTL passed. The anchor deletes the
+/// keys attached to it (`KV_OP_LEASE_REVOKE`), as it does of its own accord
+/// for a lease a client revokes.
 /// Payload: `[lease_id:u64 LE][reserved:4]`
 pub const MSG_LEASE_REVOKE: u8 = 0xD3;
 
@@ -517,8 +531,8 @@ pub const MSG_TTL_CLOCK_RESUME: u8 = 0xD6;
 // → `gateway.client_requests`), each write KV_COMMAND is re-emitted as
 // a `MSG_CLIENT_REQUEST` envelope. the gateway codec parses the wrapper,
 // stamps a correlation_id, and forwards `MSG_CLIENT_PROPOSAL` into
-// the Raft ingestion pipeline. consensus → lattice_apply_bridge
-// then drives the deterministic worker on the committed copy.
+// the Raft ingestion pipeline. The state worker then applies the
+// committed copy from consensus.
 //
 // Payload: `[conn_id:u8][kv_command_payload…]` where the body is the
 // raw MSG_KV_COMMAND payload (15-byte head + op body, no 3-byte
@@ -526,7 +540,7 @@ pub const MSG_TTL_CLOCK_RESUME: u8 = 0xD6;
 pub const MSG_CLIENT_PROPOSAL: u8 = 0x10;
 
 // MVCC timestamp-lease opcodes and grant-frame width, shared by the
-// timestamp allocator, the apply bridge, and the state worker. Mirror the
+// timestamp allocator and the state worker. Mirror the
 // canonical protocol definitions in `mvcc.rs` (mounted by the allocator);
 // modules that do not mount `mvcc.rs` reference these rather than inlining
 // the byte. The grant frame is `[corr_id:u64][TimestampLease:40]`.
@@ -578,6 +592,8 @@ pub const CLIENT_REJECT_TOO_LARGE: u8 = 0x06;
 /// appended it: it may yet commit, or never (clustor never re-proposes
 /// it). The one refusal that is not "not appended".
 pub const CLIENT_REJECT_OUTCOME_UNKNOWN: u8 = 0x07;
+/// The leader's disk is full: not appended.
+pub const CLIENT_REJECT_NO_SPACE: u8 = 0x08;
 pub const CLIENT_REJECT_BODY_LEN: usize = 10;
 
 /// The largest proposal body the replicated path carries: one clustor
@@ -609,8 +625,8 @@ pub const CONSENSUS_PROPOSAL_BODY_MAX: usize = 2040;
 /// and `segment_bytes`.
 ///
 /// Prefixing the body with a constant that is neither marker makes the
-/// collision structurally impossible. `lattice_apply_bridge` strips this
-/// byte before re-emitting `MSG_KV_COMMAND` to the worker.
+/// collision structurally impossible. The state worker strips this
+/// byte before it applies the command.
 ///
 /// An explicit type field in the log entry, rather than a sniffed
 /// prefix, would remove the hazard at its source; that is a clustor WAL
@@ -618,22 +634,76 @@ pub const CONSENSUS_PROPOSAL_BODY_MAX: usize = 2040;
 /// format clustor has.
 pub const LATTICE_ENTRY_TAG: u8 = 0x4C; // 'L'
 
-/// Leading byte of a lattice-replicated **record** entry body — the
+/// Leading bytes of a lattice-replicated **record** entry body — the
 /// second entry kind next to [`LATTICE_ENTRY_TAG`], for replicated
 /// control records that are NOT KV commands and must not reach the
 /// state machine (timestamp-allocator leases, GC floor records).
 ///
 /// Body layout after the tag: `[record_msg_type:u8][record bytes…]`.
-/// `lattice_apply_bridge` demuxes on this tag and re-emits the record
-/// on its `records_out` port as an ordinary `[record_msg_type]`
-/// envelope, in commit order, exactly once per committed entry — which
-/// is what lets `timestamp_allocator.committed_state` (and later the
-/// GC floor loop) be fed from the same committed log as everything
-/// else, replay included, with no second durability channel.
+/// The state worker demuxes on this tag and sends the record on its
+/// `records_out` port as an ordinary `[record_msg_type]` envelope, in
+/// commit order — which is what lets `timestamp_allocator.committed_state`
+/// (and the GC floor loop) be fed from the same committed log as
+/// everything else, with no second durability channel. The log can be
+/// trimmed below the worker's position, so after a restart or an installed
+/// image the worker sends the newest allocator record again before any
+/// later one; a reader must take a record it already holds as no change.
 ///
-/// Same constraint as [`LATTICE_ENTRY_TAG`]: the value must be neither
-/// of clustor's sniffed markers (`0xAD`, `0xCC`).
-pub const LATTICE_RECORD_TAG: u8 = 0x52; // 'R'
+/// Two bytes, because a log also carries clustor's own records and every
+/// reader sniffs an entry's kind from its first bytes: `R` alone begins
+/// clustor's `RE`, `RG` and `RS`. Neither lattice tag may begin, or be
+/// begun by, a tag in clustor's `registry.rs::ENTRY_TAGS`; held by
+/// `tests/contract_clustor_limits.rs`.
+pub const LATTICE_RECORD_TAG: [u8; 2] = *b"RL";
+
+/// What a log entry's body is to lattice.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Entry<'a> {
+    /// A [`MSG_KV_COMMAND`] payload for the state machine.
+    Command(&'a [u8]),
+    /// A control record: its message type, then its bytes.
+    Record(u8, &'a [u8]),
+    /// Not lattice's (a clustor entry, or no entry of ours): it advances
+    /// the log position and means nothing else.
+    Foreign,
+}
+
+/// Classify a log entry's body by its tag, and strip the tag.
+pub fn strip_entry(body: &[u8]) -> Entry<'_> {
+    if let Some(command) = body.strip_prefix(&[LATTICE_ENTRY_TAG]) {
+        return Entry::Command(command);
+    }
+    match body.strip_prefix(&LATTICE_RECORD_TAG) {
+        Some([record_type, record @ ..]) => Entry::Record(*record_type, record),
+        _ => Entry::Foreign,
+    }
+}
+
+/// Bytes in front of the record in a [`write_record_proposal`] frame:
+/// envelope, conn id, tag, record type.
+pub const RECORD_PROPOSAL_HDR: usize = ENVELOPE_HDR + 2 + LATTICE_RECORD_TAG.len() + 1;
+
+/// Build the whole [`MSG_CLIENT_PROPOSAL`] frame that proposes a control
+/// record, `[conn_id:u16 = 0][LATTICE_RECORD_TAG][record_type][record…]`,
+/// into `out`: its length, `None` when `out` is short. Conn id 0 names no
+/// client: a record's proposer learns its fate from the committed log.
+pub fn write_record_proposal(out: &mut [u8], record_type: u8, record: &[u8]) -> Option<usize> {
+    let total = RECORD_PROPOSAL_HDR + record.len();
+    let out = out.get_mut(..total)?;
+    if !write_envelope_hdr(out, MSG_CLIENT_PROPOSAL, total - ENVELOPE_HDR) {
+        return None;
+    }
+    let [_, _, _, c0, c1, t0, t1, ty, rest @ ..] = out else {
+        return None;
+    };
+    [*c0, *c1] = [0, 0];
+    [*t0, *t1] = LATTICE_RECORD_TAG;
+    *ty = record_type;
+    for (d, b) in rest.iter_mut().zip(record) {
+        *d = *b;
+    }
+    Some(total)
+}
 
 // ── Linearizable-read fence (ReadIndex) ──────────────────────────────
 //
@@ -734,7 +804,7 @@ pub const MSG_RETENTION_CLAIM: u8 = 0xEC;
 /// the timestamp allocator's `AwaitingCommit` (see `mvcc.rs`).
 pub const MSG_GC_FLOOR_PROPOSE: u8 = 0xEA;
 
-/// consensus (via `lattice_apply_bridge`) → kv_state_worker and
+/// consensus → kv_state_worker, and from it to
 /// compaction_coordinator: a COMMITTED GC floor.
 ///
 /// Payload is byte-identical to `MSG_GC_FLOOR_PROPOSE` by design: the
@@ -850,30 +920,13 @@ pub const XFER_CHUNK_BODY: usize = 2048;
 /// `MSG_APP_SNAPSHOT_CHUNK` fixed header size; body follows.
 pub const APP_SNAPSHOT_HDR: usize = 28;
 
-/// lattice_apply_bridge → kv_state_worker: "every command written to
-/// this channel before this point is applied at (term, index)".
-/// Payload: `[term:u64 LE][index:u64 LE]`.
+/// kv_state_worker → kv_request_router: "every command committed at or
+/// below (term, index) is applied here". Payload:
+/// `[term:u64 LE][index:u64 LE]`.
 ///
-/// Rides `kv_out` — the SAME channel as `MSG_KV_COMMAND` — precisely
-/// so channel ordering does the synchronisation: the worker cannot
-/// observe a position before the commands it covers. A side channel
-/// would race and yield a label that doesn't match the state.
-///
-/// Emitted once per drained batch rather than per entry: the position
-/// only has to be exact at the moments a snapshot could be taken, and
-/// batch boundaries are such moments. That keeps the hot apply path
-/// at one extra message per tick instead of one per commit.
+/// Rides the reply channel, so a reader cannot see a position before the
+/// replies of the commands it covers.
 pub const MSG_APP_APPLIED_POS: u8 = 0xE5;
-
-// ── Adapter metrics fan-in ─────────────────────────────────────────────
-
-/// Module → adapter_metrics: typed observability event.
-/// Payload: `[event_kind:u8][tenant_id:u32 LE][value:u64 LE]`
-pub const MSG_ADAPTER_EVENT: u8 = 0xE8;
-
-/// Adapter_metrics → telemetry / http_surface: rollup blob.
-/// Payload: opaque telemetry encoding (see fluxor `monitor` contract).
-pub const MSG_ADAPTER_ROLLUP: u8 = 0xE9;
 
 // ── KV envelope head codecs ────────────────────────────────────────────
 //
@@ -959,11 +1012,17 @@ pub struct KvAppliedHead {
     pub conn_id: u8,
     pub result: u8,
     pub revision: u64,
-    /// The range's commit-timestamp frontier: the
-    /// highest MVCC commit timestamp this worker has bound to any
-    /// applied write. Everything at or below it is applied; with
-    /// in-band lease assignment the value is monotone in apply order.
-    /// `0` = no timestamp authority established yet.
+    /// The range's closed timestamp as of `revision`: every version it
+    /// has or will ever have with a commit timestamp at or below this is
+    /// at or below that revision. Held under the lowest timestamp an
+    /// unresolved transaction may still commit at. `0` = nothing can be
+    /// said (no timestamp authority yet, or an answer about an older
+    /// revision). A `KV_OP_SCAN_VERSIONS` that names its own upper bound is
+    /// told what is closed at the present revision instead: the versions
+    /// past its bound, some at or below this, are the reader's to ask for.
+    /// So a window read over several answers is complete through the
+    /// frontier of the one that opened it, once all of it is read, and
+    /// never through a later page's.
     pub commit_frontier: u64,
     pub body_len: u16,
 }
@@ -1054,7 +1113,7 @@ pub struct FenceTail {
     pub source_id: u32,
     pub durability: u8,
     pub catalog_generation: u64,
-    /// The answering range's commit-timestamp frontier,
+    /// The answering range's closed timestamp,
     /// copied from [`KvAppliedHead::commit_frontier`]. Feed consumers
     /// read the resolved frontier from here on every response.
     pub commit_frontier: u64,

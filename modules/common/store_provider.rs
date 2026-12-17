@@ -105,9 +105,10 @@ use super::types::{
     KV_OP_CAS, KV_OP_DELETE, KV_OP_ORIGIN_CHUNK, KV_OP_ORIGIN_IMPORT, KV_OP_ORIGIN_REGISTER,
     KV_OP_ORIGIN_WRITE, KV_OP_PUT, KV_OP_PUT_MANIFEST, KV_OP_RANGE_META, KV_OP_SCAN_VERSIONS,
     KV_OP_TXN, KV_RESULT_CAS_FAILED, KV_RESULT_COMPACTED, KV_RESULT_INTEGER, KV_RESULT_INTERNAL,
-    KV_RESULT_KVS, KV_RESULT_MISSING_CHUNK, KV_RESULT_OK, KV_RESULT_PAUSED, KV_RESULT_TOO_LARGE,
-    KV_RESULT_TXN, KV_RESULT_VERSIONS, RANGE_META_FLAG_MANIFESTS, RECORD_FLAG_MANIFEST,
-    TXN_CMP_MOD_EQUAL, VERSIONS_FLAG_MANIFESTS, VERSIONS_FLAG_META, VERSION_KIND_DELETE,
+    KV_RESULT_KVS, KV_RESULT_MISSING_CHUNK, KV_RESULT_OK, KV_RESULT_PAUSED, KV_RESULT_QUOTA,
+    KV_RESULT_TOO_LARGE, KV_RESULT_TXN, KV_RESULT_VERSIONS, RANGE_META_FLAG_MANIFESTS,
+    RECORD_FLAG_MANIFEST, TXN_CMP_MOD_EQUAL, VERSIONS_FLAG_MANIFESTS, VERSIONS_FLAG_META,
+    VERSION_KIND_DELETE,
 };
 use super::watch_cursor::{self, Resume, WatchCursor};
 
@@ -146,8 +147,8 @@ pub const OBJ_CAPS_SERVED: u32 = crate::abi::contracts::storage::object::caps::W
 // The answers this provider gives, by their registry names. `IN_PROGRESS` is a
 // write taken and not yet decided: ask again with the same request.
 use crate::abi::kernel_abi::answer::{
-    BAD_HANDLE, EXISTS, FAILED, INVALID, IN_PROGRESS, NOT_FOUND, NO_MEMORY, OVERFLOW, RETRY,
-    UNKNOWN_OP,
+    BAD_HANDLE, EXISTS, FAILED, INVALID, IN_PROGRESS, NOT_FOUND, NO_MEMORY, NO_SPACE, OVERFLOW,
+    RETRY, UNKNOWN_OP,
 };
 
 pub const PRE_ANY: u8 = 0;
@@ -1476,7 +1477,7 @@ fn upload<B: Backend>(b: &mut B, bufs: &mut Bufs<'_>, value: &[u8]) -> Result<Ma
             // was lost). The chunks already sent are stored, so the same
             // value uploaded again resends them as no-ops.
             if r != KV_RESULT_OK {
-                return Err(if b.busy() { IN_PROGRESS } else { FAILED });
+                return Err(not_applied(b, r));
             }
         }
         if fed == value.len() {
@@ -1542,6 +1543,19 @@ fn txn(
     Some(p)
 }
 
+/// The answer to a write the store did not apply: `IN_PROGRESS` from one
+/// making room, which takes it when asked again; `NO_SPACE` from one with
+/// none to make (its device, or its table, is full).
+fn not_applied<B: Backend>(b: &B, result: u8) -> i32 {
+    if b.busy() {
+        IN_PROGRESS
+    } else if result == KV_RESULT_QUOTA {
+        NO_SPACE
+    } else {
+        FAILED
+    }
+}
+
 /// Run a write: `Ok(true)` when its comparison held and it applied,
 /// `Ok(false)` when the key had moved.
 fn commit<B: Backend>(b: &mut B, bufs: &mut Bufs<'_>, len: usize, put: bool) -> Result<bool, i32> {
@@ -1550,8 +1564,7 @@ fn commit<B: Backend>(b: &mut B, bufs: &mut Bufs<'_>, len: usize, put: bool) -> 
         return Err(RESTAGE);
     }
     if r != KV_RESULT_TXN {
-        // Not applied: a store making room takes it when asked again.
-        return Err(if b.busy() { IN_PROGRESS } else { FAILED });
+        return Err(not_applied(b, r));
     }
     // `[succeeded u8][op_count u16]`, then each op's `[result][len u16]
     // [answer]`: a write is one op, and it must have done what it said.
@@ -3922,6 +3935,7 @@ fn replicated_write<B: Backend>(pv: &mut Provider, b: &mut B, w: &WriteArgs<'_>)
             (false, KV_RESULT_TXN) if x.put && x.pre == PRE_ABSENT => EXISTS,
             // It moved under a compare-and-swap: read again and retry.
             (false, KV_RESULT_TXN) => RETRY,
+            (false, KV_RESULT_QUOTA) => NO_SPACE,
             (false, _) => FAILED,
         }
     };

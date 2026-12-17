@@ -59,7 +59,6 @@ struct DemuxState {
     /// `tagged_in`'s envelope reading (`common/envelope.rs`).
     tagged_inbox: Inbox,
     outs: [i32; MAX_LOCAL_PARTITIONS],
-    metrics_out: i32,
     n_partitions: u8,
     step_ctr: u64,
     m_routed: u64,
@@ -73,7 +72,6 @@ impl DemuxState {
         self.tagged_in = -1;
         self.tagged_inbox = Inbox::new();
         self.outs = [-1; MAX_LOCAL_PARTITIONS];
-        self.metrics_out = -1;
         self.n_partitions = 2;
         self.step_ctr = 0;
         self.m_routed = 0;
@@ -118,7 +116,6 @@ pub extern "C" fn module_new(
             s.outs[i] = dev_channel_port(sys, 1, i as u8);
         }
         // metrics is the output AFTER the 8 partition egresses.
-        s.metrics_out = dev_channel_port(sys, 1, MAX_LOCAL_PARTITIONS as u8);
     }
     if s.n_partitions == 0 || s.n_partitions as usize > MAX_LOCAL_PARTITIONS {
         return -1;
@@ -179,7 +176,7 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
     s.step_ctr = s.step_ctr.wrapping_add(1);
     if s.step_ctr.is_multiple_of(5000) {
         unsafe {
-            telemetry::emit_counters(&*sys_ptr, s.metrics_out, &[s.m_routed, s.m_dropped]);
+            telemetry::emit_counters(&*sys_ptr, &[s.m_routed, s.m_dropped]);
         }
     }
     StepReturn::Continue

@@ -48,10 +48,14 @@ pub mod envelope;
 use envelope::{read_envelope, Inbox, ENVELOPE_HDR};
 
 use cdc_feed::exchange::RECORD_MAX;
-use cdc_feed::wire::{FenceTail, MSG_KV_RESPONSE};
-use cdc_feed::{FeedCore, FeedIo, KEY_MAX, SCRATCH};
+use cdc_feed::{types, wire};
+use cdc_feed::{FeedCore, FeedIo, KEY_MAX};
 
 const EMIT_EVERY: u64 = 2000;
+
+/// The largest answer read: a worker's whole answer body behind its head,
+/// with the fence tail.
+const ANSWER_BUF: usize = 12288;
 
 #[repr(C)]
 struct PumpState {
@@ -61,7 +65,6 @@ struct PumpState {
     kv_out: i32,
     request_out: i32,
     retention_out: i32,
-    metrics_out: i32,
     /// `kv_in`'s envelope reading (`common/envelope.rs`).
     kv_inbox: Inbox,
     step_ctr: u64,
@@ -80,20 +83,21 @@ struct ShellIo<'a> {
 }
 
 impl ShellIo<'_> {
-    fn write_chan(&mut self, chan: i32, frame: &mut [u8]) -> bool {
+    fn write_chan(&mut self, chan: i32, frame: &[u8]) -> bool {
         if chan < 0 {
             return false;
         }
-        // SAFETY: `frame` is a live, exclusively borrowed buffer of
-        // exactly `frame.len()` bytes; the kernel write only reads it.
+        // SAFETY: `frame` is a live buffer of exactly `frame.len()` bytes;
+        // the kernel takes a mutable pointer and only reads through it.
         unsafe {
-            (self.sys.channel_write)(chan, frame.as_mut_ptr(), frame.len()) == frame.len() as i32
+            (self.sys.channel_write)(chan, frame.as_ptr().cast_mut(), frame.len())
+                == frame.len() as i32
         }
     }
 }
 
 impl FeedIo for ShellIo<'_> {
-    fn send_kv(&mut self, frame: &mut [u8]) -> bool {
+    fn send_kv(&mut self, frame: &[u8]) -> bool {
         self.write_chan(self.kv_out, frame)
     }
 
@@ -189,8 +193,9 @@ fluxor_rt::define_params! {
     11, claim_interval_ms, u32, 1000
         => |s, d, len| { s.core.claim_interval_ms = p_u32(d, len, 0, 1000); };
 
-    // Retention budget, as claim-expiry age. GC-side lapse needs no
-    // pump cooperation: an expired claim simply stops protecting.
+    // How far ahead each retention claim's expiry is set. An expired claim
+    // is stale, not released: the collector keeps the last floor it named
+    // and stops advancing until the pump claims again.
     12, retention_budget_ms, u32, 60000
         => |s, d, len| { s.core.retention_budget_ms = p_u32(d, len, 0, 60000); };
 
@@ -238,7 +243,6 @@ pub extern "C" fn module_new(
         s.response_in = dev_channel_port(sys, 0, 1);
         s.request_out = dev_channel_port(sys, 1, 1);
         s.retention_out = dev_channel_port(sys, 1, 2);
-        s.metrics_out = dev_channel_port(sys, 1, 3);
         parse_tlv(s, params, params_len);
         // Refuses a system-prefix keyrange (self-amplifying loop) and
         // clamps page_limit.
@@ -289,31 +293,11 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
 
     // 2. Drain the KV response (one outstanding at a time).
     {
-        let mut buf = [0u8; ENVELOPE_HDR + SCRATCH];
-        if let Some((mt, len)) = unsafe { read_envelope(&mut s.kv_inbox, sys, s.kv_in, &mut buf) } {
-            if mt == MSG_KV_RESPONSE && len >= 20 {
-                let corr = u64::from_le_bytes(buf[0..8].try_into().unwrap_or([0; 8]));
-                let result = buf[9];
-                let revision = u64::from_le_bytes(buf[10..18].try_into().unwrap_or([0; 8]));
-                let blen = u16::from_le_bytes([buf[18], buf[19]]) as usize;
-                if corr == s.core.kv_corr && len >= 20 + blen {
-                    // Fence tail: the commit frontier rides every
-                    // response.
-                    let tail_at = 20 + blen;
-                    let frontier = buf[..len]
-                        .get(tail_at..tail_at + FenceTail::LEN)
-                        .and_then(FenceTail::decode)
-                        .map_or(0, |t| t.commit_frontier);
-                    s.core.on_kv_response(
-                        &mut io,
-                        now,
-                        result,
-                        revision,
-                        frontier,
-                        &buf[20..20 + blen],
-                    );
-                }
-            }
+        let mut buf = [0u8; ENVELOPE_HDR + ANSWER_BUF];
+        if let Some((wire::MSG_KV_RESPONSE, len)) =
+            unsafe { read_envelope(&mut s.kv_inbox, sys, s.kv_in, &mut buf) }
+        {
+            s.core.on_kv_response(&mut io, now, &buf[..len]);
         }
     }
 
@@ -330,7 +314,6 @@ fn emit_metrics(s: &mut PumpState, sys: &SyscallTable) {
         unsafe {
             telemetry::emit_counters(
                 sys,
-                s.metrics_out,
                 &[
                     s.core.m_published,
                     s.core.m_acked,

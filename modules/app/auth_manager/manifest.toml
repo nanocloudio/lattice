@@ -47,14 +47,6 @@ direction = "output"
 content_type = "OctetStream"
 buffer_size = 16384
 
-# Module-scope telemetry. Output index 3 (auth_decision,
-# decision_request, audit, metrics). Wired to the observe collector; a
-# no-op emit when left unwired.
-[[ports]]
-name = "metrics"
-direction = "output"
-content_type = "OctetStream"
-
 # ── Observability ─────────────────────────────────────────────────────
 # Module-scope counters emitted on `metrics` at a coarse step cadence.
 # Declaration order IS the id contract (id N = the Nth name).

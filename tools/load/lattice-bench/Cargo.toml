@@ -3,7 +3,7 @@ name = "lattice-bench"
 version = "0.1.0"
 edition = "2021"
 publish = false
-description = "Off-DUT benchmark harness for lattice: open-loop per-protocol load generator (lattice-loadgen) + binary /metrics scrape→JSON (lattice-scrape). Std-only, no external deps; mirrors clustor-bench."
+description = "Off-DUT benchmark harness for lattice: open-loop per-protocol load generator (lattice-loadgen) + fluxor-collect metrics scrape→JSON (lattice-scrape). Std-only, no external deps; mirrors clustor-bench."
 
 # std-only by design: this is the driver-host tool (192.168.1.10), it never runs
 # on fluxor. Dependency-free so it builds on an offline Pi. Networking is raw

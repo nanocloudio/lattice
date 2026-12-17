@@ -1,23 +1,29 @@
-//! `lattice-scrape` — bracketed `/metrics` scrape → JSON baseline record.
+//! `lattice-scrape`: two scrapes of a node's metrics, a window apart, as one
+//! JSON record.
 //!
-//! Scrapes the binary `/metrics` export (Clustor telemetry format, fed by
-//! lattice's adapter_metrics → operations fan-in) at window start and end,
-//! computes counter deltas + final gauges, and writes a JSON record with
-//! provenance: git SHA, config hash, target, run id, workload. Dependency-free
-//! so it is reproducible and cross-project comparable. Ported from
-//! clustor-bench/src/bin/scrape.rs.
+//! A node puts its metrics on the Fluxor telemetry ring; `fluxor-collect`
+//! receives them and serves Prometheus text. This reads that text at both ends
+//! of the window and writes each counter's rise and each gauge's last value,
+//! with the provenance that makes two records comparable: git SHA, config
+//! hash, target, run id and workload.
 //!
-//! Usage:
-//!   lattice-scrape --host 192.168.1.9:19090 --window 12 \
-//!       --config configs/bare-metal-pi5.yaml --target pi5 \
-//!       --label l1-redis --workload "offered=2000,op=set,val=64" \
-//!       --out perf/results/l1-redis-$(date +%Y%m%d).json
+//! ```text
+//! fluxor id-table configs/bare-metal-pi5.yaml -o idtable.json
+//! fluxor-collect --id-table idtable.json --prometheus 0.0.0.0:9464 &
+//! lattice-scrape --host 127.0.0.1:9464 --window 12 \
+//!     --config configs/bare-metal-pi5.yaml --target pi5 \
+//!     --label l1-redis --workload "offered=2000,op=set,val=64" \
+//!     --out perf/results/l1-redis-$(date +%Y%m%d).json
+//! ```
 //!
-//! `--out -` writes JSON to stdout.
+//! `--out -` writes JSON to stdout. A failed scrape fails the run: a record
+//! whose start is missing would report totals as rises.
 
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use lattice_bench::{fnv1a64, http_get, json_str, parse_export, JsonObj, Snapshot, KIND_COUNTER};
+use lattice_bench::{
+    fnv1a64, http_get, is_cumulative, json_str, parse_exposition, JsonObj, Snapshot,
+};
 
 struct Args {
     host: String,
@@ -93,17 +99,14 @@ fn now_unix() -> u64 {
 }
 
 fn scrape(host: &str, path: &str) -> Snapshot {
-    match http_get(host, path, Duration::from_secs(5)) {
-        Ok(body) => match parse_export(&body) {
-            Ok(samples) => Snapshot::from_samples(&samples),
-            Err(e) => {
-                eprintln!("[scrape] parse error: {e}");
-                Snapshot::default()
-            }
-        },
+    let scraped = http_get(host, path, Duration::from_secs(5))
+        .and_then(|body| String::from_utf8(body).map_err(|e| e.to_string()))
+        .and_then(|text| parse_exposition(&text));
+    match scraped {
+        Ok(samples) => Snapshot::from_samples(&samples),
         Err(e) => {
-            eprintln!("[scrape] http error: {e}");
-            Snapshot::default()
+            eprintln!("[scrape] {host}{path}: {e}");
+            std::process::exit(1);
         }
     }
 }
@@ -123,38 +126,34 @@ fn main() {
     std::thread::sleep(Duration::from_secs(a.window_secs));
     let end = scrape(&a.host, &a.path);
     eprintln!(
-        "[scrape] end window: {} start-records, {} end-records",
-        start.by_key.len(),
-        end.by_key.len()
+        "[scrape] end window: {} start-series, {} end-series",
+        start.by_series.len(),
+        end.by_series.len()
     );
 
-    let mut metric_objs: Vec<String> = Vec::new();
-    let mut keys: Vec<_> = end.by_key.keys().copied().collect();
-    keys.sort_unstable();
-    for k in keys {
-        let s = end.by_key[&k];
-        let (mid, pid, met) = k;
-        let delta = if s.kind == KIND_COUNTER {
-            end.counter_delta(&start, k)
-        } else {
-            s.value
-        };
-        metric_objs.push(
+    let metric_objs: Vec<String> = end
+        .by_series
+        .iter()
+        .map(|(series, &value)| {
+            let cumulative = is_cumulative(series);
+            let over_window = if cumulative {
+                end.counter_delta(&start, series)
+            } else {
+                value
+            };
             JsonObj::new()
-                .num("module_id", mid)
-                .num("partition_id", pid)
-                .num("metric_id", met)
-                .num("kind", s.kind)
-                .num("start", start.get(k).unwrap_or(0))
-                .num("end", s.value)
-                .num("delta_or_value", delta)
-                .render(),
-        );
-    }
+                .str("series", series)
+                .str("kind", if cumulative { "counter" } else { "gauge" })
+                .num("start", start.get(series).unwrap_or(0.0))
+                .num("end", value)
+                .num("delta_or_value", over_window)
+                .render()
+        })
+        .collect();
     let metrics_arr = format!("[{}]", metric_objs.join(","));
 
     let record = JsonObj::new()
-        .str("schema", "lattice-bench/1")
+        .str("schema", "lattice-bench")
         .str("label", &a.label)
         .str("target", &a.target)
         .str("host", &a.host)
@@ -164,8 +163,8 @@ fn main() {
         .num("run_id_unix", now_unix())
         .num("window_secs", a.window_secs)
         .str("workload", &a.workload)
-        .num("start_record_count", start.by_key.len())
-        .num("end_record_count", end.by_key.len())
+        .num("start_series_count", start.by_series.len())
+        .num("end_series_count", end.by_series.len())
         .raw("metrics", metrics_arr)
         .render();
 

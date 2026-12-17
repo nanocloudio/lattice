@@ -48,7 +48,7 @@
 //! | TOO_LARGE | — | a body over 4096 bytes, or a command whose RESP form exceeds 8192 bytes |
 //! | UNAVAILABLE | — | a reply over 8192 bytes |
 //! | BUSY | — | four requests already held, or draining |
-//! | TIMEOUT | — | no answer from the store within 15 s (the command's effect is unknown) |
+//! | TIMEOUT | — | no answer from the store within 15 s (the command's effect is unknown); an `EXISTS` of several keys and a `KEYS` ask in turn, 15 s for each |
 //!
 //! `PING`, `ECHO` and `COMMAND` are answered by the front, as the connector
 //! answers them. A command whose meaning is a connection's state (`AUTH`,
@@ -92,7 +92,7 @@ use kv_front_core::types::{
     KV_RESULT_INTERNAL, KV_RESULT_TOO_LARGE, PROTO_REDIS, REQ_SERIALIZABLE,
 };
 use kv_front_core::{
-    Answer, Plan, COMMAND_MAX, OP_BODY_MAX, REPLY_MAX, REPLY_RENDER_MAX, RESP_COMMAND_MAX,
+    Answer, Command, Next, Plan, COMMAND_MAX, OP_BODY_MAX, REPLY_MAX, REPLY_RENDER_MAX,
 };
 
 #[path = "../../common/query_exchange.rs"]
@@ -105,7 +105,7 @@ const SLOTS: usize = 4;
 /// A request target is refused unless empty; this bounds what is read.
 const TARGET_MAX: usize = 64;
 const QUEUE: usize = 8;
-/// The store's answer deadline for one command, its chunks included.
+/// The store's answer deadline for one operation, its chunks included.
 const REPLY_TIMEOUT_MS: u64 = 15_000;
 /// The request as it goes out (reads marked, large values rewritten), and
 /// each exchange of a large value's layer (a chunk, a fetch).
@@ -150,9 +150,8 @@ struct FrontState {
     desk: QueryDesk<SLOTS, TARGET_MAX, COMMAND_MAX, QUEUE>,
     outbox: ExchangeOutbox,
     session: Session,
-    /// The command's RESP form.
-    resp: [u8; RESP_COMMAND_MAX],
-    /// The typed operation body, held while the command is performed.
+    command: Command,
+    /// The typed operation body, held while the operation is performed.
     body: [u8; OP_BODY_MAX],
     work: [u8; WORK_MAX],
     send: [u8; WORK_MAX],
@@ -297,17 +296,32 @@ fn answer_reply(s: &mut FrontState, len: usize) {
     s.completed = s.completed.wrapping_add(1);
 }
 
-/// Answer the command being performed with the store's answer.
+/// Give the command the store's answer: it is answered, or asks on.
 fn answer_result(s: &mut FrontState, result: u8, body_at: usize, body_len: usize, expanded: bool) {
-    let len = {
+    let next = {
+        let FrontState {
+            command,
+            body,
+            reply,
+            expanded: whole,
+            kv_buf,
+            ..
+        } = &mut *s;
         let src = if expanded {
-            &s.expanded[..body_len]
+            &whole[..body_len]
         } else {
-            &s.kv_buf[body_at..body_at + body_len]
+            &kv_buf[body_at..body_at + body_len]
         };
-        kv_front_core::render(result, src, &mut s.reply)
+        command.next(result, src, body, reply)
     };
-    answer_reply(s, len);
+    match next {
+        Next::Reply(len) => answer_reply(s, len),
+        Next::Forward { op, len } => {
+            // The store answered, so the deadline starts afresh.
+            s.started_ms = unsafe { dev_millis(&*s.syscalls) };
+            begin(s, op, len);
+        }
+    }
 }
 
 /// Stage the next exchange of the command (`op` over `send[..n]`) as the
@@ -343,6 +357,23 @@ fn stage(s: &mut FrontState, op: u8, n: usize) {
     s.pending = 1;
 }
 
+/// Begin the operation `op` over `body[..len]`.
+fn begin(s: &mut FrontState, op: u8, len: usize) {
+    s.body_len = len as u16;
+    s.session.reset();
+    let begun = {
+        let FrontState {
+            session,
+            body,
+            work,
+            send,
+            ..
+        } = &mut *s;
+        session.begin(op, &body[..len], work, send)
+    };
+    act(s, begun, None);
+}
+
 /// Carry out what the large-value session asks next.
 fn act(s: &mut FrontState, act: Result<Act, LargeError>, as_is: Option<(u8, usize, usize)>) {
     match act {
@@ -372,7 +403,7 @@ unsafe fn take_request(s: &mut FrontState, now: u64) {
         if !r.target.is_empty() {
             Plan::BadRequest
         } else {
-            kv_front_core::plan(r.body, &mut s.resp, &mut s.body, &mut s.reply)
+            kv_front_core::plan(r.body, &mut s.command, &mut s.body, &mut s.reply)
         }
     };
     match planned {
@@ -392,19 +423,7 @@ unsafe fn take_request(s: &mut FrontState, now: u64) {
             s.has_cmd = 1;
             s.started_ms = now;
             s.consistency = consistency;
-            s.body_len = len as u16;
-            s.session.reset();
-            let begun = {
-                let FrontState {
-                    session,
-                    body,
-                    work,
-                    send,
-                    ..
-                } = &mut *s;
-                session.begin(op, &body[..len], work, send)
-            };
-            act(s, begun, None);
+            begin(s, op, len);
         }
     }
 }

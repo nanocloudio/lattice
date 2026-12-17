@@ -73,6 +73,8 @@ use fluxor_sdk::crypto::sha256::*;
 include!("../../common/scram_core.rs");
 include!("../../common/mongo_core.rs");
 
+#[path = "../../common/conn_close.rs"]
+pub mod conn_close;
 #[path = "../../common/envelope.rs"]
 pub mod envelope;
 use envelope::{read_envelope, Inbox};
@@ -87,12 +89,14 @@ use query_exchange::exchange::{op, outcome, RECORD_MAX};
 use query_exchange::QueryDesk;
 
 use abi::contracts::net::net_proto::{
-    conn_id, connected_parts, error_parts, RequesterTag, CMD_CLOSE as NET_CMD_CLOSE,
-    CMD_CONNECT_TO as NET_CMD_CONNECT_TO, CMD_SEND as NET_CMD_SEND, CONNECT_TO_MAX, CONN_ID_LEN,
-    MSG_CLOSED as NET_MSG_CLOSED, MSG_CONNECTED as NET_MSG_CONNECTED, MSG_DATA as NET_MSG_DATA,
-    MSG_ERROR as NET_MSG_ERROR, REQUESTER_TAG_NONE,
+    conn_id, connected_parts, error_parts, RequesterTag, CMD_CONNECT_TO as NET_CMD_CONNECT_TO,
+    CMD_SEND as NET_CMD_SEND, CONNECT_TO_MAX, CONN_ID_LEN, MSG_CLOSED as NET_MSG_CLOSED,
+    MSG_CONNECTED as NET_MSG_CONNECTED, MSG_DATA as NET_MSG_DATA, MSG_ERROR as NET_MSG_ERROR,
+    REQUESTER_TAG_NONE,
 };
 
+/// `conn_id` while there is no connection: 0 is one the transport gives out.
+const NO_CONN: u16 = u16::MAX;
 const NET_BUF: usize = 2048;
 const REQ_BUF: usize = 1024;
 const ACC_BUF: usize = 8192;
@@ -118,6 +122,8 @@ struct MongoState {
     net_in: i32,
     /// The transport input's envelope reading (`common/envelope.rs`).
     net_inbox: Inbox,
+    /// The close the network channel has not taken.
+    owed_close: conn_close::OwedClose,
     net_out: i32,
     request_in: i32,
     status_out: i32,
@@ -253,6 +259,7 @@ pub extern "C" fn module_new(
         s.syscalls = sys;
         s.net_in = in_chan;
         s.net_inbox = Inbox::new();
+        s.owed_close = conn_close::OwedClose::new();
         s.net_out = out_chan;
         s.request_in = dev_channel_port(sys, 0, 1);
         s.status_out = dev_channel_port(sys, 1, 1);
@@ -262,7 +269,7 @@ pub extern "C" fn module_new(
         s.database_len = 0;
         s.password_len = 0;
         s.phase = MPhase::Disconnected;
-        s.conn_id = 0;
+        s.conn_id = NO_CONN;
         s.tag = dev_requester_tag(sys);
         s.req_id = 0;
         s.conversation_id = 0;
@@ -377,19 +384,10 @@ unsafe fn feed(s: &mut MongoState, sys: &SyscallTable, ev: MEv, now: u64) {
         }
         MAct::DeliverReply => {}
         MAct::Fail => {
-            if s.conn_id != 0 {
-                let close = abi::contracts::net::net_proto::close(s.conn_id, false);
-                net_write_frame(
-                    sys,
-                    s.net_out,
-                    NET_CMD_CLOSE,
-                    close.as_ptr(),
-                    close.len(),
-                    s.nbuf.as_mut_ptr(),
-                    NET_BUF,
-                );
+            if s.conn_id != NO_CONN {
+                s.owed_close.close(sys, s.net_out, s.conn_id);
             }
-            s.conn_id = 0;
+            s.conn_id = NO_CONN;
             s.acc_len = 0;
             s.req_len = 0;
             s.req_sent = 0;
@@ -559,6 +557,11 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
         // Drain network events.
         if s.net_in >= 0 {
             loop {
+                // Nothing more is read while a close is owed: the channel that
+                // has no room for it would have none for the next.
+                if !s.owed_close.settled(sys, s.net_out) {
+                    break;
+                }
                 let poll = (sys.channel_poll)(s.net_in, 0x01);
                 if poll <= 0 || (poll as u32 & 0x01) == 0 {
                     break;
@@ -634,7 +637,7 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
         }
 
         // Send pump.
-        if s.conn_id != 0 && s.req_sent < s.req_len {
+        if s.conn_id != NO_CONN && s.req_sent < s.req_len {
             let max_chunk = NET_BUF - NET_FRAME_HDR - CONN_ID_LEN;
             while s.req_sent < s.req_len {
                 let poll = (sys.channel_poll)(s.net_out, 0x02);
@@ -669,19 +672,10 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
         if s.phase == MPhase::InsertWait && now.wrapping_sub(s.started_ms) > REPLY_TIMEOUT_MS {
             s.desk.finish(outcome::TIMEOUT, 0);
             s.errors = s.errors.wrapping_add(1);
-            if s.conn_id != 0 {
-                let close = abi::contracts::net::net_proto::close(s.conn_id, false);
-                net_write_frame(
-                    sys,
-                    s.net_out,
-                    NET_CMD_CLOSE,
-                    close.as_ptr(),
-                    close.len(),
-                    s.nbuf.as_mut_ptr(),
-                    NET_BUF,
-                );
+            if s.conn_id != NO_CONN {
+                s.owed_close.close(sys, s.net_out, s.conn_id);
             }
-            s.conn_id = 0;
+            s.conn_id = NO_CONN;
             s.acc_len = 0;
             s.req_len = 0;
             s.req_sent = 0;
@@ -711,20 +705,13 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
                 MPhase::Disconnected | MPhase::Ready | MPhase::InsertIdle
             )
         {
-            if s.conn_id != 0 {
-                let close = abi::contracts::net::net_proto::close(s.conn_id, false);
-                net_write_frame(
-                    sys,
-                    s.net_out,
-                    NET_CMD_CLOSE,
-                    close.as_ptr(),
-                    close.len(),
-                    s.nbuf.as_mut_ptr(),
-                    NET_BUF,
-                );
-                s.conn_id = 0;
+            if s.conn_id != NO_CONN {
+                s.owed_close.close(sys, s.net_out, s.conn_id);
+                s.conn_id = NO_CONN;
             }
-            return StepReturn::Done;
+            if s.owed_close.settled(sys, s.net_out) {
+                return StepReturn::Done;
+            }
         }
         StepReturn::Continue
     }

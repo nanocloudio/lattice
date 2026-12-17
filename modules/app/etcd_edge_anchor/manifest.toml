@@ -75,8 +75,8 @@ name = "watch_sess1_in"
 direction = "input"
 content_type = "OctetStream"
 
-# `MSG_LEASE_REVOKE` from lease_manager: a lease ended (revoked or
-# expired); the anchor deletes its keys through the store.
+# `MSG_LEASE_REVOKE` from lease_manager: a lease's TTL passed (a revoke
+# is the anchor's own); the anchor deletes its keys through the store.
 [[ports]]
 name = "lease_revoke_in"
 direction = "input"
@@ -109,14 +109,10 @@ direction = "output"
 content_type = "OctetStream"
 buffer_size = 16384
 
-[[ports]]
-name = "metrics"
-direction = "output"
-content_type = "OctetStream"
-
 # The standby watch_registry (two-worker handoff graphs).
 [[ports]]
 name = "watch_ctrl2"
+index = 6
 direction = "output"
 content_type = "OctetStream"
 buffer_size = 16384

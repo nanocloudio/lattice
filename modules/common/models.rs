@@ -414,26 +414,38 @@ pub const KS_VECTOR_META: u32 = 0x8006_0005;
 pub const KS_MODEL_CATALOG: u32 = 0x8007_0001;
 pub const KS_MODEL_PROJECTION: u32 = 0x8007_0002;
 
+/// The id a named object (a graph, an edge label, a hash, a list, a sorted
+/// set, a series, a search or vector index) has in every key: FNV-1a 64 of
+/// its name. Nothing records the name, so two that met would share one
+/// object's data; at 32 bits some tens of thousands of names suffice.
+pub fn object_id(name: &[u8]) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in name {
+        h = (h ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h
+}
+
 /// Redis hash fields: `hash/<hash-id>/<field>`. Deliberately UNOWNED (not a
 /// reserved model keyspace) — a hash is a key-value surface feature, not a
 /// separate model, so `keyspace_owner` returns `None` for it and it is written
-/// on the ordinary KV path. Layout `[hash_id:u32 BE][field bytes]`, field to
+/// on the ordinary KV path. Layout `[hash_id:u64 BE][field bytes]`, field to
 /// the end; a `HGETALL` is the prefix scan of one `hash_id`.
 pub const KS_HASH: u32 = 0x800a_0001;
 
-/// `hash/<hash-id>/<field>` user key: `[hash_id:u32 BE][field]`.
-pub fn encode_hash_field_key(out: &mut [u8], hash_id: u32, field: &[u8]) -> Option<usize> {
-    let need = 4 + field.len();
+/// `hash/<hash-id>/<field>` user key: `[hash_id:u64 BE][field]`.
+pub fn encode_hash_field_key(out: &mut [u8], hash_id: u64, field: &[u8]) -> Option<usize> {
+    let need = 8 + field.len();
     if out.len() < need {
         return None;
     }
-    out[0..4].copy_from_slice(&hash_id.to_be_bytes());
-    out[4..need].copy_from_slice(field);
+    out[0..8].copy_from_slice(&hash_id.to_be_bytes());
+    out[8..need].copy_from_slice(field);
     Some(need)
 }
 
 /// Redis list elements: `list/<list-id>/<index>`. UNOWNED, like the hash
-/// keyspace. `[list_id:u32 BE][index]` where the signed index is encoded
+/// keyspace. `[list_id:u64 BE][index]` where the signed index is encoded
 /// order-preserving (sign bit flipped) so a forward scan yields elements
 /// head→tail — an `LPUSH` grows the index downward (into negatives), an
 /// `RPUSH` upward.
@@ -448,23 +460,23 @@ pub fn list_index_key_component(index: i64) -> [u8; 8] {
     ((index as u64) ^ 0x8000_0000_0000_0000).to_be_bytes()
 }
 
-/// `list/<list-id>/<index>` user key: `[list_id:u32 BE][index:8 order-preserving]`.
-pub fn encode_list_entry_key(out: &mut [u8], list_id: u32, index: i64) -> Option<usize> {
-    if out.len() < 12 {
+/// `list/<list-id>/<index>` user key: `[list_id:u64 BE][index:8 order-preserving]`.
+pub fn encode_list_entry_key(out: &mut [u8], list_id: u64, index: i64) -> Option<usize> {
+    if out.len() < 16 {
         return None;
     }
-    out[0..4].copy_from_slice(&list_id.to_be_bytes());
-    out[4..12].copy_from_slice(&list_index_key_component(index));
-    Some(12)
+    out[0..8].copy_from_slice(&list_id.to_be_bytes());
+    out[8..16].copy_from_slice(&list_index_key_component(index));
+    Some(16)
 }
 
-/// `list-meta/<list-id>` user key: `[list_id:u32 BE]`.
-pub fn encode_list_meta_key(out: &mut [u8], list_id: u32) -> Option<usize> {
-    if out.len() < 4 {
+/// `list-meta/<list-id>` user key: `[list_id:u64 BE]`.
+pub fn encode_list_meta_key(out: &mut [u8], list_id: u64) -> Option<usize> {
+    if out.len() < 8 {
         return None;
     }
-    out[0..4].copy_from_slice(&list_id.to_be_bytes());
-    Some(4)
+    out[0..8].copy_from_slice(&list_id.to_be_bytes());
+    Some(8)
 }
 
 /// Redis sorted-set member→score directory: `zmember/<set-id>/<member>` →
@@ -472,31 +484,31 @@ pub fn encode_list_meta_key(out: &mut [u8], list_id: u32) -> Option<usize> {
 /// find a member's prior score before re-indexing.
 pub const KS_ZMEMBER: u32 = 0x800a_0004;
 /// Redis sorted-set score index: `zscore/<set-id>/<score>/<member>` (empty
-/// value). UNOWNED. `[set_id:u32 BE][score:8 order-preserving][member]`, so a
+/// value). UNOWNED. `[set_id:u64 BE][score:8 order-preserving][member]`, so a
 /// forward scan yields members in ascending score order — `ZRANGE`.
 pub const KS_ZSCORE: u32 = 0x800a_0005;
 
-/// `zmember/<set-id>/<member>` user key: `[set_id:u32 BE][member]`.
-pub fn encode_zmember_key(out: &mut [u8], set_id: u32, member: &[u8]) -> Option<usize> {
-    let need = 4 + member.len();
+/// `zmember/<set-id>/<member>` user key: `[set_id:u64 BE][member]`.
+pub fn encode_zmember_key(out: &mut [u8], set_id: u64, member: &[u8]) -> Option<usize> {
+    let need = 8 + member.len();
     if out.len() < need {
         return None;
     }
-    out[0..4].copy_from_slice(&set_id.to_be_bytes());
-    out[4..need].copy_from_slice(member);
+    out[0..8].copy_from_slice(&set_id.to_be_bytes());
+    out[8..need].copy_from_slice(member);
     Some(need)
 }
 
 /// `zscore/<set-id>/<score>/<member>` user key:
-/// `[set_id:u32 BE][score:8 order-preserving][member]`.
-pub fn encode_zscore_key(out: &mut [u8], set_id: u32, score: i64, member: &[u8]) -> Option<usize> {
-    let need = 12 + member.len();
+/// `[set_id:u64 BE][score:8 order-preserving][member]`.
+pub fn encode_zscore_key(out: &mut [u8], set_id: u64, score: i64, member: &[u8]) -> Option<usize> {
+    let need = 16 + member.len();
     if out.len() < need {
         return None;
     }
-    out[0..4].copy_from_slice(&set_id.to_be_bytes());
-    out[4..12].copy_from_slice(&list_index_key_component(score));
-    out[12..need].copy_from_slice(member);
+    out[0..8].copy_from_slice(&set_id.to_be_bytes());
+    out[8..16].copy_from_slice(&list_index_key_component(score));
+    out[16..need].copy_from_slice(member);
     Some(need)
 }
 
@@ -2451,9 +2463,9 @@ pub const MAX_VERTEX_ID_LEN: usize = 32;
 
 /// Worst case `graph/edge-out/<graph>/<src>/<label>/<dst>`:
 /// graph id, escaped source, label id, escaped target.
-pub const GRAPH_EDGE_KEY_MAX_LEN: usize = 4 + var_component_max_len(MAX_VERTEX_ID_LEN) * 2 + 4;
+pub const GRAPH_EDGE_KEY_MAX_LEN: usize = 8 + var_component_max_len(MAX_VERTEX_ID_LEN) * 2 + 8;
 /// Worst case `graph/vertex/<graph>/<vertex>`.
-pub const GRAPH_VERTEX_KEY_MAX_LEN: usize = 4 + var_component_max_len(MAX_VERTEX_ID_LEN);
+pub const GRAPH_VERTEX_KEY_MAX_LEN: usize = 8 + var_component_max_len(MAX_VERTEX_ID_LEN);
 
 /// Maximum synchronous property indexes one edge mutation maintains.
 /// A format bound: all work must be bounded, so an edge
@@ -2467,17 +2479,17 @@ pub const MAX_GRAPH_SYNC_INDEXES: usize = 4;
 pub const MAX_EDGE_PLAN_ENTRIES: usize = 2 + MAX_GRAPH_SYNC_INDEXES;
 
 /// `graph/vertex/<graph-id>/<vertex-id>` user key:
-/// `[graph_id:u32 BE][esc(vertex_id)][0x00 0x01]`.
-pub fn encode_graph_vertex_key(out: &mut [u8], graph_id: u32, vertex_id: &[u8]) -> Option<usize> {
+/// `[graph_id:u64 BE][esc(vertex_id)][0x00 0x01]`.
+pub fn encode_graph_vertex_key(out: &mut [u8], graph_id: u64, vertex_id: &[u8]) -> Option<usize> {
     let mut w = KeyWriter::new(out);
-    w.u32(graph_id)?;
+    w.u64(graph_id)?;
     w.var(vertex_id, MAX_VERTEX_ID_LEN)?;
     w.finish()
 }
 
-pub fn decode_graph_vertex_key(src: &[u8], vertex_out: &mut [u8]) -> Option<(u32, usize)> {
+pub fn decode_graph_vertex_key(src: &[u8], vertex_out: &mut [u8]) -> Option<(u64, usize)> {
     let mut r = KeyReader::new(src);
-    let graph_id = r.u32()?;
+    let graph_id = r.u64()?;
     let v = r.var(vertex_out)?;
     r.end()?;
     Some((graph_id, v))
@@ -2486,7 +2498,7 @@ pub fn decode_graph_vertex_key(src: &[u8], vertex_out: &mut [u8]) -> Option<(u32
 /// `graph/edge-out/<graph-id>/<source-id>/<label>/<target-id>` user key:
 ///
 /// ```text
-/// [graph_id:u32 BE][esc(source_id)][0x00 0x01][label_id:u32 BE][esc(target_id)][0x00 0x01]
+/// [graph_id:u64 BE][esc(source_id)][0x00 0x01][label_id:u64 BE][esc(target_id)][0x00 0x01]
 /// ```
 ///
 /// A prefix scan of `[graph_id][esc(source)][TERM]` is “all out-edges of
@@ -2495,15 +2507,15 @@ pub fn decode_graph_vertex_key(src: &[u8], vertex_out: &mut [u8]) -> Option<(u32
 /// filter.
 pub fn encode_graph_edge_out_key(
     out: &mut [u8],
-    graph_id: u32,
+    graph_id: u64,
     source_id: &[u8],
-    label_id: u32,
+    label_id: u64,
     target_id: &[u8],
 ) -> Option<usize> {
     let mut w = KeyWriter::new(out);
-    w.u32(graph_id)?;
+    w.u64(graph_id)?;
     w.var(source_id, MAX_VERTEX_ID_LEN)?;
-    w.u32(label_id)?;
+    w.u64(label_id)?;
     w.var(target_id, MAX_VERTEX_ID_LEN)?;
     w.finish()
 }
@@ -2514,15 +2526,15 @@ pub fn encode_graph_edge_out_key(
 /// [`edge_in_from_out`] / [`edge_out_from_in`] make it executable.
 pub fn encode_graph_edge_in_key(
     out: &mut [u8],
-    graph_id: u32,
+    graph_id: u64,
     target_id: &[u8],
-    label_id: u32,
+    label_id: u64,
     source_id: &[u8],
 ) -> Option<usize> {
     let mut w = KeyWriter::new(out);
-    w.u32(graph_id)?;
+    w.u64(graph_id)?;
     w.var(target_id, MAX_VERTEX_ID_LEN)?;
-    w.u32(label_id)?;
+    w.u64(label_id)?;
     w.var(source_id, MAX_VERTEX_ID_LEN)?;
     w.finish()
 }
@@ -2535,11 +2547,11 @@ pub fn decode_graph_edge_key(
     src: &[u8],
     first_out: &mut [u8],
     second_out: &mut [u8],
-) -> Option<(u32, usize, u32, usize)> {
+) -> Option<(u64, usize, u64, usize)> {
     let mut r = KeyReader::new(src);
-    let graph_id = r.u32()?;
+    let graph_id = r.u64()?;
     let a = r.var(first_out)?;
-    let label_id = r.u32()?;
+    let label_id = r.u64()?;
     let b = r.var(second_out)?;
     r.end()?;
     Some((graph_id, a, label_id, b))
@@ -2548,8 +2560,8 @@ pub fn decode_graph_edge_key(
 /// An edge, as the mutation planner sees it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Edge {
-    pub graph_id: u32,
-    pub label_id: u32,
+    pub graph_id: u64,
+    pub label_id: u64,
     source: [u8; MAX_VERTEX_ID_LEN],
     source_len: u8,
     target: [u8; MAX_VERTEX_ID_LEN],
@@ -2559,7 +2571,7 @@ pub struct Edge {
 impl Edge {
     /// Fails closed on an endpoint longer than [`MAX_VERTEX_ID_LEN`] or
     /// an empty endpoint — an edge with an anonymous end is not an edge.
-    pub fn new(graph_id: u32, source: &[u8], label_id: u32, target: &[u8]) -> Option<Self> {
+    pub fn new(graph_id: u64, source: &[u8], label_id: u64, target: &[u8]) -> Option<Self> {
         if source.is_empty()
             || target.is_empty()
             || source.len() > MAX_VERTEX_ID_LEN
@@ -3182,14 +3194,14 @@ pub const MAX_TERM_LEN: usize = 48;
 
 /// Worst case `search/posting/<index>/<field>/<term>/<doc>`.
 pub const SEARCH_POSTING_KEY_MAX_LEN: usize =
-    4 + 4 + var_component_max_len(MAX_TERM_LEN) + var_component_max_len(MAX_MODEL_ID_LEN);
+    8 + 4 + var_component_max_len(MAX_TERM_LEN) + var_component_max_len(MAX_MODEL_ID_LEN);
 /// Worst case `search/term-stats/<index>/<field>/<term>`.
-pub const SEARCH_TERM_STATS_KEY_MAX_LEN: usize = 4 + 4 + var_component_max_len(MAX_TERM_LEN);
+pub const SEARCH_TERM_STATS_KEY_MAX_LEN: usize = 8 + 4 + var_component_max_len(MAX_TERM_LEN);
 
 /// `search/posting/<index-id>/<field>/<term>/<document-id>` user key:
 ///
 /// ```text
-/// [index_id:u32 BE][field_id:u32 BE][esc(term)][0x00 0x01][esc(doc_id)][0x00 0x01]
+/// [index_id:u64 BE][field_id:u32 BE][esc(term)][0x00 0x01][esc(doc_id)][0x00 0x01]
 /// ```
 ///
 /// A posting list is the prefix scan of `[index][field][esc(term)][TERM]`,
@@ -3205,13 +3217,13 @@ pub const SEARCH_TERM_STATS_KEY_MAX_LEN: usize = 4 + 4 + var_component_max_len(M
 /// it replaces could not be abandoned cleanly.
 pub fn encode_search_posting_key(
     out: &mut [u8],
-    index_id: u32,
+    index_id: u64,
     field_id: u32,
     term: &[u8],
     document_id: &[u8],
 ) -> Option<usize> {
     let mut w = KeyWriter::new(out);
-    w.u32(index_id)?;
+    w.u64(index_id)?;
     w.u32(field_id)?;
     w.var(term, MAX_TERM_LEN)?;
     w.var(document_id, MAX_MODEL_ID_LEN)?;
@@ -3222,9 +3234,9 @@ pub fn decode_search_posting_key(
     src: &[u8],
     term_out: &mut [u8],
     doc_out: &mut [u8],
-) -> Option<(u32, u32, usize, usize)> {
+) -> Option<(u64, u32, usize, usize)> {
     let mut r = KeyReader::new(src);
-    let index_id = r.u32()?;
+    let index_id = r.u64()?;
     let field_id = r.u32()?;
     let t = r.var(term_out)?;
     let d = r.var(doc_out)?;
@@ -3235,12 +3247,12 @@ pub fn decode_search_posting_key(
 /// The posting-list scan prefix for one term.
 pub fn encode_search_posting_prefix(
     out: &mut [u8],
-    index_id: u32,
+    index_id: u64,
     field_id: u32,
     term: &[u8],
 ) -> Option<usize> {
     let mut w = KeyWriter::new(out);
-    w.u32(index_id)?;
+    w.u64(index_id)?;
     w.u32(field_id)?;
     w.var(term, MAX_TERM_LEN)?;
     w.finish()
@@ -3251,20 +3263,20 @@ pub fn encode_search_posting_prefix(
 /// are found with the same composed prefix in two keyspaces.
 pub fn encode_search_term_stats_key(
     out: &mut [u8],
-    index_id: u32,
+    index_id: u64,
     field_id: u32,
     term: &[u8],
 ) -> Option<usize> {
     let mut w = KeyWriter::new(out);
-    w.u32(index_id)?;
+    w.u64(index_id)?;
     w.u32(field_id)?;
     w.var(term, MAX_TERM_LEN)?;
     w.finish()
 }
 
-pub fn decode_search_term_stats_key(src: &[u8], term_out: &mut [u8]) -> Option<(u32, u32, usize)> {
+pub fn decode_search_term_stats_key(src: &[u8], term_out: &mut [u8]) -> Option<(u64, u32, usize)> {
     let mut r = KeyReader::new(src);
-    let index_id = r.u32()?;
+    let index_id = r.u64()?;
     let field_id = r.u32()?;
     let t = r.var(term_out)?;
     r.end()?;
@@ -3275,7 +3287,7 @@ pub fn decode_search_term_stats_key(src: &[u8], term_out: &mut [u8]) -> Option<(
 /// index id its postings live under.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SearchGeneration {
-    pub index_id: u32,
+    pub index_id: u64,
     pub generation: u32,
     pub analyzer_id: u32,
     pub analyzer_version: u32,
@@ -3354,7 +3366,7 @@ pub fn check_posting_write(
 ///
 /// ```text
 /// [version:u16][payload_len:u16]
-/// [index_id:u32][generation:u32]
+/// [index_id:u64][generation:u32]
 /// [analyzer_id:u32][analyzer_version:u32]
 /// [source_resolved_timestamp:u64]
 /// [ranking_algorithm:u32][ranking_version:u32]
@@ -3362,7 +3374,7 @@ pub fn check_posting_write(
 /// ```
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SearchResultLabel {
-    pub index_id: u32,
+    pub index_id: u64,
     pub generation: u32,
     pub analyzer_id: u32,
     pub analyzer_version: u32,
@@ -3397,8 +3409,8 @@ impl SearchTieBreaker {
 }
 
 impl SearchResultLabel {
-    /// Header (4) + 4 + 4 + 4 + 4 + 8 + 4 + 4 + 1.
-    pub const WIRE_LEN: usize = 4 + 33;
+    /// Header (4) + 8 + 4 + 4 + 4 + 8 + 4 + 4 + 1.
+    pub const WIRE_LEN: usize = 4 + 37;
 
     pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
         if out.len() < Self::WIRE_LEN {
@@ -3406,14 +3418,14 @@ impl SearchResultLabel {
         }
         out[0..2].copy_from_slice(&SEARCH_RESULT_LABEL_VERSION.to_le_bytes());
         out[2..4].copy_from_slice(&((Self::WIRE_LEN - 4) as u16).to_le_bytes());
-        out[4..8].copy_from_slice(&self.index_id.to_le_bytes());
-        out[8..12].copy_from_slice(&self.generation.to_le_bytes());
-        out[12..16].copy_from_slice(&self.analyzer_id.to_le_bytes());
-        out[16..20].copy_from_slice(&self.analyzer_version.to_le_bytes());
-        out[20..28].copy_from_slice(&self.source_resolved_timestamp.to_le_bytes());
-        out[28..32].copy_from_slice(&self.ranking_algorithm.to_le_bytes());
-        out[32..36].copy_from_slice(&self.ranking_version.to_le_bytes());
-        out[36] = self.tie_breaker as u8;
+        out[4..12].copy_from_slice(&self.index_id.to_le_bytes());
+        out[12..16].copy_from_slice(&self.generation.to_le_bytes());
+        out[16..20].copy_from_slice(&self.analyzer_id.to_le_bytes());
+        out[20..24].copy_from_slice(&self.analyzer_version.to_le_bytes());
+        out[24..32].copy_from_slice(&self.source_resolved_timestamp.to_le_bytes());
+        out[32..36].copy_from_slice(&self.ranking_algorithm.to_le_bytes());
+        out[36..40].copy_from_slice(&self.ranking_version.to_le_bytes());
+        out[40] = self.tie_breaker as u8;
         Some(Self::WIRE_LEN)
     }
 
@@ -3428,14 +3440,14 @@ impl SearchResultLabel {
             return None;
         }
         Some(Self {
-            index_id: u32::from_le_bytes(src[4..8].try_into().ok()?),
-            generation: u32::from_le_bytes(src[8..12].try_into().ok()?),
-            analyzer_id: u32::from_le_bytes(src[12..16].try_into().ok()?),
-            analyzer_version: u32::from_le_bytes(src[16..20].try_into().ok()?),
-            source_resolved_timestamp: u64::from_le_bytes(src[20..28].try_into().ok()?),
-            ranking_algorithm: u32::from_le_bytes(src[28..32].try_into().ok()?),
-            ranking_version: u32::from_le_bytes(src[32..36].try_into().ok()?),
-            tie_breaker: SearchTieBreaker::from_u8(src[36])?,
+            index_id: u64::from_le_bytes(src[4..12].try_into().ok()?),
+            generation: u32::from_le_bytes(src[12..16].try_into().ok()?),
+            analyzer_id: u32::from_le_bytes(src[16..20].try_into().ok()?),
+            analyzer_version: u32::from_le_bytes(src[20..24].try_into().ok()?),
+            source_resolved_timestamp: u64::from_le_bytes(src[24..32].try_into().ok()?),
+            ranking_algorithm: u32::from_le_bytes(src[32..36].try_into().ok()?),
+            ranking_version: u32::from_le_bytes(src[36..40].try_into().ok()?),
+            tie_breaker: SearchTieBreaker::from_u8(src[40])?,
         })
     }
 
@@ -3457,12 +3469,12 @@ impl SearchResultLabel {
 // ══════════════════════════════════════════════════════════════════════
 
 /// `vector/embedding/<index-id>/<entity-id>` worst case.
-pub const VECTOR_EMBEDDING_KEY_MAX_LEN: usize = 4 + var_component_max_len(MAX_MODEL_ID_LEN);
+pub const VECTOR_EMBEDDING_KEY_MAX_LEN: usize = 8 + var_component_max_len(MAX_MODEL_ID_LEN);
 /// `vector/index-manifest/<index-id>/<generation>`.
-pub const VECTOR_MANIFEST_KEY_LEN: usize = 4 + 4;
+pub const VECTOR_MANIFEST_KEY_LEN: usize = 8 + 4;
 
 /// `vector/embedding/<index-id>/<entity-id>` user key:
-/// `[index_id:u32 BE][esc(entity_id)][0x00 0x01]`.
+/// `[index_id:u64 BE][esc(entity_id)][0x00 0x01]`.
 ///
 /// The canonical embedding and its source association are
 /// **authoritative Lattice records**. So this key is an ordinary
@@ -3472,18 +3484,18 @@ pub const VECTOR_MANIFEST_KEY_LEN: usize = 4 + 4;
 /// contract”. Only the manifest ([`encode_vector_manifest_key`]) is.
 pub fn encode_vector_embedding_key(
     out: &mut [u8],
-    index_id: u32,
+    index_id: u64,
     entity_id: &[u8],
 ) -> Option<usize> {
     let mut w = KeyWriter::new(out);
-    w.u32(index_id)?;
+    w.u64(index_id)?;
     w.var(entity_id, MAX_MODEL_ID_LEN)?;
     w.finish()
 }
 
-pub fn decode_vector_embedding_key(src: &[u8], entity_out: &mut [u8]) -> Option<(u32, usize)> {
+pub fn decode_vector_embedding_key(src: &[u8], entity_out: &mut [u8]) -> Option<(u64, usize)> {
     let mut r = KeyReader::new(src);
-    let index_id = r.u32()?;
+    let index_id = r.u64()?;
     let e = r.var(entity_out)?;
     r.end()?;
     Some((index_id, e))
@@ -3491,31 +3503,31 @@ pub fn decode_vector_embedding_key(src: &[u8], entity_out: &mut [u8]) -> Option<
 
 /// `vector/meta/<index-id>/<tag>/<entity>` user key: a metadata tag on an
 /// entity, so a filtered nearest-neighbour query can restrict to entities
-/// carrying a tag. `[index_id:u32 BE][esc(tag)][esc(entity)]`.
+/// carrying a tag. `[index_id:u64 BE][esc(tag)][esc(entity)]`.
 pub fn encode_vector_meta_key(
     out: &mut [u8],
-    index_id: u32,
+    index_id: u64,
     tag: &[u8],
     entity_id: &[u8],
 ) -> Option<usize> {
     let mut w = KeyWriter::new(out);
-    w.u32(index_id)?;
+    w.u64(index_id)?;
     w.var(tag, MAX_MODEL_ID_LEN)?;
     w.var(entity_id, MAX_MODEL_ID_LEN)?;
     w.finish()
 }
 
 /// The `[index_id][tag]` scan prefix for all entities carrying `tag`.
-pub fn encode_vector_meta_prefix(out: &mut [u8], index_id: u32, tag: &[u8]) -> Option<usize> {
+pub fn encode_vector_meta_prefix(out: &mut [u8], index_id: u64, tag: &[u8]) -> Option<usize> {
     let mut w = KeyWriter::new(out);
-    w.u32(index_id)?;
+    w.u64(index_id)?;
     w.var(tag, MAX_MODEL_ID_LEN)?;
     w.finish()
 }
 
 pub fn decode_vector_meta_key(src: &[u8], entity_out: &mut [u8]) -> Option<usize> {
     let mut r = KeyReader::new(src);
-    let _index_id = r.u32()?;
+    let _index_id = r.u64()?;
     let mut tag = [0u8; MAX_MODEL_ID_LEN];
     let _t = r.var(&mut tag)?;
     let e = r.var(entity_out)?;
@@ -3524,25 +3536,25 @@ pub fn decode_vector_meta_key(src: &[u8], entity_out: &mut [u8]) -> Option<usize
 }
 
 /// `vector/ann/<index-id>/<lsh-bucket>/<entity>` user key:
-/// `[index_id:u32 BE][bucket:u32 BE][entity]`. The bucket sits between
+/// `[index_id:u64 BE][bucket:u32 BE][entity]`. The bucket sits between
 /// the index and the entity so `[index][bucket]` is a valid scan prefix
 /// for one bucket (`VECTOR.ANN`) while `[index]` still covers them all.
 pub fn encode_vector_ann_key(
     out: &mut [u8],
-    index_id: u32,
+    index_id: u64,
     bucket: u32,
     entity_id: &[u8],
 ) -> Option<usize> {
     let mut w = KeyWriter::new(out);
-    w.u32(index_id)?;
+    w.u64(index_id)?;
     w.u32(bucket)?;
     w.var(entity_id, MAX_MODEL_ID_LEN)?;
     w.finish()
 }
 
-pub fn decode_vector_ann_key(src: &[u8], entity_out: &mut [u8]) -> Option<(u32, u32, usize)> {
+pub fn decode_vector_ann_key(src: &[u8], entity_out: &mut [u8]) -> Option<(u64, u32, usize)> {
     let mut r = KeyReader::new(src);
-    let index_id = r.u32()?;
+    let index_id = r.u64()?;
     let bucket = r.u32()?;
     let e = r.var(entity_out)?;
     r.end()?;
@@ -3550,18 +3562,18 @@ pub fn decode_vector_ann_key(src: &[u8], entity_out: &mut [u8]) -> Option<(u32, 
 }
 
 /// `vector/index-manifest/<index-id>/<generation>` user key:
-/// `[index_id:u32 BE][generation:u32 BE]`. Ascending generation, so a
+/// `[index_id:u64 BE][generation:u32 BE]`. Ascending generation, so a
 /// forward scan is build history and the last entry is current.
-pub fn encode_vector_manifest_key(out: &mut [u8], index_id: u32, generation: u32) -> Option<usize> {
+pub fn encode_vector_manifest_key(out: &mut [u8], index_id: u64, generation: u32) -> Option<usize> {
     let mut w = KeyWriter::new(out);
-    w.u32(index_id)?;
+    w.u64(index_id)?;
     w.u32(generation)?;
     w.finish()
 }
 
-pub fn decode_vector_manifest_key(src: &[u8]) -> Option<(u32, u32)> {
+pub fn decode_vector_manifest_key(src: &[u8]) -> Option<(u64, u32)> {
     let mut r = KeyReader::new(src);
-    let index_id = r.u32()?;
+    let index_id = r.u64()?;
     let generation = r.u32()?;
     r.end()?;
     Some((index_id, generation))

@@ -8,22 +8,28 @@
 //! has not reached exactness must not serve). This worker's whole job
 //! is to make the pre-existing rows catch up and then flip the phase.
 //!
-//! ## Why the ordinal cursor is safe here
+//! ## Writers do not wait for it
 //!
-//! The row scan resumes by the provider's ordinal cursor, persisted in
-//! `KS_RELATIONAL_JOB` after every page — so a crash resumes, not
-//! restarts (every operation is resumable). An ordinal is not
-//! stable under concurrent INSERTs, but every insert since the
-//! descriptor reached `Backfilling` ALSO wrote its own index entry
-//! (executor-side maintenance), so a row the shifted cursor skips is a
-//! row maintenance already covered, and a row visited twice is an
-//! idempotent overwrite. `UPDATE`/`DELETE` statements do not exist yet;
-//! when they do, backfill correctness must be revisited alongside them
-//! (named here so that revisit cannot be forgotten).
+//! Rows change while the walk is under way, and the writer that changes
+//! one maintains its entry. Two things keep the worker from undoing that:
+//!
+//! - An entry is written only if its row is still the version the scan
+//!   read. Entry and comparison are one transaction, so an entry for a
+//!   value an UPDATE has replaced, or for a row a DELETE has removed, is
+//!   never written: the transaction fails and the span is read again.
+//! - The walk resumes by key, not by the store's cursor
+//!   (`common/span_walk.rs`), so rows inserted or deleted behind it do
+//!   not move it past one it has not indexed. The key is persisted in
+//!   `KS_RELATIONAL_JOB` after every span, and a crash resumes there.
+//!
+//! `DROP INDEX` deletes the descriptor first and the entries after. The
+//! worker looks for the descriptor after every span and publishes only
+//! over one that is still there; when it is gone it deletes the entries
+//! it may have written behind the drop, and stops.
 //!
 //! ## One index at a time
 //!
-//! The catalog poll picks the FIRST Backfilling index and drives it to
+//! The catalog poll picks the first Backfilling index and drives it to
 //! Public before looking again. Serial by design, like the executor
 //! and the supervisor: bounded memory, no interleaving to reason
 //! about, and index builds are rare operator-initiated events.
@@ -54,40 +60,72 @@ pub mod telemetry;
 pub mod envelope;
 use envelope::{read_envelope, Inbox, ENVELOPE_HDR};
 
+#[path = "../../common/kv_txn.rs"]
+pub mod kv_txn;
+use kv_txn::TxnBody;
+
+#[path = "../../common/span_walk.rs"]
+pub mod span_walk;
+use span_walk::{Page, SpanWalk};
+
 use sql_exec::relational::{self, IndexDescriptor, ObjectKind, TableDescriptor, Value};
 use sql_exec::{kv_key, prefix_successor};
 use types::{
-    KV_OP_DELETE, KV_OP_GET, KV_OP_PUT, KV_OP_RANGE_SCAN, KV_RESULT_NOT_FOUND, KV_RESULT_OK,
-    KV_RESULT_RANGE, PROTO_INTERNAL_JOB,
+    KV_OP_DELETE, KV_OP_GET, KV_OP_PUT, KV_OP_RANGE_SCAN, KV_OP_TXN, KV_RESULT_NOT_FOUND,
+    KV_RESULT_OK, KV_RESULT_RANGE, KV_RESULT_TXN, PROTO_INTERNAL_JOB,
 };
-use wire::{MSG_KV_REQUEST, MSG_KV_RESPONSE};
+use wire::{MSG_KV_PENDING, MSG_KV_REQUEST, MSG_KV_RESPONSE};
+
+const _: () = assert!(
+    kv_txn::CMP_MOD_GREATER == types::TXN_CMP_MOD_GREATER
+        && kv_txn::CMP_MOD_LESS == types::TXN_CMP_MOD_LESS
+        && kv_txn::OP_PUT == KV_OP_PUT
+        && kv_txn::OP_DELETE == KV_OP_DELETE
+        && kv_txn::KV_BODY_MAX == wire::KV_REQUEST_PAYLOAD_MAX - KV_REQ_HEAD
+);
 
 // ── Capacities ───────────────────────────────────────────────────────
 
 /// Database id (single-database composition, like the executor).
 const DATABASE_ID: u32 = 0;
 
-/// Rows per backfill page.
+/// Rows asked for per page.
 const PAGE_LIMIT: u16 = 16;
+
+/// Index descriptors asked for per catalog page.
+const CATALOG_PAGE: u16 = 32;
 
 /// Catalog poll cadence while idle, ms.
 const POLL_MS: u64 = 1000;
 
-const ENV_BUF: usize = 4096;
-const PAGE_BUF: usize = 3584;
-const MAX_KV_KEY: usize = 512;
+/// How long a reply is waited for before the step is given up and taken
+/// again from the durable key. A request or its reply can be lost, and
+/// nothing else would ever move the worker on. Above any round trip the
+/// store is still working on: it says so (`MSG_KV_PENDING`), which starts
+/// the wait again.
+const REPLY_TIMEOUT_MS: u64 = 10_000;
+
+/// Longest KV key read or written.
+const MAX_KV_KEY: usize = span_walk::SPAN_KEY_MAX;
+const _: () = assert!(MAX_KV_KEY > sql_exec::KEYSPACE_PREFIX_LEN + relational::MAX_PRIMARY_KEY_LEN);
+
+/// A request, with its envelope header.
+const ENV_BUF: usize = ENVELOPE_HDR + wire::KV_REQUEST_PAYLOAD_MAX;
 
 // ── States ───────────────────────────────────────────────────────────
 
 const S_IDLE: u8 = 0; // waiting out the poll interval
 const S_CATALOG: u8 = 1; // catalog page in flight
 const S_TDESCR: u8 = 2; // table descriptor read in flight
-const S_JOB: u8 = 3; // job-cursor read in flight
+const S_JOB: u8 = 3; // resume-key read in flight
 const S_SCAN: u8 = 4; // row page in flight
-const S_ENTRY: u8 = 5; // one entry PUT in flight
-const S_SAVE: u8 = 6; // job-cursor persist in flight
-const S_PUBLISH: u8 = 7; // descriptor flip to Public in flight
-const S_CLEANUP: u8 = 8; // job-cursor delete in flight
+const S_ENTRY: u8 = 5; // one transaction of entries in flight
+const S_CHECK: u8 = 6; // is the descriptor still there, after a span
+const S_SAVE: u8 = 7; // resume-key persist in flight
+const S_PUBLISH: u8 = 8; // descriptor flip to Public in flight
+const S_CLEANUP: u8 = 9; // resume-key delete in flight
+const S_SWEEP: u8 = 10; // page of a dropped index's entries in flight
+const S_SWEEP_DEL: u8 = 11; // their deletion in flight
 
 #[repr(C)]
 struct BfState {
@@ -96,23 +134,36 @@ struct BfState {
     /// `kv_in`'s envelope reading (`common/envelope.rs`).
     kv_inbox: Inbox,
     kv_out: i32,
-    metrics_out: i32,
 
     state: u8,
     last_poll_ms: u64,
     corr: u64,
+    /// When the request in flight was sent, or the store last said it was
+    /// working on it.
+    sent_ms: u64,
+    /// A request in `env[..unsent]` the channel has not taken yet.
+    unsent: usize,
 
     /// The index being built and its table.
     d: IndexDescriptor,
     td: TableDescriptor,
+    walk: SpanWalk,
+    /// Cursor of the catalog or sweep page in flight.
     cursor: u64,
-    /// Staged row page: `[klen u16][key][vlen u32][value]` pairs.
-    page: [u8; PAGE_BUF],
-    page_len: u16,
-    page_at: u16,
-    page_pairs: u16,
+    /// The row page being indexed — every row of the walk's span — as the
+    /// scan answered it, the store revision it was read at, and how far
+    /// the entries have got.
+    page: [u8; wire::KV_RESPONSE_BODY_MAX],
+    page_len: usize,
+    page_at: usize,
+    page_left: u16,
+    page_revision: u64,
+    batch_rows: u16,
+    txn: TxnBody,
 
     env: [u8; ENV_BUF],
+    /// An envelope read whole.
+    scratch: [u8; ENVELOPE_HDR + wire::FRAME_PAYLOAD_MAX],
 
     m_indexed: u64,
     m_published: u64,
@@ -127,18 +178,21 @@ impl BfState {
         self.kv_in = -1;
         self.kv_inbox = Inbox::new();
         self.kv_out = -1;
-        self.metrics_out = -1;
         self.state = S_IDLE;
         self.last_poll_ms = 0;
         self.corr = 0;
         self.d = IndexDescriptor::EMPTY;
         self.td = TableDescriptor::EMPTY;
+        self.sent_ms = 0;
+        self.unsent = 0;
+        self.walk = SpanWalk::EMPTY;
         self.cursor = 0;
-        self.page = [0; PAGE_BUF];
         self.page_len = 0;
         self.page_at = 0;
-        self.page_pairs = 0;
-        self.env = [0; ENV_BUF];
+        self.page_left = 0;
+        self.page_revision = 0;
+        self.batch_rows = 0;
+        self.txn.clear();
         self.m_indexed = 0;
         self.m_published = 0;
         self.m_errors = 0;
@@ -149,15 +203,23 @@ impl BfState {
 
 // ── KV plumbing (executor pattern) ───────────────────────────────────
 
-const BODY_AT: usize = wire::ENVELOPE_HDR + 18;
+/// Fixed head of a `MSG_KV_REQUEST` payload, up to its body.
+const KV_REQ_HEAD: usize = 18;
+const BODY_AT: usize = wire::ENVELOPE_HDR + KV_REQ_HEAD;
 
-fn kv_send(bf: &mut BfState, op: u8, body_len: usize, next: u8) -> bool {
-    bf.corr = bf.corr.wrapping_add(1).max(1);
-    const REQ_HEAD: usize = 18;
-    let at = wire::ENVELOPE_HDR;
-    if at + REQ_HEAD + body_len > bf.env.len() {
-        return false;
+/// Send the request whose body is staged at `env[BODY_AT..]` and wait in
+/// `next` for its reply. One the channel cannot take now is kept and
+/// written by [`flush`].
+fn kv_send(bf: &mut BfState, op: u8, body_len: usize, next: u8) {
+    if BODY_AT + body_len > bf.env.len() {
+        fault(bf, b"[ixbf] request too long");
+        return;
     }
+    bf.corr = bf.corr.wrapping_add(1).max(1);
+    let payload = KV_REQ_HEAD + body_len;
+    bf.env[0] = MSG_KV_REQUEST;
+    bf.env[1..3].copy_from_slice(&(payload as u16).to_le_bytes());
+    let at = wire::ENVELOPE_HDR;
     bf.env[at..at + 8].copy_from_slice(&bf.corr.to_le_bytes());
     bf.env[at + 8] = PROTO_INTERNAL_JOB;
     bf.env[at + 9..at + 13].copy_from_slice(&0u32.to_le_bytes());
@@ -165,21 +227,25 @@ fn kv_send(bf: &mut BfState, op: u8, body_len: usize, next: u8) -> bool {
     bf.env[at + 14] = 0;
     bf.env[at + 15] = op;
     bf.env[at + 16..at + 18].copy_from_slice(&(body_len as u16).to_le_bytes());
-    let sent = unsafe {
-        let sys = bf.syscalls;
-        !sys.is_null()
-            && write_envelope(
-                &*sys,
-                bf.kv_out,
-                MSG_KV_REQUEST,
-                REQ_HEAD + body_len,
-                &mut bf.env,
-            )
-    };
-    if sent {
-        bf.state = next;
+    bf.unsent = at + payload;
+    bf.state = next;
+    if !bf.syscalls.is_null() {
+        bf.sent_ms = unsafe { dev_millis(&*bf.syscalls) };
     }
-    sent
+    flush(bf);
+}
+
+/// Write the held request, if there is one and the channel has room.
+fn flush(bf: &mut BfState) {
+    if bf.unsent == 0 || bf.syscalls.is_null() {
+        return;
+    }
+    unsafe {
+        let sys = &*bf.syscalls;
+        if (sys.channel_write)(bf.kv_out, bf.env.as_mut_ptr(), bf.unsent) == bf.unsent as i32 {
+            bf.unsent = 0;
+        }
+    }
 }
 
 fn stage_get(bf: &mut BfState, key: &[u8]) -> Option<usize> {
@@ -286,12 +352,53 @@ fn table_bounds(table_id: u32, start: &mut [u8], end: &mut [u8]) -> Option<(usiz
     Some((sn, en))
 }
 
+/// The span of one index's entries.
+fn entry_bounds(index_id: u32, start: &mut [u8], end: &mut [u8]) -> Option<(usize, usize)> {
+    let sn = kv_key(
+        start,
+        relational::KS_RELATIONAL_INDEX,
+        &index_id.to_be_bytes(),
+    )?;
+    let en = prefix_successor(&start[..sn], end)?;
+    Some((sn, en))
+}
+
+/// One `[klen:u16][key][vlen:u32][value]` record of a scan answer, and
+/// the offset of the one after it.
+fn scan_record(page: &[u8], at: usize) -> Option<(&[u8], &[u8], usize)> {
+    let klen = u16::from_le_bytes(page.get(at..at + 2)?.try_into().ok()?) as usize;
+    let key = page.get(at + 2..at + 2 + klen)?;
+    let voff = at + 2 + klen;
+    let vlen = u32::from_le_bytes(page.get(voff..voff + 4)?.try_into().ok()?) as usize;
+    let next = (voff + 4).checked_add(vlen)?;
+    Some((key, page.get(voff + 4..next)?, next))
+}
+
+/// The cursor and record count a scan answer begins with.
+fn scan_head(body: &[u8]) -> Option<(u64, u16)> {
+    let cursor = u64::from_le_bytes(body.get(0..8)?.try_into().ok()?);
+    let count = u16::from_le_bytes(body.get(8..10)?.try_into().ok()?);
+    Some((cursor, count))
+}
+
+/// Offset of a scan answer's first record.
+const SCAN_HEAD: usize = 10;
+
 // ── The pump ─────────────────────────────────────────────────────────
+
+/// GET one key, for `next` to act on.
+fn send_get(bf: &mut BfState, key: Option<usize>, buf: &[u8], next: u8) {
+    match key.and_then(|n| stage_get(bf, &buf[..n])) {
+        Some(bn) => kv_send(bf, KV_OP_GET, bn, next),
+        None => fault(bf, b"[ixbf] key"),
+    }
+}
 
 fn fault(bf: &mut BfState, what: &[u8]) {
     // Faults return to polling: the next poll retries from the durable
-    // cursor. Counted so a stuck build is visible, not silent.
+    // key. Counted so a stuck build is visible, not silent.
     bf.state = S_IDLE;
+    bf.unsent = 0;
     bf.m_errors = bf.m_errors.wrapping_add(1);
     if bf.logged_fault == 0 {
         bf.logged_fault = 1;
@@ -303,71 +410,47 @@ fn fault(bf: &mut BfState, what: &[u8]) {
     }
 }
 
-fn send_catalog_scan(bf: &mut BfState) {
+/// Ask for the catalog page at `cursor`, of every index descriptor.
+fn send_catalog_scan(bf: &mut BfState, cursor: u64) {
     let mut start = [0u8; MAX_KV_KEY];
     let mut end = [0u8; MAX_KV_KEY];
-    let Some((sn, en)) = catalog_index_bounds(&mut start, &mut end) else {
-        fault(bf, b"[ixbf] catalog bounds");
-        return;
-    };
-    let Some(bn) = stage_scan(bf, &start[..sn], &end[..en], 0, 32) else {
-        fault(bf, b"[ixbf] catalog stage");
-        return;
-    };
-    let _ = kv_send(bf, KV_OP_RANGE_SCAN, bn, S_CATALOG);
+    let staged = catalog_index_bounds(&mut start, &mut end)
+        .and_then(|(sn, en)| stage_scan(bf, &start[..sn], &end[..en], cursor, CATALOG_PAGE));
+    match staged {
+        Some(bn) => kv_send(bf, KV_OP_RANGE_SCAN, bn, S_CATALOG),
+        None => fault(bf, b"[ixbf] catalog bounds"),
+    }
 }
 
 fn on_catalog(bf: &mut BfState, result: u8, body: &[u8]) {
-    if result != KV_RESULT_RANGE || body.len() < 10 {
+    let Some((cursor, count)) = scan_head(body).filter(|_| result == KV_RESULT_RANGE) else {
         fault(bf, b"[ixbf] catalog scan failed");
         return;
-    }
-    let count = u16::from_le_bytes([body[8], body[9]]) as usize;
-    let mut at = 10usize;
+    };
+    let mut at = SCAN_HEAD;
     for _ in 0..count {
-        let Some(klen) = body
-            .get(at..at + 2)
-            .map(|b| u16::from_le_bytes([b[0], b[1]]) as usize)
-        else {
+        let Some((_, rec, next)) = scan_record(body, at) else {
             fault(bf, b"[ixbf] catalog page corrupt");
             return;
         };
-        let voff = at + 2 + klen;
-        let Some(vlen) = body
-            .get(voff..voff + 4)
-            .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]) as usize)
-        else {
-            fault(bf, b"[ixbf] catalog page corrupt");
-            return;
+        at = next;
+        let Some(d) = IndexDescriptor::decode(rec) else {
+            continue;
         };
-        let vend = voff + 4 + vlen;
-        let Some(rec) = body.get(voff + 4..vend) else {
-            fault(bf, b"[ixbf] catalog page corrupt");
+        if d.phase == relational::SchemaPhase::Backfilling {
+            bf.d = d;
+            // Need the table's descriptor for column types.
+            let mut key = [0u8; MAX_KV_KEY];
+            let kn = table_descr_key(&mut key, d.table_id);
+            send_get(bf, kn, &key, S_TDESCR);
             return;
-        };
-        if let Some(d) = IndexDescriptor::decode(rec) {
-            if d.phase == relational::SchemaPhase::Backfilling {
-                bf.d = d;
-                // Need the table's descriptor for column types.
-                let mut key = [0u8; MAX_KV_KEY];
-                let Some(kn) = table_descr_key(&mut key, d.table_id) else {
-                    fault(bf, b"[ixbf] table key");
-                    return;
-                };
-                let mut k = [0u8; MAX_KV_KEY];
-                k[..kn].copy_from_slice(&key[..kn]);
-                let Some(bn) = stage_get(bf, &k[..kn]) else {
-                    fault(bf, b"[ixbf] table stage");
-                    return;
-                };
-                let _ = kv_send(bf, KV_OP_GET, bn, S_TDESCR);
-                return;
-            }
         }
-        at = vend;
     }
-    // Nothing to build.
-    bf.state = S_IDLE;
+    if cursor != 0 {
+        send_catalog_scan(bf, cursor);
+    } else {
+        bf.state = S_IDLE; // nothing to build
+    }
 }
 
 fn on_tdescr(bf: &mut BfState, result: u8, body: &[u8]) {
@@ -382,251 +465,293 @@ fn on_tdescr(bf: &mut BfState, result: u8, body: &[u8]) {
     bf.td = td;
     // Resume point, if any.
     let mut key = [0u8; MAX_KV_KEY];
-    let Some(kn) = job_key(&mut key, bf.d.index_id) else {
-        fault(bf, b"[ixbf] job key");
-        return;
-    };
-    let mut k = [0u8; MAX_KV_KEY];
-    k[..kn].copy_from_slice(&key[..kn]);
-    let Some(bn) = stage_get(bf, &k[..kn]) else {
-        fault(bf, b"[ixbf] job stage");
-        return;
-    };
-    let _ = kv_send(bf, KV_OP_GET, bn, S_JOB);
+    let kn = job_key(&mut key, bf.d.index_id);
+    send_get(bf, kn, &key, S_JOB);
 }
 
+/// The resume point: the key everything below is indexed, or none.
 fn on_job(bf: &mut BfState, result: u8, body: &[u8]) {
-    bf.cursor = match result {
-        KV_RESULT_OK if body.len() >= 8 => {
-            u64::from_le_bytes(body[0..8].try_into().unwrap_or([0; 8]))
-        }
-        KV_RESULT_NOT_FOUND => 0,
-        _ => {
-            fault(bf, b"[ixbf] job read failed");
-            return;
-        }
-    };
-    send_row_scan(bf);
+    if result != KV_RESULT_OK && result != KV_RESULT_NOT_FOUND {
+        fault(bf, b"[ixbf] job read failed");
+        return;
+    }
+    let mut start = [0u8; MAX_KV_KEY];
+    let mut end = [0u8; MAX_KV_KEY];
+    let begun = table_bounds(bf.d.table_id, &mut start, &mut end).is_some_and(|(sn, en)| {
+        // Only a key of this table is a place to resume in it.
+        let resume = result == KV_RESULT_OK && body >= &start[..sn] && body < &end[..en];
+        let from = if resume { body } else { &start[..sn] };
+        bf.walk.begin(from, &end[..en])
+    });
+    if begun {
+        send_row_scan(bf);
+    } else {
+        fault(bf, b"[ixbf] table bounds");
+    }
 }
 
 fn send_row_scan(bf: &mut BfState) {
     let mut start = [0u8; MAX_KV_KEY];
     let mut end = [0u8; MAX_KV_KEY];
-    let Some((sn, en)) = table_bounds(bf.d.table_id, &mut start, &mut end) else {
-        fault(bf, b"[ixbf] table bounds");
-        return;
-    };
-    let cursor = bf.cursor;
-    let Some(bn) = stage_scan(bf, &start[..sn], &end[..en], cursor, PAGE_LIMIT) else {
-        fault(bf, b"[ixbf] scan stage");
-        return;
-    };
-    let _ = kv_send(bf, KV_OP_RANGE_SCAN, bn, S_SCAN);
+    let (lo, hi, cursor) = bf.walk.request();
+    let (sn, en) = (lo.len(), hi.len());
+    start[..sn].copy_from_slice(lo);
+    end[..en].copy_from_slice(hi);
+    match stage_scan(bf, &start[..sn], &end[..en], cursor, PAGE_LIMIT) {
+        Some(bn) => kv_send(bf, KV_OP_RANGE_SCAN, bn, S_SCAN),
+        None => fault(bf, b"[ixbf] scan stage"),
+    }
 }
 
-fn on_scan(bf: &mut BfState, result: u8, body: &[u8]) {
-    if result != KV_RESULT_RANGE || body.len() < 10 {
+fn on_scan(bf: &mut BfState, result: u8, revision: u64, body: &[u8]) {
+    // A page answered at no revision has nothing to hold its rows to.
+    let head = scan_head(body).filter(|_| result == KV_RESULT_RANGE && revision != 0);
+    let Some((cursor, count)) = head.filter(|_| body.len() <= bf.page.len()) else {
         fault(bf, b"[ixbf] row scan failed");
         return;
+    };
+    let mut keys = [(0usize, 0usize); PAGE_LIMIT as usize];
+    if count > PAGE_LIMIT {
+        fault(bf, b"[ixbf] row page too long");
+        return;
     }
-    bf.cursor = u64::from_le_bytes(body[0..8].try_into().unwrap_or([0; 8]));
-    let pairs = u16::from_le_bytes([body[8], body[9]]);
-    let take = (body.len() - 10).min(PAGE_BUF);
-    bf.page[..take].copy_from_slice(&body[10..10 + take]);
-    bf.page_len = take as u16;
-    bf.page_at = 0;
-    bf.page_pairs = pairs;
-    if pairs == 0 {
-        if bf.cursor != 0 {
-            send_row_scan(bf);
-        } else {
-            publish(bf);
+    let mut at = SCAN_HEAD;
+    for slot in &mut keys[..count as usize] {
+        let Some((key, _, next)) = scan_record(body, at) else {
+            fault(bf, b"[ixbf] row page corrupt");
+            return;
+        };
+        *slot = (at + 2, key.len());
+        at = next;
+    }
+    let verdict = bf.walk.on_page(cursor, count as usize, |i| {
+        let (at, len) = keys[i];
+        &body[at..at + len]
+    });
+    match verdict {
+        Page::Again => send_row_scan(bf),
+        Page::Unusable => fault(bf, b"[ixbf] row key too long"),
+        Page::Whole => {
+            bf.page[..body.len()].copy_from_slice(body);
+            bf.page_len = body.len();
+            bf.page_at = SCAN_HEAD;
+            bf.page_left = count;
+            bf.page_revision = revision;
+            send_entries(bf);
         }
-    } else {
-        send_next_entry(bf);
     }
 }
 
-/// PUT the index entry for the pair at `page_at`, or advance.
-fn send_next_entry(bf: &mut BfState) {
-    if bf.page_pairs == 0 {
-        // Page done: persist the cursor, then next page or publish.
-        let mut key = [0u8; MAX_KV_KEY];
-        let Some(kn) = job_key(&mut key, bf.d.index_id) else {
-            fault(bf, b"[ixbf] job key");
-            return;
-        };
-        let cur = bf.cursor.to_le_bytes();
-        let mut k = [0u8; MAX_KV_KEY];
-        k[..kn].copy_from_slice(&key[..kn]);
-        let Some(bn) = stage_put(bf, &k[..kn], &cur) else {
-            fault(bf, b"[ixbf] job persist stage");
-            return;
-        };
-        let _ = kv_send(bf, KV_OP_PUT, bn, S_SAVE);
+/// Write the entries of the page's next rows, as many as one transaction
+/// holds, each on condition that its row is unchanged; or, past the last,
+/// look whether the index still exists.
+fn send_entries(bf: &mut BfState) {
+    bf.txn.clear();
+    bf.batch_rows = 0;
+    while bf.page_left > 0 {
+        let mark = bf.txn.mark();
+        match add_entry(bf) {
+            Ok(Some(next)) => {
+                bf.page_at = next;
+                bf.page_left -= 1;
+                bf.batch_rows += 1;
+            }
+            Ok(None) if bf.batch_rows > 0 => {
+                bf.txn.rewind(mark);
+                break;
+            }
+            Ok(None) => {
+                fault(bf, b"[ixbf] entry too long");
+                return;
+            }
+            Err(what) => {
+                fault(bf, what);
+                return;
+            }
+        }
+    }
+    if bf.batch_rows > 0 {
+        send_txn(bf, S_ENTRY);
         return;
     }
-    let at = bf.page_at as usize;
-    let page_len = bf.page_len as usize;
-    let Some(klen) = bf
-        .page
-        .get(at..at + 2)
-        .map(|b| u16::from_le_bytes([b[0], b[1]]) as usize)
-    else {
-        fault(bf, b"[ixbf] page corrupt");
-        return;
-    };
-    let koff = at + 2;
-    let voff = koff + klen;
-    if voff + 4 > page_len {
-        fault(bf, b"[ixbf] page corrupt");
-        return;
-    }
-    let vlen = u32::from_le_bytes([
-        bf.page[voff],
-        bf.page[voff + 1],
-        bf.page[voff + 2],
-        bf.page[voff + 3],
-    ]) as usize;
-    let rend = voff + 4 + vlen;
-    if rend > page_len || klen < sql_exec::KEYSPACE_PREFIX_LEN {
-        fault(bf, b"[ixbf] page corrupt");
-        return;
-    }
+    let mut key = [0u8; MAX_KV_KEY];
+    let kn = index_descr_key(&mut key, bf.d.index_id);
+    send_get(bf, kn, &key, S_CHECK);
+}
+
+/// Add the entry of the row at `page_at`: the offset of the row after it,
+/// or `None` when it does not fit.
+fn add_entry(bf: &mut BfState) -> Result<Option<usize>, &'static [u8]> {
+    let (row_key, row, next) =
+        scan_record(&bf.page[..bf.page_len], bf.page_at).ok_or(&b"[ixbf] page corrupt"[..])?;
     // The row's PRIMARY KEY is its user-key body (past the keyspace).
-    let mut pk = [0u8; relational::MAX_PRIMARY_KEY_LEN];
-    let pk_len = klen - sql_exec::KEYSPACE_PREFIX_LEN;
-    if pk_len > pk.len() {
-        fault(bf, b"[ixbf] pk oversize");
-        return;
-    }
-    let pk_at = koff + sql_exec::KEYSPACE_PREFIX_LEN;
-    pk[..pk_len].copy_from_slice(&bf.page[pk_at..pk_at + pk_len]);
-    // The indexed column's value from the row payload.
-    let col_id = bf.d.key_columns()[0];
-    let Some(col) = bf.td.column(col_id) else {
-        fault(bf, b"[ixbf] column gone");
-        return;
-    };
-    let ty = col.ty;
-    let mut rowbuf = [0u8; PAGE_BUF];
-    rowbuf[..vlen].copy_from_slice(&bf.page[voff + 4..voff + 4 + vlen]);
-    let value = match relational::row_lookup(&rowbuf[..vlen], col_id, ty) {
+    let pk = row_key
+        .get(sql_exec::KEYSPACE_PREFIX_LEN..)
+        .ok_or(&b"[ixbf] page corrupt"[..])?;
+    let col =
+        bf.d.key_columns()
+            .first()
+            .and_then(|&id| bf.td.column(id))
+            .ok_or(&b"[ixbf] column gone"[..])?;
+    let value = match relational::row_lookup(row, col.column_id, col.ty) {
         Some(relational::ColumnLookup::Present(v)) => v,
         Some(relational::ColumnLookup::Absent) => Value::Null,
-        None => {
-            fault(bf, b"[ixbf] row corrupt");
-            return;
-        }
+        None => return Err(b"[ixbf] row corrupt"),
     };
-    let mut valbuf = [0u8; relational::MAX_INDEX_VALUE_LEN];
-    let Some(ivn) = relational::encode_index_value(&mut valbuf, &[ty], &[value]) else {
-        fault(bf, b"[ixbf] value encode");
-        return;
-    };
-    let mut ebody =
-        [0u8; relational::INDEX_ID_LEN + 2 * relational::MAX_INDEX_VALUE_LEN + 2 * 512 + 4];
-    let Some(en) =
-        relational::index_user_key(bf.d.index_id, &valbuf[..ivn], &pk[..pk_len], &mut ebody)
-    else {
-        fault(bf, b"[ixbf] entry key");
-        return;
-    };
-    let mut ekey = [0u8; MAX_KV_KEY + 64];
-    let Some(ekn) = kv_key(&mut ekey, relational::KS_RELATIONAL_INDEX, &ebody[..en]) else {
-        fault(bf, b"[ixbf] entry wrap");
-        return;
-    };
-    // Consume the pair BEFORE sending: a full channel retries the SAME
-    // page from the durable cursor, which re-puts idempotently.
-    bf.page_at = rend as u16;
-    bf.page_pairs -= 1;
-    let mut k = [0u8; MAX_KV_KEY + 64];
-    k[..ekn].copy_from_slice(&ekey[..ekn]);
-    let Some(bn) = stage_put(bf, &k[..ekn], &[]) else {
-        fault(bf, b"[ixbf] entry stage");
-        return;
-    };
-    let _ = kv_send(bf, KV_OP_PUT, bn, S_ENTRY);
+    let mut val = [0u8; relational::MAX_INDEX_VALUE_LEN];
+    let vn = relational::encode_index_value(&mut val, &[col.ty], &[value])
+        .ok_or(&b"[ixbf] value encode"[..])?;
+    let mut body = [0u8; MAX_KV_KEY];
+    let mut key = [0u8; MAX_KV_KEY];
+    let kn = relational::index_user_key(bf.d.index_id, &val[..vn], pk, &mut body)
+        .and_then(|n| kv_key(&mut key, relational::KS_RELATIONAL_INDEX, &body[..n]))
+        .ok_or(&b"[ixbf] entry key"[..])?;
+    let fits = bf.txn.unchanged_since(row_key, bf.page_revision) && bf.txn.put(&key[..kn], &[]);
+    Ok(fits.then_some(next))
 }
 
-/// The whole span is indexed: flip the descriptor to Public.
+fn send_txn(bf: &mut BfState, next: u8) {
+    match bf.txn.encode(&mut bf.env[BODY_AT..]) {
+        Some(bn) => kv_send(bf, KV_OP_TXN, bn, next),
+        None => fault(bf, b"[ixbf] txn stage"),
+    }
+}
+
+fn on_entries(bf: &mut BfState, result: u8, body: &[u8]) {
+    match (result, body.first()) {
+        (KV_RESULT_TXN, Some(1)) => {
+            bf.m_indexed = bf.m_indexed.wrapping_add(u64::from(bf.batch_rows));
+            send_entries(bf);
+        }
+        // A writer changed one of the rows since the scan. Read the span
+        // again: entries already written are written the same.
+        (KV_RESULT_TXN, _) => send_row_scan(bf),
+        _ => fault(bf, b"[ixbf] entry write failed"),
+    }
+}
+
+/// The span is indexed. Persist where the next begins, unless the index
+/// was dropped meanwhile.
+fn on_check(bf: &mut BfState, result: u8) {
+    match result {
+        KV_RESULT_OK => {}
+        KV_RESULT_NOT_FOUND => return send_sweep_scan(bf, 0),
+        _ => return fault(bf, b"[ixbf] descriptor read failed"),
+    }
+    if !bf.walk.advance() {
+        publish(bf);
+        return;
+    }
+    let mut key = [0u8; MAX_KV_KEY];
+    let mut from = [0u8; MAX_KV_KEY];
+    let n = bf.walk.done_below().len();
+    from[..n].copy_from_slice(bf.walk.done_below());
+    let staged =
+        job_key(&mut key, bf.d.index_id).and_then(|kn| stage_put(bf, &key[..kn], &from[..n]));
+    match staged {
+        Some(bn) => kv_send(bf, KV_OP_PUT, bn, S_SAVE),
+        None => fault(bf, b"[ixbf] job persist stage"),
+    }
+}
+
+/// Every row is indexed: flip the descriptor to Public, if it is there.
 fn publish(bf: &mut BfState) {
-    bf.d.phase = relational::SchemaPhase::Public;
+    let mut d = bf.d;
+    d.phase = relational::SchemaPhase::Public;
     let mut rec = [0u8; 512];
-    let Some(rn) = bf.d.encode(&mut rec) else {
+    let mut key = [0u8; MAX_KV_KEY];
+    let (Some(rn), Some(kn)) = (d.encode(&mut rec), index_descr_key(&mut key, d.index_id)) else {
         fault(bf, b"[ixbf] descr encode");
         return;
     };
-    let mut key = [0u8; MAX_KV_KEY];
-    let Some(kn) = index_descr_key(&mut key, bf.d.index_id) else {
-        fault(bf, b"[ixbf] descr key");
-        return;
-    };
-    let mut k = [0u8; MAX_KV_KEY];
-    k[..kn].copy_from_slice(&key[..kn]);
-    let Some(bn) = stage_put(bf, &k[..kn], &rec[..rn]) else {
+    bf.txn.clear();
+    if bf.txn.compare(kv_txn::CMP_MOD_GREATER, &key[..kn], 0) && bf.txn.put(&key[..kn], &rec[..rn])
+    {
+        send_txn(bf, S_PUBLISH);
+    } else {
         fault(bf, b"[ixbf] descr stage");
-        return;
-    };
-    let _ = kv_send(bf, KV_OP_PUT, bn, S_PUBLISH);
+    }
 }
 
-fn on_kv_response(bf: &mut BfState, result: u8, body: &[u8]) {
+fn on_publish(bf: &mut BfState, result: u8, body: &[u8]) {
+    match (result, body.first()) {
+        (KV_RESULT_TXN, Some(1)) => {}
+        (KV_RESULT_TXN, _) => return send_sweep_scan(bf, 0), // dropped
+        _ => return fault(bf, b"[ixbf] publish failed"),
+    }
+    bf.m_published = bf.m_published.wrapping_add(1);
+    if !bf.syscalls.is_null() {
+        let msg = b"[ixbf] index published";
+        unsafe { dev_log(&*bf.syscalls, 2, msg.as_ptr(), msg.len()) };
+    }
+    send_job_delete(bf);
+}
+
+/// The build is over, one way or the other: its resume key goes.
+fn send_job_delete(bf: &mut BfState) {
+    let mut key = [0u8; MAX_KV_KEY];
+    let staged = job_key(&mut key, bf.d.index_id).and_then(|kn| stage_delete_one(bf, &key[..kn]));
+    match staged {
+        Some(bn) => kv_send(bf, KV_OP_DELETE, bn, S_CLEANUP),
+        None => fault(bf, b"[ixbf] job delete stage"),
+    }
+}
+
+/// The index was dropped: look for entries written behind the drop.
+fn send_sweep_scan(bf: &mut BfState, cursor: u64) {
+    let mut start = [0u8; MAX_KV_KEY];
+    let mut end = [0u8; MAX_KV_KEY];
+    let staged = entry_bounds(bf.d.index_id, &mut start, &mut end)
+        .and_then(|(sn, en)| stage_scan(bf, &start[..sn], &end[..en], cursor, PAGE_LIMIT));
+    match staged {
+        Some(bn) => kv_send(bf, KV_OP_RANGE_SCAN, bn, S_SWEEP),
+        None => fault(bf, b"[ixbf] sweep stage"),
+    }
+}
+
+/// Delete the page's entries and look again from the start, until there
+/// are none.
+fn on_sweep(bf: &mut BfState, result: u8, body: &[u8]) {
+    let Some((cursor, count)) = scan_head(body).filter(|_| result == KV_RESULT_RANGE) else {
+        fault(bf, b"[ixbf] sweep scan failed");
+        return;
+    };
+    bf.txn.clear();
+    let mut at = SCAN_HEAD;
+    for _ in 0..count {
+        let Some((key, _, next)) = scan_record(body, at) else {
+            fault(bf, b"[ixbf] sweep page corrupt");
+            return;
+        };
+        if !bf.txn.delete(key) {
+            break; // the next look finds the rest
+        }
+        at = next;
+    }
+    if !bf.txn.is_empty() {
+        send_txn(bf, S_SWEEP_DEL);
+    } else if cursor != 0 {
+        send_sweep_scan(bf, cursor);
+    } else {
+        send_job_delete(bf);
+    }
+}
+
+fn on_kv_response(bf: &mut BfState, result: u8, revision: u64, body: &[u8]) {
     match bf.state {
         S_CATALOG => on_catalog(bf, result, body),
         S_TDESCR => on_tdescr(bf, result, body),
         S_JOB => on_job(bf, result, body),
-        S_SCAN => on_scan(bf, result, body),
-        S_ENTRY => {
-            if result != KV_RESULT_OK {
-                fault(bf, b"[ixbf] entry put failed");
-                return;
-            }
-            bf.m_indexed = bf.m_indexed.wrapping_add(1);
-            send_next_entry(bf);
-        }
-        S_SAVE => {
-            if result != KV_RESULT_OK {
-                fault(bf, b"[ixbf] job persist failed");
-                return;
-            }
-            if bf.cursor != 0 {
-                send_row_scan(bf);
-            } else {
-                publish(bf);
-            }
-        }
-        S_PUBLISH => {
-            if result != KV_RESULT_OK {
-                fault(bf, b"[ixbf] publish failed");
-                return;
-            }
-            bf.m_published = bf.m_published.wrapping_add(1);
-            unsafe {
-                if !bf.syscalls.is_null() {
-                    let msg = b"[ixbf] index published";
-                    dev_log(&*bf.syscalls, 2, msg.as_ptr(), msg.len());
-                }
-            }
-            // Remove the job cursor; a leftover would resume a
-            // finished build (harmless but noisy).
-            let mut key = [0u8; MAX_KV_KEY];
-            let Some(kn) = job_key(&mut key, bf.d.index_id) else {
-                fault(bf, b"[ixbf] job key");
-                return;
-            };
-            let mut k = [0u8; MAX_KV_KEY];
-            k[..kn].copy_from_slice(&key[..kn]);
-            let Some(bn) = stage_delete_one(bf, &k[..kn]) else {
-                fault(bf, b"[ixbf] job delete stage");
-                return;
-            };
-            let _ = kv_send(bf, KV_OP_DELETE, bn, S_CLEANUP);
-        }
-        S_CLEANUP => {
-            bf.state = S_IDLE;
-        }
+        S_SCAN => on_scan(bf, result, revision, body),
+        S_ENTRY => on_entries(bf, result, body),
+        S_CHECK => on_check(bf, result),
+        S_SAVE if result == KV_RESULT_OK => send_row_scan(bf),
+        S_SAVE => fault(bf, b"[ixbf] job persist failed"),
+        S_PUBLISH => on_publish(bf, result, body),
+        S_SWEEP => on_sweep(bf, result, body),
+        S_SWEEP_DEL if result == KV_RESULT_TXN => send_sweep_scan(bf, 0),
+        S_SWEEP_DEL => fault(bf, b"[ixbf] sweep delete failed"),
+        S_CLEANUP => bf.state = S_IDLE,
         _ => {}
     }
 }
@@ -658,10 +783,6 @@ pub extern "C" fn module_new(
     bf.init(sys_ptr);
     bf.kv_in = in_chan;
     bf.kv_out = out_chan;
-    unsafe {
-        let sys = &*sys_ptr;
-        bf.metrics_out = dev_channel_port(sys, 1, 1);
-    }
     0
 }
 
@@ -678,55 +799,42 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
     }
     let now = unsafe { dev_millis(&*sys_ptr) };
 
-    unsafe {
-        let sys = &*sys_ptr;
-        let mut env = [0u8; ENVELOPE_HDR + ENV_BUF];
-        if let Some((msg, len)) = read_envelope(&mut bf.kv_inbox, sys, bf.kv_in, &mut env) {
-            let payload = &env[..len];
-            if msg == MSG_KV_RESPONSE && payload.len() >= 20 {
-                let corr = u64::from_le_bytes(payload[0..8].try_into().unwrap_or([0; 8]));
-                let result = payload[9];
+    flush(bf);
+    let read = unsafe { read_envelope(&mut bf.kv_inbox, &*sys_ptr, bf.kv_in, &mut bf.scratch) };
+    if let Some((msg, len)) = read {
+        let mut payload = [0u8; wire::FRAME_PAYLOAD_MAX];
+        payload[..len].copy_from_slice(&bf.scratch[..len]);
+        let payload = &payload[..len];
+        let corr = payload
+            .get(..8)
+            .map(|b| u64::from_le_bytes(b.try_into().unwrap_or([0; 8])));
+        // A reply to a request given up on is not the one waited for.
+        if bf.state != S_IDLE && corr == Some(bf.corr) {
+            if msg == MSG_KV_PENDING {
+                bf.sent_ms = now;
+            } else if msg == MSG_KV_RESPONSE && len >= 20 {
+                let revision = u64::from_le_bytes(payload[10..18].try_into().unwrap_or([0; 8]));
                 let blen = u16::from_le_bytes([payload[18], payload[19]]) as usize;
-                if corr == bf.corr && payload.len() >= 20 + blen {
-                    let mut body = [0u8; ENV_BUF];
-                    body[..blen].copy_from_slice(&payload[20..20 + blen]);
-                    on_kv_response(bf, result, &body[..blen]);
+                if let Some(body) = payload.get(20..20 + blen) {
+                    on_kv_response(bf, payload[9], revision, body);
                 }
             }
         }
     }
 
+    if bf.state != S_IDLE && now.saturating_sub(bf.sent_ms) >= REPLY_TIMEOUT_MS {
+        fault(bf, b"[ixbf] no reply");
+    }
     if bf.state == S_IDLE && now.wrapping_sub(bf.last_poll_ms) >= POLL_MS {
         bf.last_poll_ms = now;
-        send_catalog_scan(bf);
+        send_catalog_scan(bf, 0);
     }
 
     bf.step_ctr = bf.step_ctr.wrapping_add(1);
     if bf.step_ctr.is_multiple_of(5000) {
         unsafe {
-            telemetry::emit_counters(
-                &*sys_ptr,
-                bf.metrics_out,
-                &[bf.m_indexed, bf.m_published, bf.m_errors],
-            );
+            telemetry::emit_counters(&*sys_ptr, &[bf.m_indexed, bf.m_published, bf.m_errors]);
         }
     }
     StepReturn::Continue
-}
-
-unsafe fn write_envelope(
-    sys: &SyscallTable,
-    chan: i32,
-    msg_type: u8,
-    payload_len: usize,
-    env: &mut [u8],
-) -> bool {
-    if chan < 0 || payload_len > u16::MAX as usize {
-        return false;
-    }
-    env[0] = msg_type;
-    env[1] = (payload_len & 0xFF) as u8;
-    env[2] = ((payload_len >> 8) & 0xFF) as u8;
-    let total = wire::ENVELOPE_HDR + payload_len;
-    (sys.channel_write)(chan, env.as_mut_ptr(), total) == total as i32
 }

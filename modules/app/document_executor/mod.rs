@@ -101,6 +101,14 @@ pub mod doc_codec;
 
 use doc_exec::doc_fields;
 
+#[path = "../../common/doc_txn.rs"]
+pub mod doc_txn;
+use doc_txn::{add_entry, index_entry_key, kv_key, txn_indexes, StageError, Txn};
+
+#[path = "../../common/doc_upload.rs"]
+pub mod doc_upload;
+use doc_upload::{Taken, Upload};
+
 #[path = "../../common/telemetry.rs"]
 pub mod telemetry;
 
@@ -110,7 +118,7 @@ use envelope::{read_envelope, Inbox, ENVELOPE_HDR};
 
 use doc_exec::doc_catalog::{
     self, catalog_name_key, catalog_names_prefix, catalog_seq_key, set_descriptor_id,
-    set_index_ids, Descriptor, DescriptorWriter, FORM_TEXT, GEN_NOW, MAX_DESCRIPTOR_LEN,
+    set_index_ids, Descriptor, DescriptorWriter, Existing, FORM_TEXT, GEN_NOW, MAX_DESCRIPTOR_LEN,
 };
 use doc_exec::doc_fields::{
     self as fields, Actor, Applied, FieldError, Owners, Schema, Scratch, Unowned, NO_OWNERS,
@@ -291,7 +299,7 @@ struct Follow {
     live: bool,
     dirty: bool,
     src: u8,
-    conn: u8,
+    conn: u32,
     corr: u64,
     cursor: u64,
     req_len: u16,
@@ -313,7 +321,7 @@ struct Queued {
 struct ExecState {
     syscalls: *const SyscallTable,
     // Inputs: dialect_in[0], dialect2_in[1], kv_in[2]
-    // Outputs: dialect_out[0], dialect2_out[1], kv_out[2], metrics[3]
+    // Outputs: dialect_out[0], dialect2_out[1], kv_out[2]
     d_in: [i32; 2],
     d_out: [i32; 2],
     kv_in: i32,
@@ -322,7 +330,6 @@ struct ExecState {
     d_inbox: [Inbox; 2],
     kv_inbox: Inbox,
     changes_inbox: Inbox,
-    metrics_out: i32,
     timer_handle: i32,
     inflight_since_ms: u64,
     kv_corr: u64,
@@ -405,6 +412,8 @@ struct ExecState {
     /// What a drop answers when its pages are done (a failed index build
     /// withdraws its entries, then refuses).
     drop_outcome: u8,
+    /// The drop in hand withdraws an unfinished build, to start it again.
+    ix_rebuild: bool,
     /// A scan's plan, decided on its first page: the index it reads (0: the
     /// collection), whether unique, and the values it looks up; the index
     /// entry in hand (a resume starts after it).
@@ -470,12 +479,16 @@ struct ExecState {
 
     // ── Messages past one frame (`wire::MSG_PART`) ──
     /// A request arriving in parts — one at a time, from either dialect —
-    /// each dialect's reassembly, and a whole one waiting to become the
-    /// job (0: none).
+    /// and a whole one waiting to become the job (0: none).
     inbox: DocBuf<REQ_BUF>,
-    parts_in: [wire::Reassembly; 2],
+    upload: Upload,
     inbox_src: u8,
     inbox_ready: usize,
+    /// The answer to a request that never became the job, until its channel
+    /// takes it: requests are not read meanwhile, so one is enough.
+    refusal: [u8; wire::ENVELOPE_HDR + DOC_RESPONSE_HEAD],
+    refusal_src: u8,
+    refusal_owed: bool,
     /// The answer leaving: whole in one frame, or in parts; kept until
     /// its channel takes all of it. No job starts meanwhile (it would
     /// write `resp`).
@@ -498,6 +511,9 @@ struct ExecState {
     /// none), the next to consider, when every followed watch was last read
     /// again, and how often it is (param `follow_heal_ms`).
     follow_job: u8,
+    /// The connection of the job in flight ended: a watch it asked to
+    /// follow is not kept.
+    job_ended: bool,
     follow_rr: u8,
     follow_healed_at: u64,
     follow_heal_every: u64,
@@ -537,13 +553,6 @@ unsafe fn write_envelope(
     env[2] = ((payload_len >> 8) & 0xFF) as u8;
     let total = wire::ENVELOPE_HDR + payload_len;
     (sys.channel_write)(chan, env.as_mut_ptr(), total) == total as i32
-}
-
-fn put(out: &mut [u8], at: &mut usize, b: &[u8]) -> Option<()> {
-    let d = out.get_mut(*at..*at + b.len())?;
-    d.copy_from_slice(b);
-    *at += b.len();
-    Some(())
 }
 
 // ── Messages (each its own function: PIC relocates no slice tables) ───
@@ -658,12 +667,12 @@ fn reason_message(r: Reason) -> &'static [u8] {
 fn resp_begin(exec: &mut ExecState) {
     let at = wire::ENVELOPE_HDR;
     let corr = u64::from_le_bytes(exec.req[0..8].try_into().unwrap_or([0; 8]));
-    let conn = exec.req[13];
-    exec.resp[at..at + 8].copy_from_slice(&corr.to_le_bytes());
-    exec.resp[at + 8] = conn;
-    exec.resp[at + 9] = OUT_OK;
-    exec.resp[at + 10] = 0;
-    exec.resp[at + 11..at + 19].copy_from_slice(&0u64.to_le_bytes());
+    let conn = conn_at(&exec.req, REQUEST_CONN_AT).unwrap_or(0);
+    let head = &mut exec.resp[at..at + DOC_RESPONSE_HEAD];
+    head.fill(0);
+    head[..8].copy_from_slice(&corr.to_le_bytes());
+    head[RESPONSE_CONN_AT..RESPONSE_OUTCOME_AT].copy_from_slice(&conn.to_le_bytes());
+    head[RESPONSE_OUTCOME_AT] = OUT_OK;
     exec.resp_len = DOC_RESPONSE_HEAD;
     exec.resp_overflow = false;
     exec.resp_flags = 0;
@@ -715,10 +724,12 @@ fn resp_send(exec: &mut ExecState, outcome: u8, flags: u8, revision: u64) {
         return;
     }
     let at = wire::ENVELOPE_HDR;
-    exec.resp[at + 9] = outcome;
+    exec.resp[at + RESPONSE_OUTCOME_AT] = outcome;
     let dry = req_flags(exec) & FLAG_DRY_RUN != 0;
-    exec.resp[at + 10] = flags | exec.resp_flags | if dry { RFLAG_DRY_RUN } else { 0 };
-    exec.resp[at + 11..at + 19].copy_from_slice(&revision.to_le_bytes());
+    exec.resp[at + RESPONSE_FLAGS_AT] =
+        flags | exec.resp_flags | if dry { RFLAG_DRY_RUN } else { 0 };
+    exec.resp[at + RESPONSE_REVISION_AT..at + DOC_RESPONSE_HEAD]
+        .copy_from_slice(&revision.to_le_bytes());
     if outcome != OUT_OK {
         exec.m_errors = exec.m_errors.wrapping_add(1);
     }
@@ -770,39 +781,24 @@ fn flush_answer(exec: &mut ExecState) {
 }
 
 /// One `MSG_PART` from dialect `src`: into the inbox, which holds one
-/// request at a time; another request arriving in parts meanwhile is
-/// answered busy from its first part (which begins with its head).
-fn on_part(exec: &mut ExecState, src: u8, payload: &[u8]) {
-    let s = (src & 1) as usize;
-    let first = payload.get(4..8) == Some(&[0, 0, 0, 0][..]);
-    let head = payload.get(wire::PART_HEAD..).unwrap_or(&[]);
-    let other = s ^ 1;
-    let taken = exec.inbox_ready != 0 || exec.parts_in[other].active();
-    if first && taken {
-        exec.parts_in[s].reset();
-        exec.m_queue_rejects = exec.m_queue_rejects.wrapping_add(1);
-        reject_now(exec, src, head, OUT_BUSY);
-        return;
-    }
-    let r = {
-        let ExecState {
-            parts_in, inbox, ..
-        } = &mut *exec;
-        parts_in[s].take(payload, inbox)
-    };
-    match r {
-        Ok(Some((MSG_DOC_REQUEST, n))) => {
+/// request at a time (`doc_upload.rs`).
+fn on_part(exec: &mut ExecState, src: u8, payload: &[u8], now: u64) {
+    let free = exec.inbox_ready == 0;
+    let ExecState { upload, inbox, .. } = &mut *exec;
+    match upload.take(src, MSG_DOC_REQUEST, payload, inbox, free, now) {
+        Taken::More => {}
+        Taken::Whole(n) => {
             exec.inbox_ready = n;
             exec.inbox_src = src;
         }
-        Ok(_) => {}
-        // Past what this build takes: refused whole, from its first part.
-        Err(wire::PartError::TooLarge) if first => {
-            exec.m_errors = exec.m_errors.wrapping_add(1);
-            reject_now(exec, src, head, OUT_TOO_LARGE);
+        Taken::Refused(outcome, head) => {
+            if outcome == OUT_BUSY {
+                exec.m_queue_rejects = exec.m_queue_rejects.wrapping_add(1);
+            } else {
+                exec.m_errors = exec.m_errors.wrapping_add(1);
+            }
+            reject_now(exec, src, &head, outcome);
         }
-        // A broken sequence: the sender's watchdog answers it.
-        Err(_) => {}
     }
 }
 
@@ -822,6 +818,14 @@ fn fail_plain(exec: &mut ExecState, outcome: u8) {
     resp_send(exec, outcome, 0, 0);
 }
 
+/// Answer a write that could not be staged.
+fn fail_stage(exec: &mut ExecState, index: u32, e: StageError) {
+    match e {
+        StageError::Op(e) => fail_op(exec, index, &[], e),
+        StageError::Taken => fail(exec, OUT_EXISTS, index, &[], msg_unique()),
+    }
+}
+
 fn fail_op(exec: &mut ExecState, index: u32, path: &[u8], e: OpError) {
     let outcome = if e.reason == Reason::TooLarge {
         OUT_TOO_LARGE
@@ -837,6 +841,9 @@ fn store_outcome(result: u8) -> u8 {
         KV_RESULT_TOO_LARGE => OUT_TOO_LARGE,
         KV_RESULT_QUOTA => OUT_BUSY,
         KV_RESULT_COMPACTED => OUT_COMPACTED,
+        // Another transaction holds the key and has not decided.
+        types::KV_RESULT_TXN_PENDING => OUT_CONFLICT,
+        types::KV_RESULT_OUTCOME_UNKNOWN => OUT_UNKNOWN,
         _ => OUT_UNAVAILABLE,
     }
 }
@@ -860,6 +867,10 @@ fn follow_answered(exec: &mut ExecState, outcome: u8, flags: &mut u8, revision: 
         return true;
     }
     let held = job.checked_sub(1).map(|i| i as usize);
+    if exec.job_ended || held.is_some_and(|i| !exec.follows[i].live) {
+        // Cancelled, or its client left, while it was being read.
+        return false;
+    }
     if outcome != OUT_OK {
         if let Some(i) = held {
             exec.follows[i].live = false;
@@ -867,8 +878,7 @@ fn follow_answered(exec: &mut ExecState, outcome: u8, flags: &mut u8, revision: 
         return true;
     }
     let slot = match held {
-        Some(i) if exec.follows[i].live => i,
-        Some(_) => return false,
+        Some(i) => i,
         None => match follow_register(exec) {
             Some(i) => i,
             None => return true,
@@ -908,7 +918,7 @@ fn follow_register(exec: &mut ExecState) -> Option<usize> {
     }
     f.req_len = at as u16;
     f.corr = u64::from_le_bytes(head.get(..8)?.try_into().ok()?);
-    f.conn = *head.get(13)?;
+    f.conn = conn_at(head, REQUEST_CONN_AT)?;
     f.src = src;
     put_at(&mut f.start, 0, start.get(..sn)?)?;
     f.start_len = sn as u16;
@@ -929,7 +939,7 @@ fn put_at(dst: &mut [u8], at: usize, src: &[u8]) -> Option<()> {
 }
 
 /// End the followed watch `corr` / `conn` of dialect `src`.
-fn follow_cancel(exec: &mut ExecState, src: u8, corr: u64, conn: u8) {
+fn follow_cancel(exec: &mut ExecState, src: u8, corr: u64, conn: u32) {
     for f in exec.follows.iter_mut() {
         if f.live && f.src == src && f.corr == corr && f.conn == conn {
             f.live = false;
@@ -940,6 +950,35 @@ fn follow_cancel(exec: &mut ExecState, src: u8, corr: u64, conn: u8) {
     // once rather than by waiting for a re-read that might push.
     let live = exec.follows.iter().filter(|f| f.live).count();
     log_count(exec, b"[docx] follow cancelled; live=", live as u64);
+}
+
+/// Connection `conn` of dialect `src` is gone: nothing is followed for it
+/// any more, nor will be from a watch of its own still queued or in
+/// flight. What else it asked for runs; its answers find no one.
+fn on_session_end(exec: &mut ExecState, src: u8, conn: u32) {
+    exec.upload.end(src, conn);
+    for f in exec.follows.iter_mut() {
+        f.live &= f.src != src || f.conn != conn;
+    }
+    exec.job_ended |=
+        exec.busy() && exec.src == src && conn_at(&exec.req, REQUEST_CONN_AT) == Some(conn);
+    let mut kept = 0;
+    for i in 0..exec.queue_len {
+        let q = &exec.queue[i];
+        let gone = q.src == src
+            && conn_at(&q.buf, REQUEST_CONN_AT) == Some(conn)
+            && q.buf[REQUEST_OP_AT] == OP_WATCH;
+        if gone {
+            continue;
+        }
+        if kept != i {
+            exec.queue[kept] = exec.queue[i];
+        }
+        kept += 1;
+    }
+    exec.queue_len = kept;
+    let live = exec.follows.iter().filter(|f| f.live).count();
+    log_count(exec, b"[docx] session ended; live=", live as u64);
 }
 
 /// `<prefix><n>` on the module log.
@@ -1060,7 +1099,7 @@ unsafe fn follow_step(exec: &mut ExecState, sys: &SyscallTable) {
 /// in flight (`req`) is not rewritten while a phase reads it
 /// ([`req_view`]).
 fn start_queued(exec: &mut ExecState) {
-    if exec.busy() || exec.out_active {
+    if exec.busy() || exec.out_active || exec.refusal_owed {
         return;
     }
     if exec.inbox_ready != 0 {
@@ -1220,7 +1259,7 @@ fn kv_emit(exec: &mut ExecState, op: u8, body_len: usize, next: u8) {
     exec.env[at..at + 8].copy_from_slice(&exec.kv_corr.to_le_bytes());
     exec.env[at + 8] = PROTO_INTERNAL_SQL;
     exec.env[at + 9..at + 13].copy_from_slice(&tenant.to_le_bytes());
-    exec.env[at + 13] = exec.req[13];
+    exec.env[at + 13] = exec.req[REQUEST_CONN_AT];
     exec.env[at + 14] = types::REQ_LINEARIZABLE;
     exec.env[at + 15] = op;
     exec.env[at + 16..at + 18].copy_from_slice(&(body_len as u16).to_le_bytes());
@@ -1295,15 +1334,6 @@ fn disarm_watchdog(exec: &mut ExecState) {
     }
 }
 
-/// `[keyspace:u32 BE][body]`, the model keyspace riding the user key.
-fn kv_key(out: &mut [u8], keyspace: u32, body: &[u8]) -> Option<usize> {
-    let n = 4 + body.len();
-    let d = out.get_mut(..n)?;
-    d[..4].copy_from_slice(&keyspace.to_be_bytes());
-    d[4..].copy_from_slice(body);
-    Some(n)
-}
-
 /// Stage a `KV_OP_RANGE_META` body: `[start, end)` (etcd spans: `end`
 /// empty = the one key, `[0]` = every key from `start`), at a revision,
 /// limited.
@@ -1316,15 +1346,15 @@ fn stage_range_meta(
 ) -> Option<usize> {
     let mut p = BODY_AT;
     let e = &mut exec.env;
-    put(e, &mut p, &(start.len() as u16).to_le_bytes())?;
-    put(e, &mut p, start)?;
-    put(e, &mut p, &(end.len() as u16).to_le_bytes())?;
-    put(e, &mut p, end)?;
-    put(e, &mut p, &at_rev.to_le_bytes())?;
-    put(e, &mut p, &limit.to_le_bytes())?;
+    doc_txn::put(e, &mut p, &(start.len() as u16).to_le_bytes())?;
+    doc_txn::put(e, &mut p, start)?;
+    doc_txn::put(e, &mut p, &(end.len() as u16).to_le_bytes())?;
+    doc_txn::put(e, &mut p, end)?;
+    doc_txn::put(e, &mut p, &at_rev.to_le_bytes())?;
+    doc_txn::put(e, &mut p, &limit.to_le_bytes())?;
     // flags 0, sort by key ascending, no revision bounds.
-    put(e, &mut p, &[0, 0, 0])?;
-    put(e, &mut p, &[0u8; 32])?;
+    doc_txn::put(e, &mut p, &[0, 0, 0])?;
+    doc_txn::put(e, &mut p, &[0u8; 32])?;
     Some(p - BODY_AT)
 }
 
@@ -1480,11 +1510,11 @@ fn key_for(desc: &Descriptor<'_>, doc: Value<'_>, out: &mut [u8]) -> Option<usiz
 // ── Request access ────────────────────────────────────────────────────
 
 fn req_op(exec: &ExecState) -> u8 {
-    exec.req[14]
+    exec.req[REQUEST_OP_AT]
 }
 
 fn req_flags(exec: &ExecState) -> u8 {
-    exec.req[15]
+    exec.req[REQUEST_FLAGS_AT]
 }
 
 /// Copy `src` into the hold buffer `dst` and view it past the borrow of
@@ -1529,6 +1559,10 @@ fn req_view<'a>(exec: &ExecState) -> &'a [u8] {
 // ── Jobs ──────────────────────────────────────────────────────────────
 
 fn on_request(exec: &mut ExecState, src: u8, payload: &[u8]) {
+    if let Some(conn) = session_ended(payload) {
+        on_session_end(exec, src, conn);
+        return;
+    }
     if exec.busy() || exec.out_active || exec.inbox_ready != 0 {
         if exec.queue_len >= QUEUE_DEPTH || payload.len() > DOC_REQUEST_MAX {
             exec.m_queue_rejects = exec.m_queue_rejects.wrapping_add(1);
@@ -1550,18 +1584,36 @@ fn reject_now(exec: &mut ExecState, src: u8, payload: &[u8], outcome: u8) {
     if payload.len() < DOC_REQUEST_HEAD {
         return;
     }
-    let at = wire::ENVELOPE_HDR;
-    let mut env = [0u8; wire::ENVELOPE_HDR + DOC_RESPONSE_HEAD];
-    env[at..at + 8].copy_from_slice(&payload[0..8]);
-    env[at + 8] = payload[13];
-    env[at + 9] = outcome;
-    unsafe {
-        let sys = exec.syscalls;
-        if !sys.is_null() {
-            let dest = exec.d_out[(src as usize) & 1];
-            let _ = write_envelope(&*sys, dest, MSG_DOC_RESPONSE, DOC_RESPONSE_HEAD, &mut env);
-        }
+    let mut head = [0u8; DOC_RESPONSE_HEAD];
+    head[..RESPONSE_CONN_AT].copy_from_slice(&payload[..8]);
+    head[RESPONSE_CONN_AT..RESPONSE_OUTCOME_AT]
+        .copy_from_slice(&payload[REQUEST_CONN_AT..REQUEST_OP_AT]);
+    head[RESPONSE_OUTCOME_AT] = outcome;
+    exec.refusal[wire::ENVELOPE_HDR..].copy_from_slice(&head);
+    exec.refusal_src = src;
+    exec.refusal_owed = true;
+    flush_refusal(exec);
+}
+
+/// Send the refusal owed, once no answer is part-way out: a client reads
+/// its answers as one run of bytes.
+fn flush_refusal(exec: &mut ExecState) {
+    if !exec.refusal_owed || exec.out_active || exec.syscalls.is_null() {
+        return;
     }
+    let dest = exec.d_out[(exec.refusal_src as usize) & 1];
+    // SAFETY: the module's syscall table.
+    let sent = unsafe {
+        write_envelope(
+            &*exec.syscalls,
+            dest,
+            MSG_DOC_RESPONSE,
+            DOC_RESPONSE_HEAD,
+            &mut exec.refusal,
+        )
+    };
+    // A dialect that is not wired is owed nothing.
+    exec.refusal_owed = !sent && dest >= 0;
 }
 
 fn begin_job(exec: &mut ExecState, src: u8, payload: &[u8]) {
@@ -1572,6 +1624,7 @@ fn begin_job(exec: &mut ExecState, src: u8, payload: &[u8]) {
     }
     exec.m_ops = exec.m_ops.wrapping_add(1);
     exec.src = src;
+    exec.job_ended = false;
     exec.req_len = payload.len() as u32;
     exec.req[..payload.len()].copy_from_slice(payload);
     exec.doc_index = 0;
@@ -1589,6 +1642,7 @@ fn begin_job(exec: &mut ExecState, src: u8, payload: &[u8]) {
     exec.drop_stage = 0;
     exec.drop_only = 0;
     exec.drop_outcome = OUT_OK;
+    exec.ix_rebuild = false;
     exec.ix_id = 0;
     exec.plan_decided = false;
     exec.plan_ix = 0;
@@ -1765,9 +1819,9 @@ fn coll_create(exec: &mut ExecState) {
         .and_then(|r| r.descriptor())
         .map_or(0, |d| d.indexes().count()) as i64;
     let mut p = BODY_AT;
-    let ok = put(&mut exec.env, &mut p, &(kn as u16).to_le_bytes()).is_some()
-        && put(&mut exec.env, &mut p, &k[..kn]).is_some()
-        && put(&mut exec.env, &mut p, &ids.to_le_bytes()).is_some();
+    let ok = doc_txn::put(&mut exec.env, &mut p, &(kn as u16).to_le_bytes()).is_some()
+        && doc_txn::put(&mut exec.env, &mut p, &k[..kn]).is_some()
+        && doc_txn::put(&mut exec.env, &mut p, &ids.to_le_bytes()).is_some();
     if !ok {
         fail_plain(exec, OUT_UNAVAILABLE);
         return;
@@ -2021,6 +2075,11 @@ fn coll_drop_page(exec: &mut ExecState) {
     };
     let Some((sn, en)) = span else {
         // Every span is empty: the drop is done.
+        if exec.ix_rebuild {
+            exec.ix_rebuild = false;
+            allocate_id(exec, P_IX_ALLOC);
+            return;
+        }
         match exec.drop_outcome {
             OUT_OK => resp_send(exec, OUT_OK, 0, 0),
             OUT_EXISTS => fail(exec, OUT_EXISTS, 0, &[], msg_unique()),
@@ -2054,16 +2113,16 @@ fn on_coll_drop_scan(exec: &mut ExecState, result: u8, body: &[u8]) {
     let mut p = BODY_AT;
     let e = &mut exec.env;
     let ok = (|| {
-        put(e, &mut p, &0u16.to_le_bytes())?;
-        put(e, &mut p, &kvs.count.to_le_bytes())?;
+        doc_txn::put(e, &mut p, &0u16.to_le_bytes())?;
+        doc_txn::put(e, &mut p, &kvs.count.to_le_bytes())?;
         for (k, _, _) in kvs.entries() {
-            put(e, &mut p, &[types::KV_OP_DELETE])?;
-            put(e, &mut p, &((4 + k.len()) as u16).to_le_bytes())?;
-            put(e, &mut p, &1u16.to_le_bytes())?;
-            put(e, &mut p, &(k.len() as u16).to_le_bytes())?;
-            put(e, &mut p, k)?;
+            doc_txn::put(e, &mut p, &[types::KV_OP_DELETE])?;
+            doc_txn::put(e, &mut p, &((4 + k.len()) as u16).to_le_bytes())?;
+            doc_txn::put(e, &mut p, &1u16.to_le_bytes())?;
+            doc_txn::put(e, &mut p, &(k.len() as u16).to_le_bytes())?;
+            doc_txn::put(e, &mut p, k)?;
         }
-        put(e, &mut p, &0u16.to_le_bytes())
+        doc_txn::put(e, &mut p, &0u16.to_le_bytes())
     })();
     if ok.is_none() {
         fail_plain(exec, OUT_UNAVAILABLE);
@@ -2086,25 +2145,25 @@ fn stage_txn_put(
     let mut p = BODY_AT;
     let e = &mut exec.env;
     let vlen = value.len() + prefix.is_some() as usize;
-    put(e, &mut p, &1u16.to_le_bytes())?;
-    put(e, &mut p, &[TXN_CMP_MOD_EQUAL])?;
-    put(e, &mut p, &(key.len() as u16).to_le_bytes())?;
-    put(e, &mut p, key)?;
-    put(e, &mut p, &rev.to_le_bytes())?;
-    put(e, &mut p, &1u16.to_le_bytes())?;
+    doc_txn::put(e, &mut p, &1u16.to_le_bytes())?;
+    doc_txn::put(e, &mut p, &[TXN_CMP_MOD_EQUAL])?;
+    doc_txn::put(e, &mut p, &(key.len() as u16).to_le_bytes())?;
+    doc_txn::put(e, &mut p, key)?;
+    doc_txn::put(e, &mut p, &rev.to_le_bytes())?;
+    doc_txn::put(e, &mut p, &1u16.to_le_bytes())?;
     let put_len = 2 + key.len() + 4 + vlen + 1 + 8;
-    put(e, &mut p, &[types::KV_OP_PUT])?;
-    put(e, &mut p, &u16::try_from(put_len).ok()?.to_le_bytes())?;
-    put(e, &mut p, &(key.len() as u16).to_le_bytes())?;
-    put(e, &mut p, key)?;
-    put(e, &mut p, &(vlen as u32).to_le_bytes())?;
+    doc_txn::put(e, &mut p, &[types::KV_OP_PUT])?;
+    doc_txn::put(e, &mut p, &u16::try_from(put_len).ok()?.to_le_bytes())?;
+    doc_txn::put(e, &mut p, &(key.len() as u16).to_le_bytes())?;
+    doc_txn::put(e, &mut p, key)?;
+    doc_txn::put(e, &mut p, &(vlen as u32).to_le_bytes())?;
     if let Some(b) = prefix {
-        put(e, &mut p, &[b])?;
+        doc_txn::put(e, &mut p, &[b])?;
     }
-    put(e, &mut p, value)?;
-    put(e, &mut p, &[0])?;
-    put(e, &mut p, &0u64.to_le_bytes())?;
-    put(e, &mut p, &0u16.to_le_bytes())?;
+    doc_txn::put(e, &mut p, value)?;
+    doc_txn::put(e, &mut p, &[0])?;
+    doc_txn::put(e, &mut p, &0u64.to_le_bytes())?;
+    doc_txn::put(e, &mut p, &0u16.to_le_bytes())?;
     Some(p - BODY_AT)
 }
 
@@ -2114,172 +2173,25 @@ fn stage_txn_delete(exec: &mut ExecState, key: &[u8], rev: Option<u64>) -> Optio
     let e = &mut exec.env;
     match rev {
         Some(r) => {
-            put(e, &mut p, &1u16.to_le_bytes())?;
-            put(e, &mut p, &[TXN_CMP_MOD_EQUAL])?;
-            put(e, &mut p, &(key.len() as u16).to_le_bytes())?;
-            put(e, &mut p, key)?;
-            put(e, &mut p, &r.to_le_bytes())?;
+            doc_txn::put(e, &mut p, &1u16.to_le_bytes())?;
+            doc_txn::put(e, &mut p, &[TXN_CMP_MOD_EQUAL])?;
+            doc_txn::put(e, &mut p, &(key.len() as u16).to_le_bytes())?;
+            doc_txn::put(e, &mut p, key)?;
+            doc_txn::put(e, &mut p, &r.to_le_bytes())?;
         }
-        None => put(e, &mut p, &0u16.to_le_bytes())?,
+        None => doc_txn::put(e, &mut p, &0u16.to_le_bytes())?,
     }
-    put(e, &mut p, &1u16.to_le_bytes())?;
-    put(e, &mut p, &[types::KV_OP_DELETE])?;
-    put(e, &mut p, &((4 + key.len()) as u16).to_le_bytes())?;
-    put(e, &mut p, &1u16.to_le_bytes())?;
-    put(e, &mut p, &(key.len() as u16).to_le_bytes())?;
-    put(e, &mut p, key)?;
-    put(e, &mut p, &0u16.to_le_bytes())?;
+    doc_txn::put(e, &mut p, &1u16.to_le_bytes())?;
+    doc_txn::put(e, &mut p, &[types::KV_OP_DELETE])?;
+    doc_txn::put(e, &mut p, &((4 + key.len()) as u16).to_le_bytes())?;
+    doc_txn::put(e, &mut p, &1u16.to_le_bytes())?;
+    doc_txn::put(e, &mut p, &(key.len() as u16).to_le_bytes())?;
+    doc_txn::put(e, &mut p, key)?;
+    doc_txn::put(e, &mut p, &0u16.to_le_bytes())?;
     Some(p - BODY_AT)
 }
 
 // ── Document transactions ─────────────────────────────────────────────
-
-/// A `KV_OP_TXN` under construction: comparisons and the THEN branch,
-/// assembled into the request body at the end — staged
-/// (`KV_OP_TXN_STAGED`: each op's length a `u32`, so a put carries a
-/// whole record), for the large-value layer to send as the `KV_OP_TXN`.
-struct Txn<'a> {
-    cmp: &'a mut [u8],
-    cl: usize,
-    cn: u16,
-    ops: &'a mut [u8],
-    ol: usize,
-    on: u16,
-}
-
-impl<'a> Txn<'a> {
-    fn new(cmp: &'a mut [u8], ops: &'a mut [u8]) -> Self {
-        Txn {
-            cmp,
-            cl: 0,
-            cn: 0,
-            ops,
-            ol: 0,
-            on: 0,
-        }
-    }
-
-    /// The key's mod revision must be `rev` (0: absent).
-    fn cmp(&mut self, key: &[u8], rev: u64) -> Option<()> {
-        let c = &mut *self.cmp;
-        put(c, &mut self.cl, &[TXN_CMP_MOD_EQUAL])?;
-        put(c, &mut self.cl, &(key.len() as u16).to_le_bytes())?;
-        put(c, &mut self.cl, key)?;
-        put(c, &mut self.cl, &rev.to_le_bytes())?;
-        self.cn += 1;
-        Some(())
-    }
-
-    /// Put the value made of `parts` at `key`.
-    fn put(&mut self, key: &[u8], parts: &[&[u8]]) -> Option<()> {
-        let o = &mut *self.ops;
-        let vlen: usize = parts.iter().map(|p| p.len()).sum();
-        let body = 2 + key.len() + 4 + vlen + 1 + 8;
-        put(o, &mut self.ol, &[types::KV_OP_PUT])?;
-        put(o, &mut self.ol, &u32::try_from(body).ok()?.to_le_bytes())?;
-        put(o, &mut self.ol, &(key.len() as u16).to_le_bytes())?;
-        put(o, &mut self.ol, key)?;
-        put(o, &mut self.ol, &(vlen as u32).to_le_bytes())?;
-        for part in parts {
-            put(o, &mut self.ol, part)?;
-        }
-        put(o, &mut self.ol, &[0])?;
-        put(o, &mut self.ol, &0u64.to_le_bytes())?;
-        self.on += 1;
-        Some(())
-    }
-
-    fn del(&mut self, key: &[u8]) -> Option<()> {
-        let o = &mut *self.ops;
-        put(o, &mut self.ol, &[types::KV_OP_DELETE])?;
-        put(o, &mut self.ol, &((4 + key.len()) as u32).to_le_bytes())?;
-        put(o, &mut self.ol, &1u16.to_le_bytes())?;
-        put(o, &mut self.ol, &(key.len() as u16).to_le_bytes())?;
-        put(o, &mut self.ol, key)?;
-        self.on += 1;
-        Some(())
-    }
-
-    /// The request body at `env[BODY_AT..]`; its length.
-    fn assemble(&self, env: &mut [u8]) -> Option<usize> {
-        let mut p = BODY_AT;
-        put(env, &mut p, &self.cn.to_le_bytes())?;
-        put(env, &mut p, &self.cmp[..self.cl])?;
-        put(env, &mut p, &self.on.to_le_bytes())?;
-        put(env, &mut p, &self.ops[..self.ol])?;
-        put(env, &mut p, &0u16.to_le_bytes())?;
-        Some(p - BODY_AT)
-    }
-}
-
-/// An index entry's KV key: a unique index's names its values alone (the
-/// entry holds the document's id key), a plain index's adds the id key.
-fn index_entry_key(out: &mut [u8], index: u32, values: &[u8], idk: Option<&[u8]>) -> Option<usize> {
-    let mut body = [0u8; models::DOCUMENT_INDEX_KEY_MAX_LEN];
-    let n = match idk {
-        Some(id) => models::encode_document_index_key(&mut body, index, values, id)?,
-        None => models::encode_document_index_prefix(&mut body, index, values)?,
-    };
-    kv_key(out, models::KS_DOCUMENT_INDEX, &body[..n])
-}
-
-/// Does `doc` carry the entry `values` under `ix`?
-fn has_entry(ix: &doc_catalog::Index<'_>, doc: Option<Value<'_>>, values: &[u8]) -> bool {
-    let Some(d) = doc else { return false };
-    let mut found = false;
-    let _ = index_values(ix, d, &mut |k| {
-        found = k == values;
-        !found
-    });
-    found
-}
-
-/// Keep every index of the collection in the transaction: the entries
-/// `old` has and `new` lacks deleted, the ones `new` adds put — a unique
-/// one compared absent, so a value another document holds refuses the
-/// whole write.
-fn txn_indexes(
-    t: &mut Txn<'_>,
-    desc: &Descriptor<'_>,
-    old: Option<Value<'_>>,
-    new: Option<Value<'_>>,
-    idk: &[u8],
-) -> Result<(), OpError> {
-    let full = OpError::from(doc_tree::TreeError::Overflow);
-    for ix in desc.indexes() {
-        let unique = ix.unique();
-        let mut ok = true;
-        if let Some(o) = old {
-            index_values(&ix, o, &mut |vals| {
-                if !has_entry(&ix, new, vals) {
-                    let mut k = [0u8; KEY_MAX + 300];
-                    ok &= index_entry_key(&mut k, ix.id, vals, (!unique).then_some(idk))
-                        .and_then(|n| t.del(&k[..n]))
-                        .is_some();
-                }
-                ok
-            })?;
-        }
-        if let Some(nw) = new {
-            index_values(&ix, nw, &mut |vals| {
-                if !has_entry(&ix, old, vals) {
-                    let mut k = [0u8; KEY_MAX + 300];
-                    ok &= match index_entry_key(&mut k, ix.id, vals, (!unique).then_some(idk)) {
-                        Some(n) if unique => t.cmp(&k[..n], 0).and_then(|_| t.put(&k[..n], &[idk])),
-                        Some(n) => t.put(&k[..n], &[]),
-                        None => None,
-                    }
-                    .is_some();
-                }
-                ok
-            })?;
-        }
-        if !ok {
-            return Err(full);
-        }
-    }
-    Ok(())
-}
 
 /// The id key of a document (its id paths' values, keyed).
 fn doc_id_key(desc: &Descriptor<'_>, doc: Value<'_>, out: &mut [u8]) -> Option<usize> {
@@ -2295,8 +2207,8 @@ fn stage_doc_write(
     key: &[u8],
     rev: u64,
     new: Option<&[u8]>,
-) -> Result<usize, OpError> {
-    let full = OpError::from(doc_tree::TreeError::Overflow);
+) -> Result<usize, StageError> {
+    let full = StageError::full();
     let ExecState {
         desc,
         desc_len,
@@ -2351,7 +2263,7 @@ fn stage_doc_write(
         (Some(d), Some(o)) => {
             let head = owned_record_head(d.len()).ok_or(full)?;
             if head.len() + d.len() + o.len() > MAX_RECORD {
-                return Err(OpError::from(doc_tree::TreeError::Overflow));
+                return Err(full);
             }
             t.put(key, &[&head, d, o]).ok_or(full)?
         }
@@ -2359,7 +2271,7 @@ fn stage_doc_write(
         (None, _) => t.del(key).ok_or(full)?,
     }
     txn_indexes(&mut t, &desc, old, new_v, &idk[..il])?;
-    t.assemble(env).ok_or(full)
+    t.assemble(env, BODY_AT).ok_or(full)
 }
 
 /// Does the collection declare a unique index?
@@ -2726,9 +2638,13 @@ fn insert(exec: &mut ExecState) {
                 ol,
                 on,
             };
-            let r = t
-                .cmp(&k[..kn], 0)
-                .and_then(|_| {
+            let r = match t.claim(&k[..kn]) {
+                Err(StageError::Taken) => Err((OUT_EXISTS, msg_exists())),
+                Err(_) => Err((OUT_TOO_LARGE, msg_too_large_write())),
+                Ok(()) => Ok(()),
+            };
+            let r = r.map(|_| {
+                (|| {
                     if doc_codec::is_json(&desc) {
                         let (mut b, text) = exec.codec.split();
                         let owners = if own > 0 {
@@ -2743,15 +2659,17 @@ fn insert(exec: &mut ExecState) {
                     } else {
                         t.put(&k[..kn], &[&[FORMAT_V1], doc.bytes()])
                     }
-                })
-                .ok_or(OpError::from(doc_tree::TreeError::Overflow))
-                .and_then(|_| txn_indexes(&mut t, &desc, None, Some(doc), &idk[..il]));
+                })()
+                .ok_or(StageError::full())
+                .and_then(|_| txn_indexes(&mut t, &desc, None, Some(doc), &idk[..il]))
+            });
             (cl, cn, ol, on) = (t.cl, t.cn, t.ol, t.on);
             r
         };
-        if let Err(e) = staged {
-            fail_op(exec, i as u32, &[], e);
-            return;
+        match staged {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => return fail_stage(exec, i as u32, e),
+            Err((outcome, msg)) => return fail(exec, outcome, i as u32, &[], msg),
         }
         // The answer: the document itself when one was inserted, the ids
         // when several were.
@@ -2780,7 +2698,7 @@ fn insert(exec: &mut ExecState) {
             ol,
             on,
         };
-        t.assemble(&mut exec.env)
+        t.assemble(&mut exec.env, BODY_AT)
     };
     let Some(body) = body else {
         fail(exec, OUT_TOO_LARGE, 0, &[], msg_too_large());
@@ -3152,15 +3070,11 @@ fn preconditions_hold(exec: &mut ExecState) -> bool {
 /// A lost compare-and-set: re-read and re-apply, or answer `CONFLICT`
 /// when the request named its revision or the retries are spent. An
 /// operation addressed by filter looks for its match again — the
-/// document it found may no longer be one.
+/// document it found may no longer be one — and plans its scan again, the
+/// indexes being part of what may have moved.
 fn cas_lost(exec: &mut ExecState) {
-    let (named, by_filter) = match decode_req(&exec.req[..exec.req_len as usize]) {
-        Some(r) => (
-            r.if_revision().is_some(),
-            r.id().is_none() && r.filter().is_some(),
-        ),
-        None => (true, false),
-    };
+    let named =
+        decode_req(&exec.req[..exec.req_len as usize]).is_none_or(|r| r.if_revision().is_some());
     if named || exec.retries as usize >= MAX_CAS_RETRIES {
         fail(exec, OUT_CONFLICT, 0, &[], msg_revision());
         return;
@@ -3172,7 +3086,8 @@ fn cas_lost(exec: &mut ExecState) {
     exec.after_len = 0;
     exec.page_len = 0;
     exec.page_at = 0;
-    let _ = by_filter;
+    exec.plan_decided = false;
+    exec.plan_ix = 0;
     // From the descriptor: the schema may be what moved.
     let mut nb = [0u8; doc_catalog::MAX_NAME_LEN];
     let nl = match decode_req(&exec.req[..exec.req_len as usize]).and_then(|r| r.collection()) {
@@ -3188,22 +3103,23 @@ fn cas_lost(exec: &mut ExecState) {
     read_descriptor(exec, &nb[..nl]);
 }
 
-/// Finish a single-document write: size, identity, then the TXN.
-fn commit_doc(exec: &mut ExecState, doc: &[u8], next: u8) {
+/// Finish one document's write: ownership, size, identity, then the TXN.
+/// `true` only for a filtered write (`next` is `P_SCAN_WRITE`) with
+/// nothing to send, whose scan walks on.
+fn commit_doc(exec: &mut ExecState, doc: &[u8], next: u8) -> bool {
     exec.next_owners_len = 0;
     let owned =
         Descriptor::parse(&exec.desc[..exec.desc_len as usize]).is_ok_and(|d| d.ownership());
     if !owned {
-        commit_record(exec, doc, next);
-        return;
+        return commit_record(exec, doc, next);
     }
     match own_transition(exec, doc) {
-        Err(()) => {}
+        Err(()) => false,
         Ok(None) => commit_record(exec, doc, next),
         Ok(Some(n)) => {
             // An apply's removals made a new document, in `buf_a`.
             let d = hold(&mut exec.hold_commit, &exec.buf_a[..n]);
-            commit_record(exec, d, next);
+            commit_record(exec, d, next)
         }
     }
 }
@@ -3349,18 +3265,18 @@ fn own_transition(exec: &mut ExecState, doc: &[u8]) -> Result<Option<usize>, ()>
 
 /// The compared write of `doc` (and the ownership in `next_owners`) over
 /// the stored document.
-fn commit_record(exec: &mut ExecState, doc: &[u8], next: u8) {
+fn commit_record(exec: &mut ExecState, doc: &[u8], next: u8) -> bool {
     let dn = exec.desc_len as usize;
     let mut dbuf = [0u8; MAX_DESCRIPTOR_LEN];
     dbuf[..dn].copy_from_slice(&exec.desc[..dn]);
     let Ok(desc) = Descriptor::parse(&dbuf[..dn]) else {
         fail_plain(exec, OUT_CORRUPT);
-        return;
+        return false;
     };
     let new = Value::trusted(doc);
     if !fits(&desc, new) {
         fail(exec, OUT_TOO_LARGE, 0, &[], msg_too_large());
-        return;
+        return false;
     }
     if exec.read_rev != 0 {
         let sl = exec.stored_len as usize;
@@ -3368,22 +3284,18 @@ fn commit_record(exec: &mut ExecState, doc: &[u8], next: u8) {
         let stored = Value::trusted(&sb[..sl]);
         if let Some(p) = changed_path(stored, new, desc.id_paths().chain(desc.identity_paths())) {
             fail(exec, OUT_INVALID, 0, p.bytes(), msg_identity());
-            return;
+            return false;
         }
         if doc_tree::equal(stored, new) && stored.bytes() == new.bytes() && owners_unchanged(exec) {
             // Nothing changes: no write, the stored revision stands.
-            exec.matched += 1;
-            finish_one(exec, doc, exec.read_rev, false);
-            return;
+            return commit_unsent(exec, doc, next, false);
         }
         if marked_deleting(&desc, stored) && !guard_holds(&desc, new) {
             // The guard emptied on a document marked deleting: the held
             // delete completes, in this write's compared transaction.
             exec.resp_flags |= RFLAG_REMOVED;
             if req_flags(exec) & FLAG_DRY_RUN != 0 {
-                exec.matched += 1;
-                finish_one(exec, doc, exec.read_rev, true);
-                return;
+                return commit_unsent(exec, doc, next, true);
             }
             let mut k = [0u8; KEY_MAX];
             let kn = exec.key_len as usize;
@@ -3392,14 +3304,14 @@ fn commit_record(exec: &mut ExecState, doc: &[u8], next: u8) {
             let bn = match stage_doc_write(exec, &k[..kn], rev, None) {
                 Ok(n) => n,
                 Err(e) => {
-                    fail_op(exec, 0, &[], e);
-                    return;
+                    fail_stage(exec, 0, e);
+                    return false;
                 }
             };
             exec.stored_len = doc.len() as u32;
             exec.stored[..doc.len()].copy_from_slice(doc);
             kv_send(exec, KV_OP_TXN_STAGED, bn, next);
-            return;
+            return false;
         }
     }
     let mut k = [0u8; KEY_MAX];
@@ -3417,20 +3329,18 @@ fn commit_record(exec: &mut ExecState, doc: &[u8], next: u8) {
                 desc.id_path().bytes(),
                 msg_id_mismatch(),
             );
-            return;
+            return false;
         }
     }
     if req_flags(exec) & FLAG_DRY_RUN != 0 {
-        exec.matched += 1;
-        finish_one(exec, doc, exec.read_rev, true);
-        return;
+        return commit_unsent(exec, doc, next, true);
     }
     let rev = exec.read_rev;
     let bn = match stage_doc_write(exec, &k[..kn], rev, Some(doc)) {
         Ok(n) => n,
         Err(e) => {
-            fail_op(exec, 0, &[], e);
-            return;
+            fail_stage(exec, 0, e);
+            return false;
         }
     };
     // The stored document is no longer needed: hold the new one for the
@@ -3438,6 +3348,20 @@ fn commit_record(exec: &mut ExecState, doc: &[u8], next: u8) {
     exec.stored_len = doc.len() as u32;
     exec.stored[..doc.len()].copy_from_slice(doc);
     kv_send(exec, KV_OP_TXN_STAGED, bn, next);
+    false
+}
+
+/// A write with nothing to send (no change, or a dry run): answered, or
+/// counted when the scan of a filtered write goes on (it counted the
+/// match itself).
+fn commit_unsent(exec: &mut ExecState, doc: &[u8], next: u8, modified: bool) -> bool {
+    if next == P_SCAN_WRITE {
+        exec.modified += modified as u64;
+        return true;
+    }
+    exec.matched += 1;
+    finish_one(exec, doc, exec.read_rev, modified);
+    false
 }
 
 /// Does the write leave the stored ownership as it was?
@@ -3824,7 +3748,7 @@ fn write_delete(exec: &mut ExecState) {
     if !preconditions_hold(exec) {
         return;
     }
-    if hold_delete(exec) {
+    if !matches!(hold_delete(exec, P_WRITE), Held::No) {
         return;
     }
     if req_flags(exec) & FLAG_DRY_RUN != 0 {
@@ -3838,39 +3762,44 @@ fn write_delete(exec: &mut ExecState) {
         resp_send(exec, OUT_OK, 0, rev);
         return;
     }
-    let mut k = [0u8; KEY_MAX];
-    let kn = exec.key_len as usize;
-    k[..kn].copy_from_slice(&exec.key[..kn]);
-    let rev = exec.read_rev;
-    let bn = match stage_doc_write(exec, &k[..kn], rev, None) {
-        Ok(n) => n,
-        Err(e) => {
-            fail_op(exec, 0, &[], e);
-            return;
-        }
-    };
-    kv_send(exec, KV_OP_TXN_STAGED, bn, P_WRITE);
+    stage_delete(exec, P_WRITE);
+}
+
+/// What the collection's guard made of a delete.
+enum Held {
+    /// The guard does not hold the document: delete it.
+    No,
+    /// A filtered delete passes the document: it is marked already, or
+    /// the request is a dry run.
+    Already,
+    /// The job was answered, or the mark is being written.
+    Taken,
 }
 
 /// A delete the collection's guard holds: mark the document deleting (its
-/// deleting stamps) and keep it. `true` when the guard took the delete
-/// (answered or in flight).
-fn hold_delete(exec: &mut ExecState) -> bool {
+/// deleting stamps) and keep it. A delete by id is answered here; a
+/// filtered one (`next` is `P_SCAN_WRITE`) counts the document and leaves
+/// the answer to the scan.
+fn hold_delete(exec: &mut ExecState, next: u8) -> Held {
+    let scan = next == P_SCAN_WRITE;
     let dn = exec.desc_len as usize;
     let mut dbuf = [0u8; MAX_DESCRIPTOR_LEN];
     dbuf[..dn].copy_from_slice(&exec.desc[..dn]);
     let Ok(desc) = Descriptor::parse(&dbuf[..dn]) else {
-        return false;
+        return Held::No;
     };
     let sl = exec.stored_len as usize;
     let sb = hold(&mut exec.hold_stored, &exec.stored[..sl]);
     let stored = Value::trusted(&sb[..sl]);
     if !guard_holds(&desc, stored) {
-        return false;
+        return Held::No;
     }
     exec.resp_flags |= RFLAG_HELD;
     if marked_deleting(&desc, stored) {
         // Already marked: the delete is where it was.
+        if scan {
+            return Held::Already;
+        }
         let rev = exec.read_rev;
         exec.matched = 1;
         let _ = push_doc(exec, rev);
@@ -3880,11 +3809,11 @@ fn hold_delete(exec: &mut ExecState) -> bool {
             &[&1u64.to_le_bytes(), &0u64.to_le_bytes()],
         );
         resp_send(exec, OUT_OK, 0, rev);
-        return true;
+        return Held::Taken;
     }
     let needs_clock = desc.deleting_stamps().any(|s| s.generator.kind == GEN_NOW);
     let Some((random, now)) = stamp_context(exec, needs_clock) else {
-        return true;
+        return Held::Taken;
     };
     let mut rnd = [0u8; 16];
     rnd.copy_from_slice(&random[..16]);
@@ -3915,15 +3844,19 @@ fn hold_delete(exec: &mut ExecState) -> bool {
     })();
     if let Err(e) = r {
         fail_op(exec, 0, &[], e);
-        return true;
+        return Held::Taken;
     }
     let cur = bufs.current().bytes();
     let doc = hold(&mut exec.hold_doc, cur);
     let dl = doc.len();
     if req_flags(exec) & FLAG_DRY_RUN != 0 {
+        if scan {
+            exec.modified += 1;
+            return Held::Already;
+        }
         exec.matched += 1;
         finish_one(exec, &doc[..dl], exec.read_rev, true);
-        return true;
+        return Held::Taken;
     }
     let mut k = [0u8; KEY_MAX];
     let kn = exec.key_len as usize;
@@ -3934,14 +3867,14 @@ fn hold_delete(exec: &mut ExecState) -> bool {
     let bn = match stage_doc_write(exec, &k[..kn], rev, Some(&doc[..dl])) {
         Ok(n) => n,
         Err(e) => {
-            fail_op(exec, 0, &[], e);
-            return true;
+            fail_stage(exec, 0, e);
+            return Held::Taken;
         }
     };
     exec.stored_len = dl as u32;
     exec.stored[..dl].copy_from_slice(&doc[..dl]);
-    kv_send(exec, KV_OP_TXN_STAGED, bn, P_WRITE);
-    true
+    kv_send(exec, KV_OP_TXN_STAGED, bn, next);
+    Held::Taken
 }
 
 // ── Watch: a collection's changes after a revision ─────────────────────
@@ -3994,16 +3927,16 @@ fn watch_page(exec: &mut ExecState, phase: u8) {
     let mut p = BODY_AT;
     let e = &mut exec.env;
     let ok = (|| {
-        put(e, &mut p, &(sn as u16).to_le_bytes())?;
-        put(e, &mut p, &start[..sn])?;
-        put(e, &mut p, &(en as u16).to_le_bytes())?;
-        put(e, &mut p, &end[..en])?;
-        put(e, &mut p, &from.to_le_bytes())?;
-        put(e, &mut p, &to.to_le_bytes())?;
-        put(e, &mut p, &cursor.to_le_bytes())?;
-        put(e, &mut p, &(WATCH_PAGE as u16).to_le_bytes())?;
+        doc_txn::put(e, &mut p, &(sn as u16).to_le_bytes())?;
+        doc_txn::put(e, &mut p, &start[..sn])?;
+        doc_txn::put(e, &mut p, &(en as u16).to_le_bytes())?;
+        doc_txn::put(e, &mut p, &end[..en])?;
+        doc_txn::put(e, &mut p, &from.to_le_bytes())?;
+        doc_txn::put(e, &mut p, &to.to_le_bytes())?;
+        doc_txn::put(e, &mut p, &cursor.to_le_bytes())?;
+        doc_txn::put(e, &mut p, &(WATCH_PAGE as u16).to_le_bytes())?;
         // Each put's metadata: whether its revision created the document.
-        put(e, &mut p, &[types::VERSIONS_FLAG_META])
+        doc_txn::put(e, &mut p, &[types::VERSIONS_FLAG_META])
     })();
     if ok.is_none() {
         fail_plain(exec, OUT_UNAVAILABLE);
@@ -4450,6 +4383,10 @@ fn scan_continue(exec: &mut ExecState) {
         )
     };
     loop {
+        if !multi && exec.matched > 0 {
+            scan_done(exec);
+            return;
+        }
         let i = exec.page_at as usize;
         if exec.plan_ix != 0 {
             // An index entry: fetch its document; the scan continues
@@ -4476,17 +4413,41 @@ fn scan_continue(exec: &mut ExecState) {
         }
     }
     exec.page_at = 0;
-    let done_one = !multi && exec.matched > 0;
-    if exec.page_more && !done_one {
+    if exec.page_more {
         scan_page(exec);
         return;
     }
     scan_done(exec);
 }
 
+/// The page's current entry is done with: a resume starts after it (the
+/// index entry when the scan reads an index).
+fn pass_entry(exec: &mut ExecState) {
+    let ExecState {
+        after,
+        after_len,
+        key,
+        key_len,
+        plan_ix,
+        plan_key,
+        plan_key_len,
+        page_at,
+        ..
+    } = &mut *exec;
+    let (src, l) = if *plan_ix != 0 {
+        (&plan_key[..], *plan_key_len as usize)
+    } else {
+        (&key[..], *key_len as usize)
+    };
+    after[..l].copy_from_slice(&src[..l]);
+    *after_len = l as u16;
+    *page_at += 1;
+}
+
 /// One document of a scan (in `stored`, its key in `key`): answered when
 /// a list's, written when an update's or delete's. `false` when the job
-/// moved on (an answer sent, a write in flight).
+/// moved on (an answer sent, a write in flight). It never walks on by
+/// itself: a page of documents no write changes would nest a call each.
 fn scan_doc(exec: &mut ExecState, mod_rev: u64, limit: u32, list: bool) -> bool {
     let hit = stored_matches(exec);
     if hit && list {
@@ -4521,28 +4482,7 @@ fn scan_doc(exec: &mut ExecState, mod_rev: u64, limit: u32, list: bool) -> bool 
         exec.answered += 1;
         exec.m_docs_read = exec.m_docs_read.wrapping_add(1);
     }
-    // This entry is passed: a resume starts after it (the index entry
-    // when the scan reads an index).
-    {
-        let ExecState {
-            after,
-            after_len,
-            key,
-            key_len,
-            plan_ix,
-            plan_key,
-            plan_key_len,
-            ..
-        } = &mut *exec;
-        let (src, l) = if *plan_ix != 0 {
-            (&plan_key[..], *plan_key_len as usize)
-        } else {
-            (&key[..], *key_len as usize)
-        };
-        after[..l].copy_from_slice(&src[..l]);
-        *after_len = l as u16;
-    }
-    exec.page_at += 1;
+    pass_entry(exec);
     if hit && !list {
         // An update or delete of this document; the page resumes after
         // it once the write answers. (A replace counts its one match when
@@ -4551,8 +4491,7 @@ fn scan_doc(exec: &mut ExecState, mod_rev: u64, limit: u32, list: bool) -> bool 
         if req_op(exec) != OP_REPLACE {
             exec.matched += 1;
         }
-        scan_write(exec);
-        return false;
+        return scan_write(exec);
     }
     true
 }
@@ -4657,7 +4596,9 @@ fn plan_take(exec: &mut ExecState, i: usize) -> Result<bool, ()> {
     Ok(true)
 }
 
-/// Read the candidate document (at a list's snapshot).
+/// Read the document at `key` for the scan's current entry: an index
+/// entry's, or one that changed under a filtered write (a list's at its
+/// snapshot).
 fn plan_fetch(exec: &mut ExecState) {
     let mut k = [0u8; KEY_MAX];
     let kn = exec.key_len as usize;
@@ -4722,13 +4663,8 @@ fn on_plan_fetch(exec: &mut ExecState, result: u8, body: &[u8]) {
             }
         }
         None => {
-            // An entry whose document is gone at this revision cannot be:
-            // entries move with their documents. Pass it.
-            let pl = exec.plan_key_len as usize;
-            let (after, pk) = (&mut exec.after, &exec.plan_key);
-            after[..pl].copy_from_slice(&pk[..pl]);
-            exec.after_len = pl as u16;
-            exec.page_at += 1;
+            // Gone: deleted since the entry (or the document) was read.
+            pass_entry(exec);
         }
     }
     scan_continue(exec);
@@ -4817,49 +4753,41 @@ fn upsert_by_filter(exec: &mut ExecState) {
     upsert_from_seed(exec);
 }
 
-/// Update, replace or delete the matched document at `exec.key`.
-fn scan_write(exec: &mut ExecState) {
+/// Update, replace or delete the matched document at `exec.key`, under
+/// the same rules as one addressed by its id: preconditions, the deletion
+/// guard, ownership. `true` when there was nothing to write and the scan
+/// walks on; `false` when the write is in flight or the job was answered.
+fn scan_write(exec: &mut ExecState) -> bool {
     if req_op(exec) == OP_REPLACE {
         // One document, as a replace by id; its answer ends the job.
         write_replace(exec);
-        return;
+        return false;
+    }
+    if !preconditions_hold(exec) {
+        return false;
     }
     let rq = req_view(exec);
     let n = rq.len();
     let Some(req) = decode_req(&rq[..n]) else {
         fail_plain(exec, OUT_MALFORMED);
-        return;
+        return false;
     };
-    let mut k = [0u8; KEY_MAX];
-    let kn = exec.key_len as usize;
-    k[..kn].copy_from_slice(&exec.key[..kn]);
-    let rev = exec.read_rev;
     if req.op == OP_DELETE {
+        match hold_delete(exec, P_SCAN_WRITE) {
+            Held::No => {}
+            Held::Taken => return false,
+            Held::Already => return true,
+        }
         if req.flags & FLAG_DRY_RUN != 0 {
             exec.modified += 1;
-            scan_after_write(exec);
-            return;
+            return true;
         }
-        let bn = match stage_doc_write(exec, &k[..kn], rev, None) {
-            Ok(n) => n,
-            Err(e) => {
-                fail_op(exec, 0, &[], e);
-                return;
-            }
-        };
-        kv_send(exec, KV_OP_TXN_STAGED, bn, P_SCAN_WRITE);
-        return;
+        stage_delete(exec, P_SCAN_WRITE);
+        return false;
     }
     let Some(muts) = req.mutations() else {
         fail(exec, OUT_MALFORMED, 0, &[], msg_bad_op());
-        return;
-    };
-    let dn = exec.desc_len as usize;
-    let mut dbuf = [0u8; MAX_DESCRIPTOR_LEN];
-    dbuf[..dn].copy_from_slice(&exec.desc[..dn]);
-    let Ok(desc) = Descriptor::parse(&dbuf[..dn]) else {
-        fail_plain(exec, OUT_CORRUPT);
-        return;
+        return false;
     };
     let sl = exec.stored_len as usize;
     let sb = hold(&mut exec.hold_stored, &exec.stored[..sl]);
@@ -4868,7 +4796,7 @@ fn scan_write(exec: &mut ExecState) {
     let mut bufs = Buffers::new(a, b);
     if let Err(e) = bufs.load(stored) {
         fail_op(exec, 0, &[], e);
-        return;
+        return false;
     }
     if let Err((i, e)) = apply_mutations(&mut bufs, muts) {
         let p = muts.iter().nth(i).map(|m| m.path.bytes()).unwrap_or(&[]);
@@ -4876,41 +4804,22 @@ fn scan_write(exec: &mut ExecState) {
         let pl = p.len().min(pb.len());
         pb[..pl].copy_from_slice(&p[..pl]);
         fail_op(exec, i as u32, &pb[..pl], e);
-        return;
+        return false;
     }
-    let cur = bufs.current();
-    if let Some(p) = changed_path(stored, cur, desc.id_paths().chain(desc.identity_paths())) {
-        // A declared path: it fits the descriptor it came from.
-        let mut pb = [0u8; MAX_DESCRIPTOR_LEN];
-        let pl = p.bytes().len();
-        pb[..pl].copy_from_slice(p.bytes());
-        fail(exec, OUT_INVALID, 0, &pb[..pl], msg_identity());
-        return;
+    let doc = hold(&mut exec.hold_doc, bufs.current().bytes());
+    commit_doc(exec, doc, P_SCAN_WRITE)
+}
+
+/// Delete the document at `exec.key`, as read.
+fn stage_delete(exec: &mut ExecState, next: u8) {
+    let mut k = [0u8; KEY_MAX];
+    let kn = exec.key_len as usize;
+    k[..kn].copy_from_slice(&exec.key[..kn]);
+    let rev = exec.read_rev;
+    match stage_doc_write(exec, &k[..kn], rev, None) {
+        Ok(bn) => kv_send(exec, KV_OP_TXN_STAGED, bn, next),
+        Err(e) => fail_stage(exec, 0, e),
     }
-    if !fits(&desc, cur) {
-        fail(exec, OUT_TOO_LARGE, 0, &[], msg_too_large());
-        return;
-    }
-    if cur.bytes() == stored.bytes() {
-        scan_after_write(exec);
-        return;
-    }
-    if req.flags & FLAG_DRY_RUN != 0 {
-        exec.modified += 1;
-        scan_after_write(exec);
-        return;
-    }
-    let cb = cur.bytes();
-    let doc = hold(&mut exec.hold_doc, cb);
-    let dl = doc.len();
-    let bn = match stage_doc_write(exec, &k[..kn], rev, Some(&doc[..dl])) {
-        Ok(n) => n,
-        Err(e) => {
-            fail_op(exec, 0, &[], e);
-            return;
-        }
-    };
-    kv_send(exec, KV_OP_TXN_STAGED, bn, P_SCAN_WRITE);
 }
 
 fn on_scan_write(exec: &mut ExecState, result: u8, body: &[u8]) {
@@ -4921,20 +4830,11 @@ fn on_scan_write(exec: &mut ExecState, result: u8, body: &[u8]) {
     if body.first() == Some(&1) {
         exec.modified += 1;
         exec.m_docs_written = exec.m_docs_written.wrapping_add(1);
+        exec.retries = 0;
+        scan_continue(exec);
     } else {
         why_refused(exec, true, false);
-        return;
     }
-    scan_after_write(exec);
-}
-
-fn scan_after_write(exec: &mut ExecState) {
-    let multi = req_flags(exec) & FLAG_MULTI != 0;
-    if !multi {
-        scan_done(exec);
-        return;
-    }
-    scan_continue(exec);
 }
 
 /// A write's transaction refused. Why: re-read the document (unless an
@@ -5001,15 +4901,21 @@ fn on_why_desc(exec: &mut ExecState, result: u8, body: &[u8]) {
     }
     let schema_moved = answered_rev(body) != exec.desc_rev;
     match (exec.why_scan, schema_moved, exec.why_doc_changed) {
-        // A filtered write cannot re-apply one document mid-scan; the
-        // client retries the whole write.
+        // The schema moved under a filtered write: it starts over while it
+        // has changed nothing, and otherwise the client decides.
+        (true, true, _) if exec.modified == 0 => cas_lost(exec),
         (true, true, _) => fail(exec, OUT_CONFLICT, 0, &[], msg_revision()),
+        // The document changed between the scan and the write. It may
+        // still match: read and judge it again.
         (true, false, true) => {
-            // The document changed between the scan and the write: it no
-            // longer is the document that matched. Not counted; the scan
-            // moves on (an update-many is not atomic across documents).
+            if exec.retries as usize >= MAX_CAS_RETRIES {
+                fail(exec, OUT_CONFLICT, 0, &[], msg_revision());
+                return;
+            }
+            exec.retries += 1;
             exec.matched -= 1;
-            scan_after_write(exec);
+            exec.page_at -= 1;
+            plan_fetch(exec);
         }
         (false, true, _) | (false, false, true) => cas_lost(exec),
         (_, false, false) => {
@@ -5056,7 +4962,7 @@ fn propose_descriptor(exec: &mut ExecState, phase: u8) {
             let mut t = Txn::new(tx_cmp, tx_ops);
             t.cmp(&ck[..cn], *desc_rev)?;
             t.put(&ck[..cn], &[&pend[..*pend_len as usize]])?;
-            t.assemble(env)
+            t.assemble(env, BODY_AT)
         })()
     };
     match r {
@@ -5074,19 +4980,20 @@ fn adopt_descriptor(exec: &mut ExecState, revision: u64) {
     exec.desc_rev = revision;
 }
 
+/// Create an index: nothing to do when the same definition is there and
+/// ready, a conflict when the name has another definition.
+///
+/// One still building is a build that stopped (this executor timed out or
+/// restarted, or another executor is at it): readers never use it, and
+/// nothing but this request finishes it. It is withdrawn with its entries
+/// and built afresh under a new id, which also fences out whoever else is
+/// building it.
 fn ix_create(exec: &mut ExecState) {
-    // The same name: the same definition is already there (nothing to do),
-    // another definition is a conflict.
     let existing = {
         let req = decode_req(&exec.req[..exec.req_len as usize]);
         let d = Descriptor::parse(&exec.desc[..exec.desc_len as usize]).ok();
         match (req.and_then(|r| r.index()), d) {
-            (Some(ix), Some(d)) => Some(d.indexes().find(|i| i.name == ix.name).map(|i| {
-                i.unique() == ix.unique()
-                    && i.paths()
-                        .map(|p| p.bytes())
-                        .eq(ix.paths().map(|p| p.bytes()))
-            })),
+            (Some(ix), Some(d)) => Some(d.existing_index(&ix)),
             _ => None,
         }
     };
@@ -5096,16 +5003,20 @@ fn ix_create(exec: &mut ExecState) {
         .is_ok_and(|d| doc_codec::is_json(&d));
     match existing {
         None => fail(exec, OUT_MALFORMED, 0, &[], msg_bad_op()),
-        Some(None) if json => fail(exec, OUT_INVALID, 0, &[], msg_json_index()),
-        Some(Some(true)) => {
+        Some(Existing::Absent) if json => fail(exec, OUT_INVALID, 0, &[], msg_json_index()),
+        Some(Existing::Unfinished(id)) => {
+            exec.ix_rebuild = true;
+            ix_withdraw(exec, id, P_IX_DROP_DESC);
+        }
+        Some(Existing::Ready) => {
             let n = exec.desc_len as usize;
             let mut d = [0u8; MAX_DESCRIPTOR_LEN];
             d[..n].copy_from_slice(&exec.desc[..n]);
             resp_field(exec, RESP_DESCRIPTOR, &[&d[..n]]);
             resp_send(exec, OUT_OK, 0, 0);
         }
-        Some(Some(false)) => fail(exec, OUT_CONFLICT, 0, &[], msg_index_exists()),
-        Some(None) => allocate_id(exec, P_IX_ALLOC),
+        Some(Existing::Differs) => fail(exec, OUT_CONFLICT, 0, &[], msg_index_exists()),
+        Some(Existing::Absent) => allocate_id(exec, P_IX_ALLOC),
     }
 }
 
@@ -5120,9 +5031,9 @@ fn allocate_id(exec: &mut ExecState, phase: u8) {
         return;
     };
     let mut p = BODY_AT;
-    let ok = put(&mut exec.env, &mut p, &(kn as u16).to_le_bytes()).is_some()
-        && put(&mut exec.env, &mut p, &k[..kn]).is_some()
-        && put(&mut exec.env, &mut p, &1i64.to_le_bytes()).is_some();
+    let ok = doc_txn::put(&mut exec.env, &mut p, &(kn as u16).to_le_bytes()).is_some()
+        && doc_txn::put(&mut exec.env, &mut p, &k[..kn]).is_some()
+        && doc_txn::put(&mut exec.env, &mut p, &1i64.to_le_bytes()).is_some();
     if !ok {
         fail_plain(exec, OUT_UNAVAILABLE);
         return;
@@ -5283,8 +5194,8 @@ fn ix_next(exec: &mut ExecState) {
             env,
             ..
         } = &mut *exec;
-        (|| -> Result<usize, OpError> {
-            let full = OpError::from(doc_tree::TreeError::Overflow);
+        (|| -> Result<usize, StageError> {
+            let full = StageError::full();
             let d = Descriptor::parse(&desc[..*desc_len as usize]).map_err(|_| full)?;
             let ix = d.indexes().find(|x| x.id == *ix_id).ok_or(full)?;
             let doc = Value::trusted(&stored[..*stored_len as usize]);
@@ -5296,29 +5207,20 @@ fn ix_next(exec: &mut ExecState) {
             t.cmp(&ck[..cn], *desc_rev).ok_or(full)?;
             t.cmp(&key[..*key_len as usize], mod_rev).ok_or(full)?;
             let unique = ix.unique();
-            let mut ok = true;
+            let mut staged = Ok(());
             index_values(&ix, doc, &mut |vals| {
-                let mut k = [0u8; KEY_MAX + 300];
-                ok &= match index_entry_key(&mut k, ix.id, vals, (!unique).then_some(&idk[..il])) {
-                    Some(n) if unique => t
-                        .cmp(&k[..n], 0)
-                        .and_then(|_| t.put(&k[..n], &[&idk[..il]])),
-                    Some(n) => t.put(&k[..n], &[]),
-                    None => None,
-                }
-                .is_some();
-                ok
+                let mut k = [0u8; KEY_MAX];
+                staged = add_entry(&mut t, &mut k, ix.id, vals, unique, &idk[..il]);
+                staged.is_ok()
             })?;
-            if !ok {
-                return Err(full);
-            }
-            t.assemble(env).ok_or(full)
+            staged?;
+            t.assemble(env, BODY_AT).ok_or(full)
         })()
     };
     match r {
         Ok(bn) => kv_send(exec, KV_OP_TXN_STAGED, bn, P_IX_WRITE),
-        Err(e) if e.reason == Reason::NotIndexable => ix_abort(exec, OUT_INVALID),
-        Err(e) => fail_op(exec, 0, &[], e),
+        Err(StageError::Op(e)) if e.reason == Reason::NotIndexable => ix_abort(exec, OUT_INVALID),
+        Err(e) => fail_stage(exec, 0, e),
     }
 }
 
@@ -5387,7 +5289,14 @@ fn on_ix_why_desc(exec: &mut ExecState, result: u8, body: &[u8]) {
 
 /// Withdraw the index being built, then its entries; answer `outcome`.
 fn ix_abort(exec: &mut ExecState, outcome: u8) {
-    let id = exec.ix_id;
+    exec.drop_outcome = outcome;
+    ix_withdraw(exec, exec.ix_id, P_IX_ABORT);
+}
+
+/// Write the descriptor without index `id`; its entries are deleted once
+/// that has taken.
+fn ix_withdraw(exec: &mut ExecState, id: u32, phase: u8) {
+    exec.ix_id = id;
     let built = {
         let ExecState {
             desc,
@@ -5403,8 +5312,7 @@ fn ix_abort(exec: &mut ExecState, outcome: u8) {
         fail_plain(exec, OUT_CORRUPT);
         return;
     }
-    exec.drop_outcome = outcome;
-    propose_descriptor(exec, P_IX_ABORT);
+    propose_descriptor(exec, phase);
 }
 
 fn on_ix_abort(exec: &mut ExecState, result: u8, revision: u64, body: &[u8]) {
@@ -5439,32 +5347,16 @@ fn on_ix_ready(exec: &mut ExecState, result: u8, revision: u64, body: &[u8]) {
 }
 
 fn ix_drop(exec: &mut ExecState) {
-    let found = {
-        let ExecState {
-            req,
-            req_len,
-            desc,
-            desc_len,
-            pend,
-            pend_len,
-            ..
-        } = &mut *exec;
-        (|| {
-            let name = decode_req(&req[..*req_len as usize])?.index_name()?;
-            let d = Descriptor::parse(&desc[..*desc_len as usize]).ok()?;
-            let id = d.indexes().find(|i| i.name == name)?.id;
-            let n =
-                doc_catalog::without_index(&desc[..*desc_len as usize], id, &mut pend[..]).ok()?;
-            *pend_len = n as u16;
-            Some(id)
-        })()
-    };
-    let Some(id) = found else {
-        fail_plain(exec, OUT_NOT_FOUND);
-        return;
-    };
-    exec.ix_id = id;
-    propose_descriptor(exec, P_IX_DROP_DESC);
+    let found = (|| {
+        let name = decode_req(&exec.req[..exec.req_len as usize])?.index_name()?;
+        let d = Descriptor::parse(&exec.desc[..exec.desc_len as usize]).ok()?;
+        let ix = d.indexes().find(|i| i.name == name)?;
+        Some(ix.id)
+    })();
+    match found {
+        Some(id) => ix_withdraw(exec, id, P_IX_DROP_DESC),
+        None => fail_plain(exec, OUT_NOT_FOUND),
+    }
 }
 
 fn on_ix_drop_desc(exec: &mut ExecState, result: u8, revision: u64, body: &[u8]) {
@@ -5630,7 +5522,7 @@ pub extern "C" fn module_new(
     exec.kv_inbox = Inbox::new();
     exec.changes_inbox = Inbox::new();
     // inputs:  dialect_in[0], dialect2_in[1], kv_in[2]
-    // outputs: dialect_out[0], dialect2_out[1], kv_out[2], metrics[3]
+    // outputs: dialect_out[0], dialect2_out[1], kv_out[2]
     exec.d_in[0] = in_chan;
     exec.d_out[0] = out_chan;
     unsafe {
@@ -5639,7 +5531,6 @@ pub extern "C" fn module_new(
         exec.kv_in = dev_channel_port(sys, 0, 2);
         exec.d_out[1] = dev_channel_port(sys, 1, 1);
         exec.kv_out = dev_channel_port(sys, 1, 2);
-        exec.metrics_out = dev_channel_port(sys, 1, 3);
         exec.changes_in = dev_channel_port(sys, 0, 3);
         exec.timer_handle =
             (sys.provider_open)(TIMER_CONTRACT, TIMER_CREATE, core::ptr::null_mut(), 0);
@@ -5721,8 +5612,12 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
                 on_kv_pending(exec, dev_millis(sys));
             }
         }
+        flush_refusal(exec);
         start_queued(exec);
         for src in 0..2u8 {
+            if exec.refusal_owed {
+                break;
+            }
             let chan = exec.d_in[src as usize];
             if let Some((mt, len)) = read_envelope(
                 &mut exec.d_inbox[src as usize],
@@ -5739,10 +5634,16 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
                 } else if mt == wire::MSG_PART {
                     // `scratch` is written only by the next read.
                     let part = view(&exec.scratch, len);
-                    on_part(exec, src, part);
+                    on_part(exec, src, part, dev_millis(sys));
                 }
             }
             start_queued(exec);
+        }
+        if !exec.refusal_owed {
+            if let Some((src, head)) = exec.upload.stalled(dev_millis(sys)) {
+                exec.m_timeouts = exec.m_timeouts.wrapping_add(1);
+                reject_now(exec, src, &head, OUT_TIMEOUT);
+            }
         }
         if exec.busy() {
             let now = dev_millis(sys);
@@ -5757,7 +5658,6 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
         if exec.step_ctr.is_multiple_of(5000) {
             telemetry::emit_counters(
                 sys,
-                exec.metrics_out,
                 &[
                     exec.m_ops,
                     exec.m_docs_read,

@@ -59,7 +59,6 @@ struct SinkState {
     syscalls: *const SyscallTable,
     request_in: i32,
     response_out: i32,
-    metrics_out: i32,
 
     // ── params ──
     /// Write LINK DOWN after every N acceptances (0 = never).
@@ -107,7 +106,6 @@ impl SinkState {
         self.syscalls = sys;
         self.request_in = -1;
         self.response_out = -1;
-        self.metrics_out = -1;
         self.linkdown_every = 0;
         self.linkdown_hold_steps = 50;
         self.log_deliveries = 0;
@@ -262,7 +260,6 @@ pub extern "C" fn module_new(
         s.init(sys);
         s.request_in = in_chan;
         s.response_out = out_chan;
-        s.metrics_out = dev_channel_port(sys, 1, 1);
         parse_tlv(s, params, params_len);
         if s.request_in < 0 || s.response_out < 0 {
             let m = b"[sink] refusing to construct: request_in and response_out must both be wired";
@@ -404,7 +401,6 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
         unsafe {
             telemetry::emit_counters(
                 sys,
-                s.metrics_out,
                 &[
                     s.m_delivered,
                     s.m_acked,

@@ -42,12 +42,6 @@ content_type = "ExchangeResponse"
 buffer_size = 16384
 max_record = 8192
 
-[[ports]]
-name = "metrics"
-index = 1
-direction = "output"
-content_type = "OctetStream"
-
 # ── Observability ──────────────────────────────────────────────────────
 # Declaration order IS the metric-id contract, append-only.
 # `delivered_key_hash` is a rolling FNV over (target, body) of every

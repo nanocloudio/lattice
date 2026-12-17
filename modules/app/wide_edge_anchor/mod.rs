@@ -53,14 +53,16 @@ pub mod codec;
 #[path = "../../common/telemetry.rs"]
 pub mod telemetry;
 
+#[path = "../../common/conn_close.rs"]
+pub mod conn_close;
 #[path = "../../common/envelope.rs"]
 pub mod envelope;
 use envelope::{read_envelope, Inbox, ENVELOPE_HDR};
 
 use abi::contracts::net::net_proto::{
-    conn_id, CMD_BIND as NET_CMD_BIND, CMD_CLOSE as NET_CMD_CLOSE, CMD_SEND as NET_CMD_SEND,
-    CONN_ID_LEN, MSG_ACCEPTED as NET_MSG_ACCEPTED, MSG_BOUND as NET_MSG_BOUND,
-    MSG_CLOSED as NET_MSG_CLOSED, MSG_DATA as NET_MSG_DATA, MSG_ERROR as NET_MSG_ERROR,
+    conn_id, CMD_BIND as NET_CMD_BIND, CMD_SEND as NET_CMD_SEND, CONN_ID_LEN,
+    MSG_ACCEPTED as NET_MSG_ACCEPTED, MSG_BOUND as NET_MSG_BOUND, MSG_CLOSED as NET_MSG_CLOSED,
+    MSG_DATA as NET_MSG_DATA, MSG_ERROR as NET_MSG_ERROR,
 };
 use codec::cql_core::{cql_op, cql_parse_frame};
 use codec::models::{self, encode_value_ordered, ClusteringKey, LogicalType, SortDirection, Value};
@@ -128,6 +130,9 @@ const PHASE_LISTENING: u8 = 2;
 struct Slot {
     conn_id: u16,
     state: u8,
+    /// The peer has finished sending. What it asked for is answered, then
+    /// the connection is closed.
+    peer_done: bool,
     recv: [u8; RECV_BUF],
     recv_len: usize,
     send: [u8; SEND_BUF],
@@ -139,6 +144,7 @@ impl Slot {
         Slot {
             conn_id: SLOT_FREE,
             state: S_WAIT_STARTUP,
+            peer_done: false,
             recv: [0; RECV_BUF],
             recv_len: 0,
             send: [0; SEND_BUF],
@@ -161,9 +167,10 @@ struct AnchorState {
     net_out: i32,
     kv_in: i32,
     kv_out: i32,
-    metrics_out: i32,
     /// Each input's envelope reading (`common/envelope.rs`).
     net_inbox: Inbox,
+    /// The close the network channel has not taken.
+    owed_close: conn_close::OwedClose,
     kv_inbox: Inbox,
 
     listen_port: u16,
@@ -209,8 +216,8 @@ impl AnchorState {
         self.net_out = -1;
         self.kv_in = -1;
         self.kv_out = -1;
-        self.metrics_out = -1;
         self.net_inbox = Inbox::new();
+        self.owed_close = conn_close::OwedClose::new();
         self.kv_inbox = Inbox::new();
         self.listen_port = DEFAULT_LISTEN_PORT;
         self.phase = PHASE_INIT;
@@ -541,32 +548,7 @@ fn render_value(v: Value<'_>, out: &mut [u8]) -> Option<usize> {
 fn render_cell(ty: LogicalType, encoded: &[u8], out: &mut [u8]) -> Option<usize> {
     let mut text = [0u8; models::MAX_TEXT_LEN];
     let (v, _) = models::decode_value_ordered(encoded, ty, &mut text)?;
-    Some(match v {
-        Value::Int(i) => {
-            out[..4].copy_from_slice(&i.to_be_bytes());
-            4
-        }
-        Value::BigInt(i) => {
-            out[..8].copy_from_slice(&i.to_be_bytes());
-            8
-        }
-        Value::Boolean(b) => {
-            out[0] = u8::from(b);
-            1
-        }
-        Value::Double(d) => {
-            out[..8].copy_from_slice(&d.to_be_bytes());
-            8
-        }
-        Value::Text(s) => {
-            if s.len() > out.len() {
-                return None;
-            }
-            out[..s.len()].copy_from_slice(s);
-            s.len()
-        }
-        _ => return None,
-    })
+    render_value(v, out)
 }
 
 // ── Reply helpers ────────────────────────────────────────────────────
@@ -1092,7 +1074,7 @@ fn send_insert_txn(anchor: &mut AnchorState, parsed: &CqlStatement<'_>) {
         reply_error(anchor, codec::ERR_INVALID, b"partition key type mismatch");
         return;
     };
-    let mut pk_bytes = [0u8; models::MAX_ORDERED_VALUE_LEN];
+    let mut pk_bytes = [0u8; models::MAX_MODEL_ID_LEN];
     let Some(pk_len) = encode_value_ordered(&mut pk_bytes, pk_ty, pk_value) else {
         reply_error(anchor, codec::ERR_INVALID, b"partition key unencodable");
         return;
@@ -1287,7 +1269,7 @@ fn send_update_txn(anchor: &mut AnchorState, parsed: &CqlStatement<'_>) {
         reply_error(anchor, codec::ERR_INVALID, b"partition key type mismatch");
         return;
     };
-    let mut pk_bytes = [0u8; models::MAX_ORDERED_VALUE_LEN];
+    let mut pk_bytes = [0u8; models::MAX_MODEL_ID_LEN];
     let Some(pk_len) = encode_value_ordered(&mut pk_bytes, pk_ty, pk_value) else {
         reply_error(anchor, codec::ERR_INVALID, b"partition key unencodable");
         return;
@@ -1446,7 +1428,7 @@ fn send_delete_scan(anchor: &mut AnchorState, parsed: &CqlStatement<'_>) {
         reply_error(anchor, codec::ERR_INVALID, b"partition key type mismatch");
         return;
     };
-    let mut pk_bytes = [0u8; models::MAX_ORDERED_VALUE_LEN];
+    let mut pk_bytes = [0u8; models::MAX_MODEL_ID_LEN];
     let Some(pk_len) = encode_value_ordered(&mut pk_bytes, pk_ty, v) else {
         reply_error(anchor, codec::ERR_INVALID, b"partition key unencodable");
         return;
@@ -1609,7 +1591,7 @@ fn send_prior_scan(anchor: &mut AnchorState, parsed: &CqlStatement<'_>) {
             return;
         }
     };
-    let mut pk_bytes = [0u8; models::MAX_ORDERED_VALUE_LEN];
+    let mut pk_bytes = [0u8; models::MAX_MODEL_ID_LEN];
     let Some(pk_len) = encode_value_ordered(&mut pk_bytes, pk_ty, pk_value) else {
         reply_error(anchor, codec::ERR_INVALID, b"partition key unencodable");
         return;
@@ -1720,7 +1702,7 @@ fn send_select_scan(anchor: &mut AnchorState, parsed: &CqlStatement<'_>) {
             reply_error(anchor, codec::ERR_INVALID, b"partition key type mismatch");
             return;
         };
-        let mut pk_bytes = [0u8; models::MAX_ORDERED_VALUE_LEN];
+        let mut pk_bytes = [0u8; models::MAX_MODEL_ID_LEN];
         let Some(pk_len) = encode_value_ordered(&mut pk_bytes, pk_ty, v) else {
             reply_error(anchor, codec::ERR_INVALID, b"partition key unencodable");
             return;
@@ -1836,26 +1818,24 @@ fn finish_select(anchor: &mut AnchorState, parsed: &CqlStatement<'_>) {
     // trailing [column:4][version:8], i.e. table+partition+clustering. A
     // partition-key-only table has one row per partition; a clustered table
     // has one row per (partition, clustering) tuple.
+    //
+    // A row names its key and values where they lie in `cells`: both are as
+    // long as the client made them.
+    #[derive(Clone, Copy)]
+    struct Span(usize, usize);
     struct Row {
-        id: [u8; 128],
-        id_len: usize,
-        pk: [u8; 64],
-        pk_len: usize,
-        // Rendered clustering values, by clustering position.
-        cl: [([u8; 64], usize, bool); codec::CQL_MAX_CLUSTERING],
+        /// The first cell's key body; its identity is all but the last 12
+        /// bytes.
+        key: Span,
         versions: [u64; codec::CQL_MAX_COLS],
-        values: [([u8; 64], usize); codec::CQL_MAX_COLS],
+        values: [Span; codec::CQL_MAX_COLS],
         present: [bool; codec::CQL_MAX_COLS],
         marker: bool,
     }
     const EMPTY_ROW: Row = Row {
-        id: [0; 128],
-        id_len: 0,
-        pk: [0; 64],
-        pk_len: 0,
-        cl: [([0; 64], 0, false); codec::CQL_MAX_CLUSTERING],
+        key: Span(0, 0),
         versions: [0; codec::CQL_MAX_COLS],
-        values: [([0; 64], 0); codec::CQL_MAX_COLS],
+        values: [Span(0, 0); codec::CQL_MAX_COLS],
         present: [false; codec::CQL_MAX_COLS],
         marker: false,
     };
@@ -1881,51 +1861,35 @@ fn finish_select(anchor: &mut AnchorState, parsed: &CqlStatement<'_>) {
         }
         let key_body = &anchor.cells[koff + 4..koff + klen];
         let id_bytes = &key_body[..key_body.len() - 12];
-        // Decode partition + clustering values from the key.
-        let mut pk_out = [0u8; 64];
+        let mut pk_out = [0u8; models::MAX_MODEL_ID_LEN];
         let mut text_out = [0u8; models::wide_scratch_len(codec::CQL_MAX_CLUSTERING)];
         let mut values_out = [Value::Null; codec::CQL_MAX_CLUSTERING];
-        let decoded = models::decode_wide_key(
+        let Some((_, _, _, column_id, version)) = models::decode_wide_key(
             key_body,
             &cl_types[..cc],
             &cl_dirs[..cc],
             &mut pk_out,
             &mut text_out,
             &mut values_out[..cc],
-        );
-        let Some((_tid, pk_len, _cc, column_id, version)) = decoded else {
-            at = vend;
-            continue;
+        ) else {
+            reply_error(anchor, codec::ERR_SERVER, b"a stored cell does not decode");
+            return;
         };
         // Find or create the row by identity.
         let mut r = row_count;
         for (i, row) in rows.iter().enumerate().take(row_count) {
-            if row.id_len == id_bytes.len() && row.id[..row.id_len] == *id_bytes {
+            let Span(off, len) = row.key;
+            if anchor.cells[off..off + len - 12] == *id_bytes {
                 r = i;
                 break;
             }
         }
         if r == row_count {
-            if row_count >= MAX_RESULT_ROWS || id_bytes.len() > rows[r].id.len() {
+            if row_count >= MAX_RESULT_ROWS {
                 reply_error(anchor, codec::ERR_INVALID, b"result exceeds one batch");
                 return;
             }
-            rows[r].id[..id_bytes.len()].copy_from_slice(id_bytes);
-            rows[r].id_len = id_bytes.len();
-            rows[r].pk[..pk_len].copy_from_slice(&pk_out[..pk_len]);
-            rows[r].pk_len = pk_len;
-            // Render the clustering values once.
-            for (&v, cl) in values_out[..cc].iter().zip(rows[r].cl[..cc].iter_mut()) {
-                let mut cb = [0u8; 64];
-                match render_value(v, &mut cb) {
-                    Some(cn) => {
-                        cl.0[..cn].copy_from_slice(&cb[..cn]);
-                        cl.1 = cn;
-                        cl.2 = false;
-                    }
-                    None => cl.2 = true, // NULL
-                }
-            }
+            rows[r].key = Span(koff + 4, klen - 4);
             row_count += 1;
         }
         if column_id == ROW_MARKER_COL {
@@ -1934,10 +1898,7 @@ fn finish_select(anchor: &mut AnchorState, parsed: &CqlStatement<'_>) {
             let ci = column_id as usize;
             if ci < codec::CQL_MAX_COLS && (!rows[r].present[ci] || version > rows[r].versions[ci])
             {
-                let take = vlen.min(64);
-                rows[r].values[ci].0[..take]
-                    .copy_from_slice(&anchor.cells[voff + 4..voff + 4 + take]);
-                rows[r].values[ci].1 = take;
+                rows[r].values[ci] = Span(voff + 4, vlen);
                 rows[r].versions[ci] = version;
                 rows[r].present[ci] = true;
             }
@@ -1967,56 +1928,37 @@ fn finish_select(anchor: &mut AnchorState, parsed: &CqlStatement<'_>) {
         if !row.marker {
             continue; // cells without a marker: partial artifacts
         }
+        let Span(off, len) = row.key;
+        let mut pk_out = [0u8; models::MAX_MODEL_ID_LEN];
+        let mut text_out = [0u8; models::wide_scratch_len(codec::CQL_MAX_CLUSTERING)];
+        let mut values_out = [Value::Null; codec::CQL_MAX_CLUSTERING];
+        let Some((_, pk_len, _, _, _)) = models::decode_wide_key(
+            &anchor.cells[off..off + len],
+            &cl_types[..cc],
+            &cl_dirs[..cc],
+            &mut pk_out,
+            &mut text_out,
+            &mut values_out[..cc],
+        ) else {
+            reply_error(anchor, codec::ERR_SERVER, b"internal");
+            return;
+        };
         for &ci in &proj[..proj_len] {
+            let ty = anchor.schema.col_type(ci);
             let cl_pos = anchor.schema.clustering[..cc].iter().position(|&x| x == ci);
-            if ci == table_id_pk {
-                // The partition key renders from the KEY bytes.
-                let ty = anchor.schema.col_type(ci);
-                let mut cell = [0u8; 64];
-                match render_cell(ty, &row.pk[..row.pk_len], &mut cell) {
-                    Some(n) => {
-                        if rr.value(Some(&cell[..n])).is_none() {
-                            reply_error(anchor, codec::ERR_INVALID, b"batch overflow");
-                            return;
-                        }
-                    }
-                    None => {
-                        if rr.value(None).is_none() {
-                            reply_error(anchor, codec::ERR_INVALID, b"batch overflow");
-                            return;
-                        }
-                    }
-                }
+            let mut cell = [0u8; models::MAX_TEXT_LEN];
+            // The partition key and the clustering columns are in the key.
+            let n = if ci == table_id_pk {
+                render_cell(ty, &pk_out[..pk_len], &mut cell)
             } else if let Some(j) = cl_pos {
-                // A clustering column renders from its captured key value.
-                let (bytes, len, is_null) = &row.cl[j];
-                let ok = if *is_null {
-                    rr.value(None)
-                } else {
-                    rr.value(Some(&bytes[..*len]))
-                };
-                if ok.is_none() {
-                    reply_error(anchor, codec::ERR_INVALID, b"batch overflow");
-                    return;
-                }
+                render_value(values_out[j], &mut cell)
             } else if row.present[ci] {
-                let ty = anchor.schema.col_type(ci);
-                let mut cell = [0u8; 64];
-                match render_cell(ty, &row.values[ci].0[..row.values[ci].1], &mut cell) {
-                    Some(n) => {
-                        if rr.value(Some(&cell[..n])).is_none() {
-                            reply_error(anchor, codec::ERR_INVALID, b"batch overflow");
-                            return;
-                        }
-                    }
-                    None => {
-                        if rr.value(None).is_none() {
-                            reply_error(anchor, codec::ERR_INVALID, b"batch overflow");
-                            return;
-                        }
-                    }
-                }
-            } else if rr.value(None).is_none() {
+                let Span(at, len) = row.values[ci];
+                render_cell(ty, &anchor.cells[at..at + len], &mut cell)
+            } else {
+                None
+            };
+            if rr.value(n.map(|n| &cell[..n])).is_none() {
                 reply_error(anchor, codec::ERR_INVALID, b"batch overflow");
                 return;
             }
@@ -2056,8 +1998,8 @@ fn drain_slot(anchor: &mut AnchorState, idx: usize) {
         let used = frame.total;
         let stream = frame.stream;
         let opcode = frame.opcode;
-        let mut body = [0u8; 4096];
-        let blen = (frame.body_end - frame.body_start).min(body.len());
+        let mut body = [0u8; RECV_BUF];
+        let blen = frame.body_end - frame.body_start;
         body[..blen].copy_from_slice(&buf[frame.body_start..frame.body_start + blen]);
         {
             let slot = &mut anchor.slots[idx];
@@ -2082,10 +2024,7 @@ fn drain_slot(anchor: &mut AnchorState, idx: usize) {
             }
             cql_op::QUERY => match codec::parse_query(&body[..blen]) {
                 Ok(text) => {
-                    let mut t = [0u8; 2048];
-                    let tn = text.len().min(t.len());
-                    t[..tn].copy_from_slice(&text[..tn]);
-                    begin_statement(anchor, idx, stream, &t[..tn]);
+                    begin_statement(anchor, idx, stream, text);
                     if anchor.slots[idx].state != S_READY {
                         return;
                     }
@@ -2142,12 +2081,8 @@ unsafe fn dispatch_net(anchor: &mut AnchorState, msg_type: u8, payload: &[u8]) {
             if payload.len() >= CONN_ID_LEN {
                 let new_id = conn_id(payload);
                 if anchor.alloc_slot(new_id).is_none() {
-                    let _ = net_send(
-                        anchor,
-                        NET_CMD_CLOSE,
-                        new_id,
-                        &[abi::contracts::net::net_proto::CLOSE_ORDERLY],
-                    );
+                    let net_out = anchor.net_out;
+                    anchor.owed_close.close(&*anchor.syscalls, net_out, new_id);
                 }
             }
         }
@@ -2158,7 +2093,9 @@ unsafe fn dispatch_net(anchor: &mut AnchorState, msg_type: u8, payload: &[u8]) {
                 if let Some(idx) = anchor.find_slot(conn_id) {
                     let slot = &mut anchor.slots[idx];
                     let room = RECV_BUF - slot.recv_len;
-                    if data.len() > room {
+                    if slot.state == S_CLOSING {
+                        // Nothing more is run on it.
+                    } else if data.len() > room {
                         slot.state = S_CLOSING;
                     } else {
                         let at = slot.recv_len;
@@ -2173,7 +2110,13 @@ unsafe fn dispatch_net(anchor: &mut AnchorState, msg_type: u8, payload: &[u8]) {
             if payload.len() >= CONN_ID_LEN {
                 let conn_id = conn_id(payload);
                 if let Some(idx) = anchor.find_slot(conn_id) {
+                    if msg_type == NET_MSG_CLOSED && conn_close::peer_finished(payload) {
+                        anchor.slots[idx].peer_done = true;
+                        return;
+                    }
                     anchor.free_slot(idx);
+                    let net_out = anchor.net_out;
+                    anchor.owed_close.close(&*anchor.syscalls, net_out, conn_id);
                 }
             }
         }
@@ -2218,7 +2161,6 @@ pub extern "C" fn module_new(
         let sys = &*sys_ptr;
         anchor.kv_in = dev_channel_port(sys, 0, 1);
         anchor.kv_out = dev_channel_port(sys, 1, 1);
-        anchor.metrics_out = dev_channel_port(sys, 1, 2);
     }
     0
 }
@@ -2242,6 +2184,11 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
     unsafe {
         let sys = &*sys_ptr;
         for _ in 0..8 {
+            // Nothing more is read while a close is owed: the channel that
+            // has no room for it would have none for the next.
+            if !anchor.owed_close.settled(sys, anchor.net_out) {
+                break;
+            }
             let mut env = [0u8; ENVELOPE_HDR + SCRATCH_BUF];
             let Some((msg, len)) =
                 read_envelope(&mut anchor.net_inbox, sys, anchor.net_in, &mut env)
@@ -2277,25 +2224,27 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
     }
 
     for idx in 0..MAX_CONNS {
-        if anchor.slots[idx].conn_id == SLOT_FREE {
-            continue;
-        }
-        if anchor.slots[idx].state == S_CLOSING {
-            let conn = anchor.slots[idx].conn_id;
-            let _ = unsafe {
-                net_send(
-                    anchor,
-                    NET_CMD_CLOSE,
-                    conn,
-                    &[abi::contracts::net::net_proto::CLOSE_ORDERLY],
-                )
-            };
-            anchor.free_slot(idx);
+        let conn = anchor.slots[idx].conn_id;
+        if conn == SLOT_FREE {
             continue;
         }
         flush_slot(anchor, idx);
         if anchor.slots[idx].state == S_READY && anchor.slots[idx].recv_len > 0 {
             drain_slot(anchor, idx);
+        }
+        // A slot that is over closes once its replies are out, and is kept
+        // until the close is written. A peer that has finished sending is
+        // over when nothing it asked for is unanswered; a command it left
+        // incomplete never completes.
+        let idle = anchor.d_phase == D_IDLE;
+        let s = &anchor.slots[idx];
+        let over =
+            s.state == S_CLOSING || (s.peer_done && s.state != S_BUSY && (idle || s.recv_len == 0));
+        if over
+            && s.send_len == 0
+            && unsafe { conn_close::send_close(&*sys_ptr, anchor.net_out, conn) }
+        {
+            anchor.free_slot(idx);
         }
     }
 
@@ -2304,7 +2253,6 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
         unsafe {
             telemetry::emit_counters(
                 &*sys_ptr,
-                anchor.metrics_out,
                 &[
                     anchor.m_sessions,
                     anchor.m_statements,

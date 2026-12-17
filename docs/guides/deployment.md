@@ -51,8 +51,9 @@ described in [tuning.md](tuning.md). The important groups:
   `peer_router` port/host list.
 - **State store** — the worker's `state_store` (0 memory, 1 disk
   runs with recovery before serving).
-- **Diagnostics** — the `operations` module's `listen_port` for
-  `/readyz` and `/metrics`.
+- **Diagnostics** — the `http` module's `port`, where `operations`
+  answers `/readyz` and `/status`; metrics leave through the
+  `platform.debug` telemetry exporter ([running.md](running.md#metrics)).
 
 ## Transport security
 
@@ -90,12 +91,12 @@ network modules in place of `linux_net`.
 
 ```sh
 curl -i http://<host>:19090/readyz    # 200 + one-byte body when ready
-curl -s http://<host>:19090/metrics   # binary export; decode with
-                                      # lattice-scrape (tools/load)
+curl -s http://<host>:19090/status    # role, term, indexes and lag, one
+                                      # line per partition
 ```
 
-Readiness reflects the substrate: fresh telemetry from every module
-and every Raft instance ready. Point load-balancer health checks at
+Readiness reflects the substrate: every partition the node hosts
+reports ready. Point load-balancer health checks at
 `/readyz` so a node that has lost its quorum or wedged its pipeline
 is pulled from rotation.
 
@@ -103,11 +104,13 @@ is pulled from rotation.
 
 ### Writes fail with the authority error
 
-A Redis `SET` answering `-CLUSTERDOWN no authority available for
-this operation` (or the equivalent on another surface) means this
-node cannot commit: it is a follower, no leader is elected, or the
-quorum is lost. Propose to the leader (sweep the nodes to find it)
-or restore quorum. With `lin_reads: 1`, reads fail the same way when
+A Redis `SET` answering `-CLUSTERDOWN no leader: the write was not
+applied` (or the equivalent on another surface) means the group cannot
+commit: no leader is elected, or the quorum is lost. A follower
+forwards a write to the leader, so any node will do once there is one;
+`/status` on each node says who leads. `-CLUSTERDOWN outcome unknown`
+means the leader failed while the write was with it: read the key back
+before repeating a write that is not idempotent. With `lin_reads: 1`, reads fail the same way when
 the ReadIndex fence cannot complete.
 
 ### Write path wedges after a restart

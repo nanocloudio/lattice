@@ -53,9 +53,14 @@
 //!
 //! - `FEED.READ ks from to`        — the RESOLVED CHANGE FEED:
 //!   every VERSION in the revision window `(from, to]` under a
-//!   keyspace prefix, deletes included, with a resume token. Built on
-//!   `KV_OP_SCAN_VERSIONS`, so a window whose lower bound has been
-//!   reclaimed answers COMPACTED and the feed REFUSES rather than
+//!   keyspace prefix, deletes included (`to` 0, or past the present, is
+//!   up to now). `FEED.READ ks CURSOR token` is the page after the one
+//!   that gave the token. A client that follows the cursors reads every
+//!   change once. Within a window they come in key order, so only a
+//!   window read whole says what had happened by its end: the answer's
+//!   last field is 1 on that page, and 0 while more of it is to come.
+//!   Built on `KV_OP_SCAN_VERSIONS`, so a window whose lower bound has
+//!   been reclaimed answers COMPACTED and the feed REFUSES rather than
 //!   serving the surviving tail — a partial history is
 //!   indistinguishable from a whole one to a consumer, which is the
 //!   entire reason the change-feed contract makes it a typed failure.
@@ -73,8 +78,8 @@
 )]
 #![allow(
     clippy::duplicate_mod,
-    reason = "model_edge_anchor reaches db_ops.rs and types.rs through more than one mount: \
-              its own and a mounted core's, which must agree on one set of types"
+    reason = "model_edge_anchor reaches types.rs through more than one mount: its own and a \
+              mounted core's, which must agree on one set of types"
 )]
 use core::ffi::c_void;
 
@@ -98,24 +103,23 @@ pub mod models;
 #[path = "../../common/telemetry.rs"]
 pub mod telemetry;
 
-#[path = "../../common/db_ops.rs"]
-pub mod db_ops;
-
 #[path = "../../common/hex_core.rs"]
 pub mod hex_core;
 
+#[path = "../../common/conn_close.rs"]
+pub mod conn_close;
 #[path = "../../common/envelope.rs"]
 pub mod envelope;
 use envelope::{read_envelope, Inbox, ENVELOPE_HDR};
 
 use abi::contracts::net::net_proto::{
-    conn_id, CMD_BIND as NET_CMD_BIND, CMD_CLOSE as NET_CMD_CLOSE, CMD_SEND as NET_CMD_SEND,
-    CONN_ID_LEN, MSG_ACCEPTED as NET_MSG_ACCEPTED, MSG_BOUND as NET_MSG_BOUND,
-    MSG_CLOSED as NET_MSG_CLOSED, MSG_DATA as NET_MSG_DATA, MSG_ERROR as NET_MSG_ERROR,
+    conn_id, CMD_BIND as NET_CMD_BIND, CMD_SEND as NET_CMD_SEND, CONN_ID_LEN,
+    MSG_ACCEPTED as NET_MSG_ACCEPTED, MSG_BOUND as NET_MSG_BOUND, MSG_CLOSED as NET_MSG_CLOSED,
+    MSG_DATA as NET_MSG_DATA, MSG_ERROR as NET_MSG_ERROR,
 };
 use redis_codec::{
-    enc_array_header, enc_bulk, enc_error, enc_integer, enc_null_bulk, enc_simple_str, parse_one,
-    Argv, ParseStep,
+    enc_array_header, enc_bulk, enc_error, enc_integer, enc_null_bulk, enc_simple_str, fnv1a64,
+    parse_one, Argv, ParseStep,
 };
 use types::{
     KV_OP_DELETE, KV_OP_GET, KV_OP_PUT, KV_OP_RANGE_SCAN, KV_OP_TXN, KV_RESULT_INTEGER,
@@ -141,6 +145,8 @@ const DEFAULT_LISTEN_PORT: u16 = 6380;
 const KEY_MAX: usize = 512;
 /// Max vertex-id length (mirrors `models::MAX_VERTEX_ID_LEN`), for GRAPH.PATH.
 const MAX_VERTEX_ID: usize = 32;
+/// Longest hash field value or list element.
+const MAX_ELEMENT: usize = 512;
 /// GRAPH.PATH: hard cap on hops so a query is bounded work.
 const MAX_PATH_HOPS: u8 = 16;
 /// Search: max terms per document / vector: max dimensions.
@@ -187,6 +193,9 @@ const PHASE_LISTENING: u8 = 2;
 struct Slot {
     conn_id: u16,
     state: u8,
+    /// The peer has finished sending. What it asked for is answered, then
+    /// the connection is closed.
+    peer_done: bool,
     recv: [u8; RECV_BUF],
     recv_len: usize,
     send: [u8; SEND_BUF],
@@ -198,6 +207,7 @@ impl Slot {
         Slot {
             conn_id: SLOT_FREE,
             state: S_READY,
+            peer_done: false,
             recv: [0; RECV_BUF],
             recv_len: 0,
             send: [0; SEND_BUF],
@@ -220,9 +230,10 @@ struct AnchorState {
     net_out: i32,
     kv_in: i32,
     kv_out: i32,
-    metrics_out: i32,
     /// Each input's envelope reading (`common/envelope.rs`).
     net_inbox: Inbox,
+    /// The close the network channel has not taken.
+    owed_close: conn_close::OwedClose,
     kv_inbox: Inbox,
 
     listen_port: u16,
@@ -259,7 +270,7 @@ struct AnchorState {
     agg_max: f32,
     /// Scan-collected ids for GRAPH.OUT/IN + SEARCH.QUERY:
     /// `[len:u8][bytes]` records.
-    ids: [u8; 2048],
+    ids: [u8; SEND_BUF],
     ids_len: u16,
     ids_count: u16,
     /// The prefix the scan resumes with.
@@ -274,21 +285,19 @@ struct AnchorState {
     feed: [u8; 4096],
     feed_len: u16,
     feed_count: u16,
-    feed_from: u64,
-    feed_to: u64,
-    /// Commit-timestamp frontier from the newest MSG_KV_RESPONSE fence
-    /// tail — reported verbatim in FEED.READ replies.
+    feed_at: FeedCursor,
+    /// Whether the request under way came with a cursor.
+    feed_resumed: bool,
+    /// The revision the newest store answer speaks for, and the closed
+    /// timestamp in its fence tail.
+    last_revision: u64,
     last_frontier: u64,
-    /// The inbound cursor's timestamp on a CURSOR-form FEED.READ; the
-    /// issued cursor falls back to it when a page renders no entries,
-    /// so an idle feed's cursor never regresses its timestamp.
-    feed_resume_ts: u64,
 
     /// Delete context. `del_index`/`del_entity` carry a VECTOR.DEL target
     /// across the embedding read that recovers its LSH bucket;
     /// `del_count` accumulates rows removed by a paged TS.TRIM so the
     /// integer reply is the true total across pages.
-    del_index: u32,
+    del_index: u64,
     del_entity: [u8; 64],
     del_entity_len: u8,
     del_count: u64,
@@ -297,7 +306,7 @@ struct AnchorState {
     /// records, the index they query, and progress. Term 0 is scanned into
     /// `ids`; each later term is scanned into `feed` and intersected in.
     srch_multi: bool,
-    srch_index: u32,
+    srch_index: u64,
     srch_terms: [u8; 512],
     srch_terms_len: u16,
     srch_n: u8,
@@ -327,7 +336,7 @@ struct AnchorState {
     /// entries consumed FIFO from `path_head`; `path_visited` is the seen set
     /// as `[vlen:u8][vbytes]`. `path_depth` is the depth of the vertex whose
     /// out-edges the in-flight scan is expanding.
-    path_graph: u32,
+    path_graph: u64,
     path_dst: [u8; MAX_VERTEX_ID],
     path_dst_len: u8,
     path_maxhops: u8,
@@ -343,8 +352,8 @@ struct AnchorState {
     /// is CAS-written into an absent slot, retried on collision. `lrange_*`
     /// bound an `LRANGE` slice.
     list_op: u8,
-    list_id: u32,
-    list_val: [u8; 512],
+    list_id: u64,
+    list_val: [u8; MAX_ELEMENT],
     list_val_len: u16,
     list_retries: u8,
     list_head: i64,
@@ -354,7 +363,7 @@ struct AnchorState {
 
     /// Redis sorted-set `ZADD`: the target member, its new score, and the
     /// prior score read back so the old score-index entry can be removed.
-    z_set_id: u32,
+    z_set_id: u64,
     z_member: [u8; MAX_VERTEX_ID],
     z_member_len: u8,
     z_score: i64,
@@ -419,8 +428,8 @@ impl AnchorState {
         self.net_out = -1;
         self.kv_in = -1;
         self.kv_out = -1;
-        self.metrics_out = -1;
         self.net_inbox = Inbox::new();
+        self.owed_close = conn_close::OwedClose::new();
         self.kv_inbox = Inbox::new();
         self.listen_port = DEFAULT_LISTEN_PORT;
         self.phase = PHASE_INIT;
@@ -443,7 +452,7 @@ impl AnchorState {
         self.agg_sum = 0.0;
         self.agg_min = 0.0;
         self.agg_max = 0.0;
-        self.ids = [0; 2048];
+        self.ids = [0; SEND_BUF];
         self.ids_len = 0;
         self.ids_count = 0;
         self.scan_start = [0; KEY_MAX];
@@ -454,10 +463,10 @@ impl AnchorState {
         self.feed = [0; 4096];
         self.feed_len = 0;
         self.feed_count = 0;
-        self.feed_from = 0;
-        self.feed_to = 0;
+        self.feed_at = FeedCursor::opening(0, 0);
+        self.feed_resumed = false;
+        self.last_revision = 0;
         self.last_frontier = 0;
-        self.feed_resume_ts = 0;
         self.del_index = 0;
         self.del_entity = [0; 64];
         self.del_entity_len = 0;
@@ -485,7 +494,7 @@ impl AnchorState {
         self.path_visited_len = 0;
         self.list_op = 0;
         self.list_id = 0;
-        self.list_val = [0; 512];
+        self.list_val = [0; MAX_ELEMENT];
         self.list_val_len = 0;
         self.list_retries = 0;
         self.list_head = 0;
@@ -530,19 +539,6 @@ impl AnchorState {
 }
 
 // ── Small helpers ────────────────────────────────────────────────────
-
-fn fnv1a64(bytes: &[u8]) -> u64 {
-    let mut h: u64 = 0xcbf29ce484222325;
-    for &b in bytes {
-        h ^= b as u64;
-        h = h.wrapping_mul(0x100000001b3);
-    }
-    h
-}
-
-fn id32(bytes: &[u8]) -> u32 {
-    (fnv1a64(bytes) & 0xFFFF_FFFF) as u32
-}
 
 /// Parse a decimal f32: `[-]digits[.digits]`. No exponent — a bounded
 /// grammar for a bounded module; anything else refuses.
@@ -901,7 +897,7 @@ fn begin_command(anchor: &mut AnchorState, idx: usize, recv: &[u8], argv: &Argv)
             reply_error_str(anchor, b"ERR GRAPH.VERTEX graph vertex");
             return;
         }
-        let g = id32(arg(recv, argv, 1));
+        let g = models::object_id(arg(recv, argv, 1));
         let mut body = [0u8; KEY_MAX];
         let Some(bn) = models::encode_graph_vertex_key(&mut body, g, arg(recv, argv, 2)) else {
             reply_error_str(anchor, b"ERR vertex id too long");
@@ -938,8 +934,8 @@ fn begin_command(anchor: &mut AnchorState, idx: usize, recv: &[u8], argv: &Argv)
             reply_error_str(anchor, b"ERR GRAPH.EDGE graph source label target");
             return;
         }
-        let g = id32(arg(recv, argv, 1));
-        let label = id32(arg(recv, argv, 3));
+        let g = models::object_id(arg(recv, argv, 1));
+        let label = models::object_id(arg(recv, argv, 3));
         let (src, tgt) = (arg(recv, argv, 2), arg(recv, argv, 4));
         let mut out_body = [0u8; KEY_MAX];
         let mut in_body = [0u8; KEY_MAX];
@@ -994,8 +990,8 @@ fn begin_command(anchor: &mut AnchorState, idx: usize, recv: &[u8], argv: &Argv)
             reply_error_str(anchor, b"ERR GRAPH.DELEDGE graph source label target");
             return;
         }
-        let g = id32(arg(recv, argv, 1));
-        let label = id32(arg(recv, argv, 3));
+        let g = models::object_id(arg(recv, argv, 1));
+        let label = models::object_id(arg(recv, argv, 3));
         let (src, tgt) = (arg(recv, argv, 2), arg(recv, argv, 4));
         let mut out_body = [0u8; KEY_MAX];
         let mut in_body = [0u8; KEY_MAX];
@@ -1042,7 +1038,7 @@ fn begin_command(anchor: &mut AnchorState, idx: usize, recv: &[u8], argv: &Argv)
             reply_error_str(anchor, b"ERR GRAPH.DELVERTEX graph vertex");
             return;
         }
-        let g = id32(arg(recv, argv, 1));
+        let g = models::object_id(arg(recv, argv, 1));
         let v = arg(recv, argv, 2);
         if v.is_empty() || v.len() > anchor.del_entity.len() {
             reply_error_str(anchor, b"ERR vertex id too long");
@@ -1065,7 +1061,7 @@ fn begin_command(anchor: &mut AnchorState, idx: usize, recv: &[u8], argv: &Argv)
             reply_error_str(anchor, b"ERR GRAPH.OUT|IN graph vertex");
             return;
         }
-        let g = id32(arg(recv, argv, 1));
+        let g = models::object_id(arg(recv, argv, 1));
         let v = arg(recv, argv, 2);
         // The adjacency prefix: [graph][esc(vertex)][TERM] — built by
         // the vertex-key encoder, whose var component ends with the
@@ -1097,7 +1093,7 @@ fn begin_command(anchor: &mut AnchorState, idx: usize, recv: &[u8], argv: &Argv)
             reply_error_str(anchor, b"ERR GRAPH.PATH graph src dst maxhops");
             return;
         }
-        let g = id32(arg(recv, argv, 1));
+        let g = models::object_id(arg(recv, argv, 1));
         let src = arg(recv, argv, 2);
         let dst = arg(recv, argv, 3);
         let Some(maxhops) = parse_u64_dec(arg(recv, argv, 4)) else {
@@ -1145,7 +1141,7 @@ fn begin_command(anchor: &mut AnchorState, idx: usize, recv: &[u8], argv: &Argv)
             reply_error_str(anchor, b"ERR HSET hash field value [field value ...]");
             return;
         }
-        let h = id32(arg(recv, argv, 1));
+        let h = models::object_id(arg(recv, argv, 1));
         let pairs = (argv.count as usize - 2) / 2;
         let end_guard = BODY_AT + 3800;
         let mut p = BODY_AT;
@@ -1156,12 +1152,12 @@ fn begin_command(anchor: &mut AnchorState, idx: usize, recv: &[u8], argv: &Argv)
         for i in 0..pairs {
             let field = arg(recv, argv, 2 + i * 2);
             let value = arg(recv, argv, 3 + i * 2);
-            if field.len() > MAX_VERTEX_ID || value.len() > 512 {
+            if field.len() > MAX_VERTEX_ID || value.len() > MAX_ELEMENT {
                 reply_error_str(anchor, b"ERR field or value too long");
                 return;
             }
             let mut body = [0u8; KEY_MAX];
-            let Some(bn) = models::encode_hash_field_key(&mut body, h as u32, field) else {
+            let Some(bn) = models::encode_hash_field_key(&mut body, h, field) else {
                 reply_error_str(anchor, b"ERR internal");
                 return;
             };
@@ -1170,7 +1166,7 @@ fn begin_command(anchor: &mut AnchorState, idx: usize, recv: &[u8], argv: &Argv)
                 reply_error_str(anchor, b"ERR internal");
                 return;
             };
-            let mut vbuf = [0u8; 512];
+            let mut vbuf = [0u8; MAX_ELEMENT];
             vbuf[..value.len()].copy_from_slice(value);
             let Some(np) = txn_put(anchor, p, end_guard, &key[..kn], &vbuf[..value.len()]) else {
                 reply_error_str(anchor, b"ERR too large");
@@ -1193,14 +1189,14 @@ fn begin_command(anchor: &mut AnchorState, idx: usize, recv: &[u8], argv: &Argv)
             reply_error_str(anchor, b"ERR HGET hash field");
             return;
         }
-        let h = id32(arg(recv, argv, 1));
+        let h = models::object_id(arg(recv, argv, 1));
         let field = arg(recv, argv, 2);
         if field.len() > MAX_VERTEX_ID {
             reply_error_str(anchor, b"ERR field too long");
             return;
         }
         let mut body = [0u8; KEY_MAX];
-        let Some(bn) = models::encode_hash_field_key(&mut body, h as u32, field) else {
+        let Some(bn) = models::encode_hash_field_key(&mut body, h, field) else {
             reply_error_str(anchor, b"ERR internal");
             return;
         };
@@ -1215,8 +1211,8 @@ fn begin_command(anchor: &mut AnchorState, idx: usize, recv: &[u8], argv: &Argv)
             reply_error_str(anchor, b"ERR HGETALL hash");
             return;
         }
-        let h = id32(arg(recv, argv, 1));
-        let body = (h as u32).to_be_bytes();
+        let h = models::object_id(arg(recv, argv, 1));
+        let body = h.to_be_bytes();
         if !start_id_scan(anchor, models::KS_HASH, &body, ID_HASH_PAIR) {
             reply_error_str(anchor, b"ERR internal");
         }
@@ -1234,12 +1230,12 @@ fn begin_command(anchor: &mut AnchorState, idx: usize, recv: &[u8], argv: &Argv)
             return;
         }
         let value = arg(recv, argv, 2);
-        if value.len() > 512 {
+        if value.len() > MAX_ELEMENT {
             reply_error_str(anchor, b"ERR value too long");
             return;
         }
         anchor.list_op = if eq_ci(cmd, b"LPUSH") { 1 } else { 0 };
-        anchor.list_id = id32(arg(recv, argv, 1));
+        anchor.list_id = models::object_id(arg(recv, argv, 1));
         anchor.list_val[..value.len()].copy_from_slice(value);
         anchor.list_val_len = value.len() as u16;
         anchor.list_retries = 0;
@@ -1252,7 +1248,7 @@ fn begin_command(anchor: &mut AnchorState, idx: usize, recv: &[u8], argv: &Argv)
             reply_error_str(anchor, b"ERR LLEN key");
             return;
         }
-        anchor.list_id = id32(arg(recv, argv, 1));
+        anchor.list_id = models::object_id(arg(recv, argv, 1));
         let mut body = [0u8; KEY_MAX];
         let Some(bn) = models::encode_list_meta_key(&mut body, anchor.list_id) else {
             reply_error_str(anchor, b"ERR internal");
@@ -1276,7 +1272,7 @@ fn begin_command(anchor: &mut AnchorState, idx: usize, recv: &[u8], argv: &Argv)
             reply_error_str(anchor, b"ERR start/stop are integers");
             return;
         };
-        anchor.list_id = id32(arg(recv, argv, 1));
+        anchor.list_id = models::object_id(arg(recv, argv, 1));
         anchor.lrange_start = start;
         anchor.lrange_stop = stop;
         let body = anchor.list_id.to_be_bytes();
@@ -1304,7 +1300,7 @@ fn begin_command(anchor: &mut AnchorState, idx: usize, recv: &[u8], argv: &Argv)
             reply_error_str(anchor, b"ERR member length");
             return;
         }
-        anchor.z_set_id = id32(arg(recv, argv, 1));
+        anchor.z_set_id = models::object_id(arg(recv, argv, 1));
         anchor.z_member[..member.len()].copy_from_slice(member);
         anchor.z_member_len = member.len() as u8;
         anchor.z_score = score;
@@ -1326,7 +1322,7 @@ fn begin_command(anchor: &mut AnchorState, idx: usize, recv: &[u8], argv: &Argv)
             reply_error_str(anchor, b"ERR ZSCORE set member");
             return;
         }
-        let set = id32(arg(recv, argv, 1));
+        let set = models::object_id(arg(recv, argv, 1));
         let member = arg(recv, argv, 2);
         if member.len() > MAX_VERTEX_ID {
             reply_error_str(anchor, b"ERR member too long");
@@ -1355,7 +1351,7 @@ fn begin_command(anchor: &mut AnchorState, idx: usize, recv: &[u8], argv: &Argv)
             reply_error_str(anchor, b"ERR start/stop are integers");
             return;
         };
-        let set = id32(arg(recv, argv, 1));
+        let set = models::object_id(arg(recv, argv, 1));
         anchor.lrange_start = start;
         anchor.lrange_stop = stop;
         let body = set.to_be_bytes();
@@ -1371,7 +1367,7 @@ fn begin_command(anchor: &mut AnchorState, idx: usize, recv: &[u8], argv: &Argv)
             reply_error_str(anchor, b"ERR SEARCH.INDEX index doc term...");
             return;
         }
-        let index_id = id32(arg(recv, argv, 1));
+        let index_id = models::object_id(arg(recv, argv, 1));
         let doc = arg(recv, argv, 2);
         let terms = argv.count as usize - 3;
         if terms > MAX_TERMS {
@@ -1437,7 +1433,7 @@ fn begin_command(anchor: &mut AnchorState, idx: usize, recv: &[u8], argv: &Argv)
             reply_error_str(anchor, b"ERR SEARCH.DELETE index doc term...");
             return;
         }
-        let index_id = id32(arg(recv, argv, 1));
+        let index_id = models::object_id(arg(recv, argv, 1));
         let doc = arg(recv, argv, 2);
         let terms = argv.count as usize - 3;
         if terms > MAX_TERMS {
@@ -1492,7 +1488,7 @@ fn begin_command(anchor: &mut AnchorState, idx: usize, recv: &[u8], argv: &Argv)
             reply_error_str(anchor, b"ERR SEARCH.QUERY index term...");
             return;
         }
-        let index_id = id32(arg(recv, argv, 1));
+        let index_id = models::object_id(arg(recv, argv, 1));
         let nterms = argv.count as usize - 2;
         if nterms > MAX_TERMS {
             reply_error_str(anchor, b"ERR too many terms");
@@ -1534,7 +1530,7 @@ fn begin_command(anchor: &mut AnchorState, idx: usize, recv: &[u8], argv: &Argv)
             reply_error_str(anchor, b"ERR VECTOR.ADD index entity v...");
             return;
         }
-        let index_id = id32(arg(recv, argv, 1));
+        let index_id = models::object_id(arg(recv, argv, 1));
         let entity = arg(recv, argv, 2);
         let dims = argv.count as usize - 3;
         let mut value = [0u8; MAX_DIMS * 4];
@@ -1607,7 +1603,7 @@ fn begin_command(anchor: &mut AnchorState, idx: usize, recv: &[u8], argv: &Argv)
             reply_error_str(anchor, b"ERR VECTOR.GET index entity");
             return;
         }
-        let index_id = id32(arg(recv, argv, 1));
+        let index_id = models::object_id(arg(recv, argv, 1));
         let entity = arg(recv, argv, 2);
         let mut ebody = [0u8; KEY_MAX];
         let Some(ebn) = models::encode_vector_embedding_key(&mut ebody, index_id, entity) else {
@@ -1640,7 +1636,7 @@ fn begin_command(anchor: &mut AnchorState, idx: usize, recv: &[u8], argv: &Argv)
             reply_error_str(anchor, b"ERR VECTOR.DEL index entity");
             return;
         }
-        let index_id = id32(arg(recv, argv, 1));
+        let index_id = models::object_id(arg(recv, argv, 1));
         let entity = arg(recv, argv, 2);
         if entity.is_empty() || entity.len() > anchor.del_entity.len() {
             reply_error_str(anchor, b"ERR entity id too long");
@@ -1693,7 +1689,7 @@ fn begin_command(anchor: &mut AnchorState, idx: usize, recv: &[u8], argv: &Argv)
             reply_error_str(anchor, b"ERR VECTOR.TAG index entity tag");
             return;
         }
-        let index_id = id32(arg(recv, argv, 1));
+        let index_id = models::object_id(arg(recv, argv, 1));
         let entity = arg(recv, argv, 2);
         let tag = arg(recv, argv, 3);
         let mut body = [0u8; KEY_MAX];
@@ -1734,7 +1730,7 @@ fn begin_command(anchor: &mut AnchorState, idx: usize, recv: &[u8], argv: &Argv)
             reply_error_str(anchor, b"ERR VECTOR.SIMWHERE index tag k q...");
             return;
         }
-        let index_id = id32(arg(recv, argv, 1));
+        let index_id = models::object_id(arg(recv, argv, 1));
         let tag = arg(recv, argv, 2);
         let Some(kq) = parse_f32(arg(recv, argv, 3)) else {
             reply_error_str(anchor, b"ERR k must be a number");
@@ -1801,12 +1797,18 @@ fn begin_command(anchor: &mut AnchorState, idx: usize, recv: &[u8], argv: &Argv)
     if eq_ci(cmd, b"FEED.READ") {
         // Two forms:
         //   FEED.READ <prefix> <from_rev> <to_rev>   — open a window
-        //   FEED.READ <prefix> CURSOR <hex-token>    — resume from a
-        //     FeedCursor issued by a previous reply, up to now.
+        //   FEED.READ <prefix> CURSOR <hex-token>    — the page after the
+        //     one whose reply gave the token.
         // Every reply is ONE bounded page:
-        //   [cursor_hex, frontier, [[rev, ts, kind, key, value]…]]
-        // and the client pages by re-sending the returned cursor. An
-        // empty entries array means caught up to the window bound.
+        //   [cursor_hex, frontier, [[rev, ts, kind, key, value]…], whole]
+        // `whole` is 1 on the page that ends its window, whose cursor opens
+        // the next one (from its end, up to then), and 0 before it.
+        // `frontier` is the range's closed timestamp as the window was
+        // opened, the same on each of its pages: nothing still to be
+        // written is stamped at or below it. A client may rely on it, as
+        // having every change through it, once the window is whole; not
+        // where it asked for one that ends in the past, which says nothing
+        // of the changes after its end.
         if argv.count != 4 {
             reply_error_str(
                 anchor,
@@ -1815,44 +1817,16 @@ fn begin_command(anchor: &mut AnchorState, idx: usize, recv: &[u8], argv: &Argv)
             return;
         }
         let prefix = arg(recv, argv, 1);
-        let (from, to) = if eq_ci(arg(recv, argv, 2), b"CURSOR") {
-            let tok = arg(recv, argv, 3);
-            let mut cb = [0u8; db_ops::FeedCursor::WIRE_LEN];
-            let Some(cn) = hex_core::hex_decode(tok, &mut cb) else {
-                reply_error_str(anchor, b"ERR cursor is not hex");
-                return;
-            };
-            let Some(cur) = db_ops::FeedCursor::decode(&cb[..cn]) else {
-                reply_error_str(anchor, b"ERR cursor unreadable; resubscribe");
-                return;
-            };
-            if cur.format_version != db_ops::FEED_EVENT_FORMAT_VERSION {
-                // The token was issued against another event format.
-                // Serving it would hand the consumer events it will
-                // misparse — refuse loudly instead.
-                reply_error_str(anchor, b"ERR cursor format stale; resubscribe");
-                return;
-            }
-            // Topology check: this composition
-            // serves the single implicit range at generation 1. A
-            // cursor naming any other range identity or generation
-            // was issued across a topology transition and cannot be
-            // resumed by revision here — the spelled TOPOLOGY refusal
-            // is the in-stream transition signal in its minimal form;
-            // the consumer derives successors via the feed-cursor
-            // rules (split/merge of a fed keyrange is refused until
-            // multi-range feed serving is supported).
-            let mut expect_range = [0u8; 16];
-            expect_range[15] = 1;
-            if cur.range_id != expect_range || cur.range_generation != 1 {
+        let resumed = eq_ci(arg(recv, argv, 2), b"CURSOR");
+        let at = if resumed {
+            let Some(cur) = FeedCursor::from_hex(arg(recv, argv, 3), prefix) else {
                 reply_error_str(
                     anchor,
-                    b"TOPOLOGY range changed; derive successor cursors and resubscribe",
+                    b"ERR cursor malformed, or not one this feed gave for the prefix; resubscribe",
                 );
                 return;
-            }
-            anchor.feed_resume_ts = cur.timestamp;
-            (cur.revision, 0u64)
+            };
+            cur
         } else {
             let (Some(from), Some(to)) = (
                 parse_u64_dec(arg(recv, argv, 2)),
@@ -1865,12 +1839,10 @@ fn begin_command(anchor: &mut AnchorState, idx: usize, recv: &[u8], argv: &Argv)
                 reply_error_str(anchor, b"ERR inverted revision window");
                 return;
             }
-            anchor.feed_resume_ts = 0;
-            (from, to)
+            FeedCursor::opening(from, to)
         };
-        anchor.feed_from = from;
-        anchor.feed_to = to;
-        anchor.cursor = 0;
+        anchor.feed_at = at;
+        anchor.feed_resumed = resumed;
         // The span: everything under the caller's literal prefix. A
         // feed over a prefix is a feed over a keyspace region, and the
         // consumer names it explicitly rather than the server guessing.
@@ -1913,7 +1885,7 @@ fn begin_command(anchor: &mut AnchorState, idx: usize, recv: &[u8], argv: &Argv)
             reply_error_str(anchor, b"ERR TS.ADD series timestamp value");
             return;
         }
-        let series = id32(arg(recv, argv, 1)) as u64;
+        let series = models::object_id(arg(recv, argv, 1));
         let Some(ts) = parse_u64_dec(arg(recv, argv, 2)) else {
             reply_error_str(anchor, b"ERR timestamp is a decimal u64");
             return;
@@ -1961,7 +1933,7 @@ fn begin_command(anchor: &mut AnchorState, idx: usize, recv: &[u8], argv: &Argv)
             reply_error_str(anchor, b"ERR TS.RANGE series from to");
             return;
         }
-        let series = id32(arg(recv, argv, 1)) as u64;
+        let series = models::object_id(arg(recv, argv, 1));
         let (Some(from), Some(to)) = (
             parse_u64_dec(arg(recv, argv, 2)),
             parse_u64_dec(arg(recv, argv, 3)),
@@ -1987,7 +1959,7 @@ fn begin_command(anchor: &mut AnchorState, idx: usize, recv: &[u8], argv: &Argv)
             reply_error_str(anchor, b"ERR TS.AGG series from to");
             return;
         }
-        let series = id32(arg(recv, argv, 1)) as u64;
+        let series = models::object_id(arg(recv, argv, 1));
         let (Some(from), Some(to)) = (
             parse_u64_dec(arg(recv, argv, 2)),
             parse_u64_dec(arg(recv, argv, 3)),
@@ -2013,7 +1985,7 @@ fn begin_command(anchor: &mut AnchorState, idx: usize, recv: &[u8], argv: &Argv)
             reply_error_str(anchor, b"ERR TS.DOWNSAMPLE series from to bucket");
             return;
         }
-        let series = id32(arg(recv, argv, 1)) as u64;
+        let series = models::object_id(arg(recv, argv, 1));
         let (Some(from), Some(to), Some(bucket)) = (
             parse_u64_dec(arg(recv, argv, 2)),
             parse_u64_dec(arg(recv, argv, 3)),
@@ -2058,7 +2030,7 @@ fn begin_command(anchor: &mut AnchorState, idx: usize, recv: &[u8], argv: &Argv)
             reply_error_str(anchor, b"ERR TS.ROLLUP series from to bucket");
             return;
         }
-        let series = id32(arg(recv, argv, 1)) as u64;
+        let series = models::object_id(arg(recv, argv, 1));
         let (Some(from), Some(to), Some(bucket)) = (
             parse_u64_dec(arg(recv, argv, 2)),
             parse_u64_dec(arg(recv, argv, 3)),
@@ -2099,7 +2071,7 @@ fn begin_command(anchor: &mut AnchorState, idx: usize, recv: &[u8], argv: &Argv)
             reply_error_str(anchor, b"ERR TS.GETROLLUP series resolution from to");
             return;
         }
-        let series = id32(arg(recv, argv, 1)) as u64;
+        let series = models::object_id(arg(recv, argv, 1));
         let (Some(res), Some(from), Some(to)) = (
             parse_u64_dec(arg(recv, argv, 2)),
             parse_u64_dec(arg(recv, argv, 3)),
@@ -2159,7 +2131,7 @@ fn begin_command(anchor: &mut AnchorState, idx: usize, recv: &[u8], argv: &Argv)
             reply_error_str(anchor, b"ERR TS.TRIM series from to");
             return;
         }
-        let series = id32(arg(recv, argv, 1)) as u64;
+        let series = models::object_id(arg(recv, argv, 1));
         let (Some(from), Some(to)) = (
             parse_u64_dec(arg(recv, argv, 2)),
             parse_u64_dec(arg(recv, argv, 3)),
@@ -2409,54 +2381,64 @@ fn start_search_term_scan(anchor: &mut AnchorState, idx: usize, phase: u8) -> bo
     kv_send(anchor, KV_OP_RANGE_SCAN, bn2, phase)
 }
 
+/// Collect one `[len:u16 LE][bytes]` record. A value is read back at
+/// whatever length a write took it. `false`: no room left.
+fn ids_push(anchor: &mut AnchorState, rec: &[u8]) -> bool {
+    let at = anchor.ids_len as usize;
+    let end = at + 2 + rec.len();
+    let Some(room) = anchor.ids.get_mut(at..end) else {
+        return false;
+    };
+    room[..2].copy_from_slice(&(rec.len() as u16).to_le_bytes());
+    room[2..].copy_from_slice(rec);
+    anchor.ids_len = end as u16;
+    anchor.ids_count += 1;
+    true
+}
+
+/// The bytes of the record at `at`.
+fn ids_at(ids: &[u8; SEND_BUF], at: usize) -> &[u8] {
+    let len = u16::from_le_bytes([ids[at], ids[at + 1]]) as usize;
+    &ids[at + 2..at + 2 + len]
+}
+
 /// Keep in `ids` only the doc ids also present in `feed` (an AND step).
 fn intersect_ids_with_feed(anchor: &mut AnchorState) {
-    let mut out = [0u8; 2048];
-    let mut olen = 0usize;
-    let mut ocount = 0u16;
+    let mut kept = 0usize;
+    let mut count = 0u16;
     let mut at = 0usize;
     for _ in 0..anchor.ids_count {
-        let l = anchor.ids[at] as usize;
-        let rec = &anchor.ids[at + 1..at + 1 + l];
-        let mut found = false;
-        let mut fat = 0usize;
-        for _ in 0..anchor.feed_count {
-            let fl = anchor.feed[fat] as usize;
-            if fl == l && anchor.feed[fat + 1..fat + 1 + fl] == *rec {
-                found = true;
-                break;
+        let rec = ids_at(&anchor.ids, at);
+        let len = 2 + rec.len();
+        if entity_in_feed(anchor, rec) {
+            for i in 0..len {
+                anchor.ids[kept + i] = anchor.ids[at + i];
             }
-            fat += 1 + fl;
+            kept += len;
+            count += 1;
         }
-        if found && olen + 1 + l <= out.len() {
-            out[olen] = l as u8;
-            out[olen + 1..olen + 1 + l].copy_from_slice(rec);
-            olen += 1 + l;
-            ocount += 1;
-        }
-        at += 1 + l;
+        at += len;
     }
-    anchor.ids[..olen].copy_from_slice(&out[..olen]);
-    anchor.ids_len = olen as u16;
-    anchor.ids_count = ocount;
+    anchor.ids_len = kept as u16;
+    anchor.ids_count = count;
 }
 
 /// Render `ids` as a RESP array of bulk strings and reply.
 fn reply_ids(anchor: &mut AnchorState) {
     let mut out = [0u8; SEND_BUF];
     let mut n = 0usize;
-    let _ = enc_array_header(&mut out, &mut n, anchor.ids_count as i64);
+    let mut fits = enc_array_header(&mut out, &mut n, anchor.ids_count as i64);
     let mut at = 0usize;
     for _ in 0..anchor.ids_count {
-        let l = anchor.ids[at] as usize;
-        let mut idb = [0u8; 128];
-        idb[..l].copy_from_slice(&anchor.ids[at + 1..at + 1 + l]);
-        let _ = enc_bulk(&mut out, &mut n, &idb[..l]);
-        at += 1 + l;
+        let rec = ids_at(&anchor.ids, at);
+        fits = fits && enc_bulk(&mut out, &mut n, rec);
+        at += 2 + rec.len();
     }
-    let mut f = [0u8; SEND_BUF];
-    f[..n].copy_from_slice(&out[..n]);
-    reply_raw(anchor, &f[..n]);
+    if !fits {
+        reply_error_str(anchor, b"ERR result exceeds one batch");
+        return;
+    }
+    reply_raw(anchor, &out[..n]);
 }
 
 /// Persist the folded downsample buckets into the rollup keyspace as a single
@@ -2641,7 +2623,7 @@ fn do_list_write(anchor: &mut AnchorState) {
         let t = anchor.list_tail;
         (t, anchor.list_head, t + 1)
     };
-    let mut ekbody = [0u8; 12];
+    let mut ekbody = [0u8; KEY_MAX];
     let Some(ebn) = models::encode_list_entry_key(&mut ekbody, anchor.list_id, index) else {
         reply_error_str(anchor, b"ERR internal");
         return;
@@ -2651,7 +2633,7 @@ fn do_list_write(anchor: &mut AnchorState) {
         reply_error_str(anchor, b"ERR internal");
         return;
     };
-    let mut mkbody = [0u8; 4];
+    let mut mkbody = [0u8; KEY_MAX];
     let Some(mbn) = models::encode_list_meta_key(&mut mkbody, anchor.list_id) else {
         reply_error_str(anchor, b"ERR internal");
         return;
@@ -2664,7 +2646,7 @@ fn do_list_write(anchor: &mut AnchorState) {
     let mut meta_val = [0u8; 16];
     meta_val[0..8].copy_from_slice(&new_head.to_le_bytes());
     meta_val[8..16].copy_from_slice(&new_tail.to_le_bytes());
-    let mut vbuf = [0u8; 512];
+    let mut vbuf = [0u8; MAX_ELEMENT];
     let vlen = anchor.list_val_len as usize;
     vbuf[..vlen].copy_from_slice(&anchor.list_val[..vlen]);
 
@@ -2707,10 +2689,14 @@ fn reply_lrange(anchor: &mut AnchorState) {
     let mut offs = [0u16; 256];
     let mut noff = 0usize;
     let mut at = 0usize;
-    while noff < offs.len() && at + 9 <= anchor.ids_len as usize {
-        offs[noff] = at as u16;
-        let l = anchor.ids[at + 8] as usize;
-        at += 9 + l;
+    if anchor.ids_count as usize > offs.len() {
+        reply_error_str(anchor, b"ERR result exceeds one batch");
+        return;
+    }
+    for _ in 0..anchor.ids_count {
+        // The sort key is the record's first 8 bytes.
+        offs[noff] = (at + 2) as u16;
+        at += 2 + ids_at(&anchor.ids, at).len();
         noff += 1;
     }
     // Insertion sort by the 8-byte big-endian sort key.
@@ -2753,20 +2739,19 @@ fn reply_lrange(anchor: &mut AnchorState) {
     let out_count = e - s + 1;
     let mut out = [0u8; SEND_BUF];
     let mut m = 0usize;
-    let _ = enc_array_header(&mut out, &mut m, out_count);
+    let mut fits = enc_array_header(&mut out, &mut m, out_count);
     let mut rank = s;
     while rank <= e {
         let off = offs[rank as usize] as usize;
-        let l = anchor.ids[off + 8] as usize;
-        let mut vb = [0u8; 128];
-        let take = l.min(vb.len());
-        vb[..take].copy_from_slice(&anchor.ids[off + 9..off + 9 + take]);
-        let _ = enc_bulk(&mut out, &mut m, &vb[..take]);
+        let value = &ids_at(&anchor.ids, off - 2)[8..];
+        fits = fits && enc_bulk(&mut out, &mut m, value);
         rank += 1;
     }
-    let mut f = [0u8; SEND_BUF];
-    f[..m].copy_from_slice(&out[..m]);
-    reply_raw(anchor, &f[..m]);
+    if !fits {
+        reply_error_str(anchor, b"ERR result exceeds one batch");
+        return;
+    }
+    reply_raw(anchor, &out[..m]);
 }
 
 // ── Redis sorted sets ─────────────────────────────────────────────────
@@ -3076,7 +3061,7 @@ fn begin_vector_search(
         reply_error_str(anchor, b"ERR VECTOR index k q...");
         return;
     }
-    let index_id = id32(arg(recv, argv, 1));
+    let index_id = models::object_id(arg(recv, argv, 1));
     let Some(kq) = parse_f32(arg(recv, argv, 2)) else {
         reply_error_str(anchor, b"ERR k must be a number");
         return;
@@ -3116,15 +3101,15 @@ fn begin_vector_search(
     // Scan bounds: the whole index (exact) or the query's one LSH bucket
     // (ANN). The bucket is computed from the query the same way ADD
     // computed each vector's, so a near neighbour is likely in it.
-    let mut prefix = [0u8; 8];
+    let mut prefix = [0u8; 12];
     let (ks, plen) = if approx {
-        prefix[..4].copy_from_slice(&index_id.to_be_bytes());
+        prefix[..8].copy_from_slice(&index_id.to_be_bytes());
         let b = lsh_bucket(&anchor.q[..dims]) as u32;
-        prefix[4..8].copy_from_slice(&b.to_be_bytes());
-        (models::KS_VECTOR_ANN, 8usize)
+        prefix[8..12].copy_from_slice(&b.to_be_bytes());
+        (models::KS_VECTOR_ANN, 12usize)
     } else {
-        prefix[..4].copy_from_slice(&index_id.to_be_bytes());
-        (models::KS_VECTOR_EMBEDDING, 4usize)
+        prefix[..8].copy_from_slice(&index_id.to_be_bytes());
+        (models::KS_VECTOR_EMBEDDING, 8usize)
     };
     let mut start = [0u8; KEY_MAX];
     let Some(sn) = user_key(&mut start, ks, &prefix[..plen]) else {
@@ -3149,11 +3134,84 @@ fn begin_vector_search(
     }
 }
 
+/// Where a `FEED.READ` client stands, as its cursor says: a window
+/// `(from, to]` and how many of its changes have been read. The store walks a
+/// window in key order, so the count is a place in it and the revision last
+/// read is not.
+#[derive(Clone, Copy)]
+struct FeedCursor {
+    from: u64,
+    /// 0: not opened yet, and up to now when it is.
+    to: u64,
+    read: u64,
+    /// The timestamp closed when the window was opened.
+    closed: u64,
+}
+
+impl FeedCursor {
+    /// `[from:u64][to:u64][read:u64][closed:u64][check:u64]`, LE.
+    const LEN: usize = 40;
+
+    const fn opening(from: u64, to: u64) -> Self {
+        Self {
+            from,
+            to,
+            read: 0,
+            closed: 0,
+        }
+    }
+
+    /// What binds the fields to each other and to the feed's prefix.
+    fn check(fields: &[u8], prefix: &[u8]) -> u64 {
+        fnv1a64(fields) ^ fnv1a64(prefix).rotate_left(32)
+    }
+
+    fn to_hex(self, prefix: &[u8], out: &mut [u8; Self::LEN * 2]) -> Option<usize> {
+        let mut b = [0u8; Self::LEN];
+        for (f, v) in b
+            .chunks_exact_mut(8)
+            .zip([self.from, self.to, self.read, self.closed])
+        {
+            f.copy_from_slice(&v.to_le_bytes());
+        }
+        let check = Self::check(b.get(..Self::LEN - 8)?, prefix);
+        b.get_mut(Self::LEN - 8..)?
+            .copy_from_slice(&check.to_le_bytes());
+        hex_core::hex_encode(&b, out)
+    }
+
+    fn from_hex(hex: &[u8], prefix: &[u8]) -> Option<Self> {
+        let mut b = [0u8; Self::LEN];
+        if hex_core::hex_decode(hex, &mut b)? != Self::LEN {
+            return None;
+        }
+        let word = |i: usize| {
+            b.get(i * 8..i * 8 + 8)
+                .and_then(|w| w.try_into().ok())
+                .map(u64::from_le_bytes)
+        };
+        if word(4)? != Self::check(b.get(..Self::LEN - 8)?, prefix) {
+            return None;
+        }
+        Some(Self {
+            from: word(0)?,
+            to: word(1)?,
+            read: word(2)?,
+            closed: word(3)?,
+        })
+    }
+}
+
 /// One `KV_OP_SCAN_VERSIONS` page over the staged span and window.
 fn send_feed_scan(anchor: &mut AnchorState) -> bool {
     let sn = anchor.scan_start_len as usize;
     let en = anchor.scan_end_len as usize;
-    let (from, to, cursor) = (anchor.feed_from, anchor.feed_to, anchor.cursor);
+    let FeedCursor {
+        from,
+        to,
+        read: cursor,
+        ..
+    } = anchor.feed_at;
     // [start][end][from:u64][to:u64][cursor:u64][limit:u16]
     let need = 2 + sn + 2 + en + 8 + 8 + 8 + 2;
     if BODY_AT + need > anchor.env.len() {
@@ -3362,19 +3420,10 @@ fn on_kv_response(anchor: &mut AnchorState, result: u8, body: &[u8]) {
                     let mut tsb = [0u8; 24];
                     let tn = fmt_u64(ts, &mut tsb);
                     let value = &body[voff + 4..vend];
-                    let w = anchor.ids_len as usize;
-                    if tn > 127 || value.len() > 127 || w + 2 + tn + value.len() > anchor.ids.len()
-                    {
+                    if !(ids_push(anchor, &tsb[..tn]) && ids_push(anchor, value)) {
                         reply_error_str(anchor, b"ERR result exceeds one batch");
                         return;
                     }
-                    anchor.ids[w] = tn as u8;
-                    anchor.ids[w + 1..w + 1 + tn].copy_from_slice(&tsb[..tn]);
-                    let w2 = w + 1 + tn;
-                    anchor.ids[w2] = value.len() as u8;
-                    anchor.ids[w2 + 1..w2 + 1 + value.len()].copy_from_slice(value);
-                    anchor.ids_len = (w2 + 1 + value.len()) as u16;
-                    anchor.ids_count += 2; // ts record + value record
                     at = vend;
                     continue;
                 }
@@ -3388,92 +3437,61 @@ fn on_kv_response(anchor: &mut AnchorState, result: u8, body: &[u8]) {
                     let mut tsb = [0u8; 24];
                     let tn = fmt_u64(bucket, &mut tsb);
                     let value = &body[voff + 4..vend];
-                    let w = anchor.ids_len as usize;
-                    if tn > 127 || value.len() > 127 || w + 2 + tn + value.len() > anchor.ids.len()
-                    {
+                    if !(ids_push(anchor, &tsb[..tn]) && ids_push(anchor, value)) {
                         reply_error_str(anchor, b"ERR result exceeds one batch");
                         return;
                     }
-                    anchor.ids[w] = tn as u8;
-                    anchor.ids[w + 1..w + 1 + tn].copy_from_slice(&tsb[..tn]);
-                    let w2 = w + 1 + tn;
-                    anchor.ids[w2] = value.len() as u8;
-                    anchor.ids[w2 + 1..w2 + 1 + value.len()].copy_from_slice(value);
-                    anchor.ids_len = (w2 + 1 + value.len()) as u16;
-                    anchor.ids_count += 2;
                     at = vend;
                     continue;
                 }
                 if anchor.id_mode == ID_HASH_PAIR {
-                    // Field (the key tail after the 4-byte hash id) then value.
-                    let field = if kbody.len() > 4 {
-                        &kbody[4..]
-                    } else {
-                        &kbody[0..0]
-                    };
+                    // Field (the key tail after the 8-byte hash id) then value.
+                    let field = kbody.get(8..).unwrap_or_default();
                     let value = &body[voff + 4..vend];
-                    let w = anchor.ids_len as usize;
-                    if field.len() > 127
-                        || value.len() > 127
-                        || w + 2 + field.len() + value.len() > anchor.ids.len()
-                    {
+                    if !(ids_push(anchor, field) && ids_push(anchor, value)) {
                         reply_error_str(anchor, b"ERR result exceeds one batch");
                         return;
                     }
-                    anchor.ids[w] = field.len() as u8;
-                    anchor.ids[w + 1..w + 1 + field.len()].copy_from_slice(field);
-                    let w2 = w + 1 + field.len();
-                    anchor.ids[w2] = value.len() as u8;
-                    anchor.ids[w2 + 1..w2 + 1 + value.len()].copy_from_slice(value);
-                    anchor.ids_len = (w2 + 1 + value.len()) as u16;
-                    anchor.ids_count += 2; // field record + value record
                     at = vend;
                     continue;
                 }
                 if anchor.id_mode == ID_HASH_GET || anchor.id_mode == ID_ZSCORE {
                     let value = &body[voff + 4..vend];
-                    let w = anchor.ids_len as usize;
-                    if value.len() > 127 || w + 1 + value.len() > anchor.ids.len() {
+                    if !ids_push(anchor, value) {
                         reply_error_str(anchor, b"ERR result exceeds one batch");
                         return;
                     }
-                    anchor.ids[w] = value.len() as u8;
-                    anchor.ids[w + 1..w + 1 + value.len()].copy_from_slice(value);
-                    anchor.ids_len = (w + 1 + value.len()) as u16;
-                    anchor.ids_count += 1;
                     at = vend;
                     continue;
                 }
-                // LRANGE/ZRANGE: store `[sortkey:8][len][payload]` so the reply
+                // LRANGE/ZRANGE: store `[sortkey:8][payload]` so the reply
                 // can order by index/score in the anchor — the memory store's
                 // range scan is slot-ordered, not key-ordered, so sorting here
                 // (as the relational executor does for ORDER BY) makes the
                 // order correct on every store.
                 if anchor.id_mode == ID_LIST_VALUE || anchor.id_mode == ID_ZMEMBER {
                     // The 8-byte order-preserving sort key is the index/score
-                    // component that follows the 4-byte id in the user key.
-                    let (sortkey, payload): (&[u8], &[u8]) = if anchor.id_mode == ID_LIST_VALUE {
-                        (&kbody[4..12], &body[voff + 4..vend])
-                    } else {
-                        (
-                            &kbody[4..12],
-                            if kbody.len() > 12 {
-                                &kbody[12..]
-                            } else {
-                                &kbody[0..0]
-                            },
-                        )
+                    // component that follows the 8-byte id in the user key.
+                    let (Some(sortkey), Some(member)) = (kbody.get(8..16), kbody.get(16..)) else {
+                        reply_error_str(anchor, b"ERR key corrupt");
+                        return;
                     };
-                    let w = anchor.ids_len as usize;
-                    if payload.len() > 127 || w + 9 + payload.len() > anchor.ids.len() {
+                    let payload = if anchor.id_mode == ID_LIST_VALUE {
+                        &body[voff + 4..vend]
+                    } else {
+                        member
+                    };
+                    let mut rec = [0u8; 8 + MAX_ELEMENT];
+                    let Some(room) = rec.get_mut(8..8 + payload.len()) else {
+                        reply_error_str(anchor, b"ERR value corrupt");
+                        return;
+                    };
+                    room.copy_from_slice(payload);
+                    rec[..8].copy_from_slice(sortkey);
+                    if !ids_push(anchor, &rec[..8 + payload.len()]) {
                         reply_error_str(anchor, b"ERR result exceeds one batch");
                         return;
                     }
-                    anchor.ids[w..w + 8].copy_from_slice(sortkey);
-                    anchor.ids[w + 8] = payload.len() as u8;
-                    anchor.ids[w + 9..w + 9 + payload.len()].copy_from_slice(payload);
-                    anchor.ids_len = (w + 9 + payload.len()) as u16;
-                    anchor.ids_count += 1;
                     at = vend;
                     continue;
                 }
@@ -3532,15 +3550,10 @@ fn on_kv_response(anchor: &mut AnchorState, result: u8, body: &[u8]) {
                     reply_error_str(anchor, b"ERR key corrupt");
                     return;
                 };
-                let w = anchor.ids_len as usize;
-                if ilen > 127 || w + 1 + ilen > anchor.ids.len() {
+                if !ids_push(anchor, &ibuf[..ilen]) {
                     reply_error_str(anchor, b"ERR result exceeds one batch");
                     return;
                 }
-                anchor.ids[w] = ilen as u8;
-                anchor.ids[w + 1..w + 1 + ilen].copy_from_slice(&ibuf[..ilen]);
-                anchor.ids_len = (w + 1 + ilen) as u16;
-                anchor.ids_count += 1;
                 at = vend;
             }
             if anchor.cursor != 0 {
@@ -3620,9 +3633,10 @@ fn on_kv_response(anchor: &mut AnchorState, result: u8, body: &[u8]) {
                 }
                 // ZSCORE: one member's integer score as a bulk string, or nil.
                 if anchor.id_mode == ID_ZSCORE {
-                    if anchor.ids_count >= 1 && anchor.ids[0] as usize >= 8 {
-                        let score =
-                            i64::from_le_bytes(anchor.ids[1..9].try_into().unwrap_or([0; 8]));
+                    if anchor.ids_count >= 1 {
+                        let score = ids_at(&anchor.ids, 0)
+                            .first_chunk::<8>()
+                            .map_or(0, |b| i64::from_le_bytes(*b));
                         let mut sb = [0u8; 24];
                         let sn = fmt_i64(score, &mut sb);
                         let mut out = [0u8; 40];
@@ -3644,16 +3658,10 @@ fn on_kv_response(anchor: &mut AnchorState, result: u8, body: &[u8]) {
                 // HGET: one field's value as a single bulk, or nil if absent.
                 if anchor.id_mode == ID_HASH_GET {
                     if anchor.ids_count >= 1 {
-                        let l = anchor.ids[0] as usize;
-                        let mut vb = [0u8; 128];
-                        let take = l.min(vb.len());
-                        vb[..take].copy_from_slice(&anchor.ids[1..1 + take]);
-                        let mut out = [0u8; 160];
+                        let mut out = [0u8; MAX_ELEMENT + 32];
                         let mut n = 0usize;
-                        let _ = enc_bulk(&mut out, &mut n, &vb[..take]);
-                        let mut f = [0u8; 160];
-                        f[..n].copy_from_slice(&out[..n]);
-                        reply_raw(anchor, &f[..n]);
+                        let _ = enc_bulk(&mut out, &mut n, ids_at(&anchor.ids, 0));
+                        reply_raw(anchor, &out[..n]);
                     } else {
                         let mut out = [0u8; 16];
                         let mut n = 0usize;
@@ -3688,37 +3696,57 @@ fn on_kv_response(anchor: &mut AnchorState, result: u8, body: &[u8]) {
                 );
                 return;
             }
+            if result == types::KV_RESULT_MANIFEST {
+                reply_error_str(
+                    anchor,
+                    b"ERR the window holds a value too large for this feed",
+                );
+                return;
+            }
             if result != types::KV_RESULT_VERSIONS || body.len() < 10 {
                 reply_error_str(anchor, b"ERR store unavailable");
                 return;
+            }
+            let mut feed = anchor.feed_at;
+            let stands = anchor.last_revision;
+            if anchor.feed_resumed && stands < feed.from.max(feed.to) {
+                // A replica that has yet to apply what the cursor covers,
+                // or another store. What it reads here is not the window.
+                reply_error_str(
+                    anchor,
+                    b"ERR cursor is ahead of the store: retry, or resubscribe if it is another's",
+                );
+                return;
+            }
+            if feed.read == 0 {
+                // The window opens here, and its later pages read the same
+                // one whatever is written meanwhile.
+                feed.to = stands.max(feed.from);
+                feed.closed = anchor.last_frontier;
             }
             // One KV page per client call: render as many
             // entries as the reply budget holds, DIRECTLY from the page
             // — no staging buffer, so no window-size wedge and no value
             // truncation. Entries past the budget are simply re-scanned
-            // on the next call: the issued cursor names the last
-            // rendered revision, and revision resume is exact.
+            // on the next call: the issued cursor counts the rendered
+            // ones alone.
+            let next = u64::from_le_bytes(body[0..8].try_into().unwrap_or([0; 8]));
             let count = u16::from_le_bytes([body[8], body[9]]) as usize;
 
-            // Pass 1: how many entries fit the reply budget, and what
-            // the cursor position after the last one is.
+            // Pass 1: how many entries fit the reply budget.
             // Per-entry RESP cost: *5 header (4) + rev bulk (<=34) +
             // ts bulk (<=34) + kind bulk (<=12) + key bulk (klen+40) +
             // value bulk (vlen+40) — over-estimated slack, never
-            // under. Fixed reply overhead: outer *3 + cursor hex bulk
-            // (~110) + frontier bulk (~34).
+            // under. Fixed reply overhead: outer *4 + cursor hex bulk
+            // (87) + frontier bulk (~34) + entries header + whole bulk (7).
             const REPLY_OVERHEAD: usize = 160;
             let mut fit = 0usize;
             let mut budget = SEND_BUF - REPLY_OVERHEAD;
-            let mut last_rev = anchor.feed_from;
-            let mut last_ts = anchor.feed_resume_ts;
             let mut at = 10usize;
             for _ in 0..count {
                 if at + 23 > body.len() {
                     break;
                 }
-                let rev = u64::from_le_bytes(body[at..at + 8].try_into().unwrap_or([0; 8]));
-                let ts = u64::from_le_bytes(body[at + 8..at + 16].try_into().unwrap_or([0; 8]));
                 let klen = u16::from_le_bytes([body[at + 17], body[at + 18]]) as usize;
                 let voff = at + 19 + klen;
                 if voff + 4 > body.len() {
@@ -3735,33 +3763,30 @@ fn on_kv_response(anchor: &mut AnchorState, result: u8, body: &[u8]) {
                 }
                 budget -= cost;
                 fit += 1;
-                last_rev = rev;
-                last_ts = ts;
                 at = voff + 4 + vlen;
             }
 
-            // The resume token: a FeedCursor at the last rendered
-            // position. Range identity is the single implicit range of
-            // this composition until multi-range feeds exist (the
-            // feed-cursor rules refuse split/merge of a fed range).
-            let mut range_id = [0u8; 16];
-            range_id[15] = 1;
-            let cur = db_ops::FeedCursor {
-                database_id: 0,
-                partition_map_id: 0,
-                range_id,
-                range_generation: 1,
-                revision: last_rev,
-                timestamp: last_ts,
-                format_version: db_ops::FEED_EVENT_FORMAT_VERSION,
-            };
-            let mut cw = [0u8; db_ops::FeedCursor::WIRE_LEN];
-            let Some(cwn) = cur.encode(&mut cw) else {
-                reply_error_str(anchor, b"ERR internal");
+            if fit == 0 && count > 0 {
+                // Answered empty, it would read as nothing being there.
+                reply_error_str(anchor, b"ERR a change does not fit a reply");
                 return;
+            }
+
+            let whole = fit == count && next == 0;
+            let resume = if whole {
+                FeedCursor::opening(feed.to, 0)
+            } else if fit == count {
+                FeedCursor { read: next, ..feed }
+            } else {
+                FeedCursor {
+                    read: feed.read + fit as u64,
+                    ..feed
+                }
             };
-            let mut chex = [0u8; db_ops::FeedCursor::WIRE_LEN * 2];
-            let Some(chn) = hex_core::hex_encode(&cw[..cwn], &mut chex) else {
+            // The scan starts at the prefix the client gave.
+            let mut chex = [0u8; FeedCursor::LEN * 2];
+            let prefix = &anchor.scan_start[..anchor.scan_start_len as usize];
+            let Some(chn) = resume.to_hex(prefix, &mut chex) else {
                 reply_error_str(anchor, b"ERR internal");
                 return;
             };
@@ -3769,10 +3794,10 @@ fn on_kv_response(anchor: &mut AnchorState, result: u8, body: &[u8]) {
             // Pass 2: render.
             let mut out = [0u8; SEND_BUF];
             let mut n = 0usize;
-            let _ = enc_array_header(&mut out, &mut n, 3);
+            let _ = enc_array_header(&mut out, &mut n, 4);
             let _ = enc_bulk(&mut out, &mut n, &chex[..chn]);
             let mut fb = [0u8; 24];
-            let fbn = fmt_u64(anchor.last_frontier, &mut fb);
+            let fbn = fmt_u64(feed.closed, &mut fb);
             let _ = enc_bulk(&mut out, &mut n, &fb[..fbn]);
             let _ = enc_array_header(&mut out, &mut n, fit as i64);
             let mut at = 10usize;
@@ -3805,6 +3830,7 @@ fn on_kv_response(anchor: &mut AnchorState, result: u8, body: &[u8]) {
                 let _ = enc_bulk(&mut out, &mut n, &body[voff + 4..voff + 4 + vlen]);
                 at = voff + 4 + vlen;
             }
+            let _ = enc_bulk(&mut out, &mut n, if whole { b"1" } else { b"0" });
             let mut f = [0u8; SEND_BUF];
             f[..n].copy_from_slice(&out[..n]);
             reply_raw(anchor, &f[..n]);
@@ -4390,8 +4416,7 @@ fn entity_in_feed(anchor: &AnchorState, entity: &[u8]) -> bool {
 /// Send the exact embedding scan (whole index) for VECTOR.SIMWHERE, after
 /// the tag set is collected. `del_index` carries the index id.
 fn send_exact_embedding_scan(anchor: &mut AnchorState) -> bool {
-    let mut prefix = [0u8; 4];
-    prefix.copy_from_slice(&anchor.del_index.to_be_bytes());
+    let prefix = anchor.del_index.to_be_bytes();
     let mut start = [0u8; KEY_MAX];
     let Some(sn) = user_key(&mut start, models::KS_VECTOR_EMBEDDING, &prefix) else {
         return false;
@@ -4560,12 +4585,8 @@ unsafe fn dispatch_net(anchor: &mut AnchorState, msg_type: u8, payload: &[u8]) {
             if payload.len() >= CONN_ID_LEN {
                 let new_id = conn_id(payload);
                 if anchor.alloc_slot(new_id).is_none() {
-                    let _ = net_send(
-                        anchor,
-                        NET_CMD_CLOSE,
-                        new_id,
-                        &[abi::contracts::net::net_proto::CLOSE_ORDERLY],
-                    );
+                    let net_out = anchor.net_out;
+                    anchor.owed_close.close(&*anchor.syscalls, net_out, new_id);
                 }
             }
         }
@@ -4576,7 +4597,9 @@ unsafe fn dispatch_net(anchor: &mut AnchorState, msg_type: u8, payload: &[u8]) {
                 if let Some(idx) = anchor.find_slot(conn_id) {
                     let slot = &mut anchor.slots[idx];
                     let room = RECV_BUF - slot.recv_len;
-                    if data.len() > room {
+                    if slot.state == S_CLOSING {
+                        // Nothing more is run on it.
+                    } else if data.len() > room {
                         slot.state = S_CLOSING;
                     } else {
                         let at = slot.recv_len;
@@ -4591,7 +4614,13 @@ unsafe fn dispatch_net(anchor: &mut AnchorState, msg_type: u8, payload: &[u8]) {
             if payload.len() >= CONN_ID_LEN {
                 let conn_id = conn_id(payload);
                 if let Some(idx) = anchor.find_slot(conn_id) {
+                    if msg_type == NET_MSG_CLOSED && conn_close::peer_finished(payload) {
+                        anchor.slots[idx].peer_done = true;
+                        return;
+                    }
                     anchor.free_slot(idx);
+                    let net_out = anchor.net_out;
+                    anchor.owed_close.close(&*anchor.syscalls, net_out, conn_id);
                 }
             }
         }
@@ -4636,7 +4665,6 @@ pub extern "C" fn module_new(
         let sys = &*sys_ptr;
         anchor.kv_in = dev_channel_port(sys, 0, 1);
         anchor.kv_out = dev_channel_port(sys, 1, 1);
-        anchor.metrics_out = dev_channel_port(sys, 1, 2);
     }
     0
 }
@@ -4660,6 +4688,11 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
     unsafe {
         let sys = &*sys_ptr;
         for _ in 0..8 {
+            // Nothing more is read while a close is owed: the channel that
+            // has no room for it would have none for the next.
+            if !anchor.owed_close.settled(sys, anchor.net_out) {
+                break;
+            }
             let mut env = [0u8; ENVELOPE_HDR + SCRATCH_BUF];
             let Some((msg, len)) =
                 read_envelope(&mut anchor.net_inbox, sys, anchor.net_in, &mut env)
@@ -4676,6 +4709,8 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
                 let result = payload[9];
                 let blen = u16::from_le_bytes([payload[18], payload[19]]) as usize;
                 if corr == anchor.kv_corr && payload.len() >= 20 + blen {
+                    anchor.last_revision =
+                        u64::from_le_bytes(payload[10..18].try_into().unwrap_or([0; 8]));
                     // Fence tail (wire::FenceTail) trails the body; its
                     // commit_frontier is the feed surface's resolved
                     // frontier.
@@ -4694,25 +4729,27 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
     }
 
     for idx in 0..MAX_CONNS {
-        if anchor.slots[idx].conn_id == SLOT_FREE {
-            continue;
-        }
-        if anchor.slots[idx].state == S_CLOSING {
-            let conn = anchor.slots[idx].conn_id;
-            let _ = unsafe {
-                net_send(
-                    anchor,
-                    NET_CMD_CLOSE,
-                    conn,
-                    &[abi::contracts::net::net_proto::CLOSE_ORDERLY],
-                )
-            };
-            anchor.free_slot(idx);
+        let conn = anchor.slots[idx].conn_id;
+        if conn == SLOT_FREE {
             continue;
         }
         flush_slot(anchor, idx);
         if anchor.slots[idx].state == S_READY && anchor.slots[idx].recv_len > 0 {
             drain_slot(anchor, idx);
+        }
+        // A slot that is over closes once its replies are out, and is kept
+        // until the close is written. A peer that has finished sending is
+        // over when nothing it asked for is unanswered; a command it left
+        // incomplete never completes.
+        let idle = anchor.d_phase == D_IDLE;
+        let s = &anchor.slots[idx];
+        let over =
+            s.state == S_CLOSING || (s.peer_done && s.state != S_BUSY && (idle || s.recv_len == 0));
+        if over
+            && s.send_len == 0
+            && unsafe { conn_close::send_close(&*sys_ptr, anchor.net_out, conn) }
+        {
+            anchor.free_slot(idx);
         }
     }
 
@@ -4721,7 +4758,6 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
         unsafe {
             telemetry::emit_counters(
                 &*sys_ptr,
-                anchor.metrics_out,
                 &[anchor.m_sessions, anchor.m_commands, anchor.m_errors],
             );
         }

@@ -24,7 +24,8 @@
 //! - **`tick`** — the committed clock from `ttl_scheduler`.
 //! - **`in_epoch_events`** — the substrate placement epoch, held, never
 //!   stamped into a session.
-//! - **`revoke`** — lease-attached-key revokes to `kv_state_worker`.
+//! - **`revoke`** — `MSG_LEASE_REVOKE` for each lease whose TTL passed:
+//!   the etcd anchor deletes its keys.
 
 #![no_std]
 #![allow(
@@ -150,7 +151,6 @@ struct LeaseManagerState {
     ctrl_out: i32,
     responses_out: i32,
     revoke_out: i32,
-    metrics_out: i32,
 
     worker_ordinal: u8,
 
@@ -192,7 +192,6 @@ impl LeaseManagerState {
         self.ctrl_out = -1;
         self.responses_out = -1;
         self.revoke_out = -1;
-        self.metrics_out = -1;
         self.worker_ordinal = 0;
         self.now_ms = 0;
         self.m_grants = 0;
@@ -268,7 +267,7 @@ fn handle_session_frame(mgr: &mut LeaseManagerState, msg_type: u8, payload: &[u8
     let action = mgr.sw.handle_frame(msg_type, payload, &mut sink);
     match action {
         WorkerAction::None | WorkerAction::Attached(_) => {}
-        WorkerAction::Detached(idx, _) | WorkerAction::ImportDiscarded(idx) => {
+        WorkerAction::Detached(idx, _, _) | WorkerAction::ImportDiscarded(idx, _) => {
             drop_lease(mgr, idx);
         }
         WorkerAction::Drain(idx) => {
@@ -436,6 +435,8 @@ fn keepalive(mgr: &mut LeaseManagerState, sid: &SessionId, epoch: u32, lease_id:
     emit_state(mgr, sid, epoch, id, LEASE_STATE_OK, ttl, granted, deadline);
 }
 
+/// Forget a lease its anchor ended. The anchor deletes the lease's keys;
+/// `MSG_LEASE_REVOKE` is for what it cannot know, a TTL that passed.
 fn revoke(mgr: &mut LeaseManagerState, sid: &SessionId, epoch: u32, lease_id: u64) {
     let id = if lease_id != 0 {
         lease_id
@@ -446,7 +447,6 @@ fn revoke(mgr: &mut LeaseManagerState, sid: &SessionId, epoch: u32, lease_id: u6
         mgr.leases[slot] = LeaseRecord::free();
         let _ = mgr.expiry.remove(EXPIRY_KIND_LEASE, id);
         mgr.m_revokes += 1;
-        let _ = emit_revoke(mgr, id);
     }
     emit_state(mgr, sid, epoch, id, LEASE_STATE_GONE, 0, 0, 0);
 }
@@ -617,7 +617,6 @@ pub extern "C" fn module_new(
         mgr.epoch_events_in = dev_channel_port(sys, 0, 2);
         mgr.responses_out = dev_channel_port(sys, 1, 1);
         mgr.revoke_out = dev_channel_port(sys, 1, 2);
-        mgr.metrics_out = dev_channel_port(sys, 1, 3);
     }
     0
 }
@@ -672,7 +671,6 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
         if mgr.step_ctr.is_multiple_of(5000) && !mgr.syscalls.is_null() {
             telemetry::emit_counters(
                 &*mgr.syscalls,
-                mgr.metrics_out,
                 &[mgr.m_grants, mgr.m_revokes, mgr.m_expiries],
             );
         }

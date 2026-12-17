@@ -26,11 +26,11 @@ the catalogue across key/partition groups.
 
 A route or endpoint record is the publisher's WHR1 envelope:
 
-```text
-magic "WHR1" | kind u16 LE | flags u16 LE | record_len u32 LE
-| record_generation u64 LE | operation_id [16] | payload [record_len]
-| content_digest [32]
-```
+<p align="center">
+  <img src="../diagrams/catalogue-record.svg"
+       alt="The WHR1 envelope, little-endian: magic, kind u16 at byte 4, flags u16 at 6, record_len u32 at 8, record_generation u64 at 12, operation_id of 16 bytes at 20, the payload at 36, and content_digest, the SHA-256 of everything before it."
+       width="920">
+</p>
 
 Lattice accepts one when, and only when: it is at most 4,096 bytes
 (`RECORD_MAX`, the envelope ceiling — a record is never chunked); it is
@@ -63,14 +63,13 @@ is sent.
 
 The records Lattice writes itself are small fixed forms of their own:
 
-```text
-LCM1 manifest : "LCM1" | count u32 LE | digest [32]                     a route's endpoint-set manifest
-LCS1 sealed   : "LCS1" | routes u32 LE | endpoints u32 LE | records u32 LE | digest [32]
-                                                                         the route-generation manifest
-active        : generation u64 LE | sealed_digest [32] | revision u64 LE
-LCG1 marker   : "LCG1" | started_ms u64 LE | publisher [16]        a staging marker
-LSH1 head     : "LSH1" | seq u64 LE | flags u32 LE | chain [32]     a status stream's head (flag bit 0: closed)
-```
+<p align="center">
+  <img src="../diagrams/catalogue-records.svg"
+       alt="Five fixed records: the endpoint-set manifest LCM1 with a count and digest; the sealed generation manifest LCS1 with route, endpoint and record counts and a digest; the active pointer with a generation, the sealed digest and a revision; the staging marker LCG1 with a start time and publisher; and the status stream head LSH1 with a sequence, flags and chain."
+       width="920">
+</p>
+
+Bit 0 of a status head's `flags` says the stream is closed.
 
 ## Key layout
 
@@ -80,18 +79,21 @@ truncated to fit and a key parses without delimiters; the longest key is
 key, and a whole service's catalogue sits under one 37-byte prefix a
 single watch covers.
 
-```text
-rc/<tenant 16>/<service 16>/gen/<generation u64 BE>/pol/<kind u16 BE><id 16>  72 B  a policy of the generation
-rc/<tenant 16>/<service 16>/gen/<generation u64 BE>/r/<r u8>/ep/<endpoint 16>  73 B  route r's endpoint record (WHR1)
-rc/<tenant 16>/<service 16>/gen/<generation u64 BE>/r/<r u8>/manifest  62 B  route r's endpoint-set manifest (LCM1)
-rc/<tenant 16>/<service 16>/gen/<generation u64 BE>/r/<r u8>/route     59 B  route r's route record (WHR1)
-rc/<tenant 16>/<service 16>/gen/<generation u64 BE>/sealed             56 B  route-generation manifest (LCS1)
-rc/<tenant 16>/<service 16>/staging/<generation u64 BE>                53 B  staging marker (LCG1)
-rc/<tenant 16>/<service 16>/active                                     43 B  the active-generation pointer
-rc/<tenant 16>/<service 16>/decl/<kind u16 BE><id 16>                  60 B  a declaration
-rc/<tenant 16>/<service 16>/op/<operation 16>/<seq u64 BE>             65 B  an operation's status
-rc/<tenant 16>/<service 16>/op/<operation 16>/head                     61 B  its stream's head (LSH1)
-```
+Every key begins `rc/<tenant 16>/<service 16>/`; `<g>` is the generation
+and `<r>` the route's index:
+
+| After the prefix | Key bytes | Holds |
+|---|---:|---|
+| `gen/<g u64 BE>/pol/<kind u16 BE><id 16>` | 72 | a policy of the generation |
+| `gen/<g u64 BE>/r/<r u8>/ep/<endpoint 16>` | 73 | route r's endpoint record (WHR1) |
+| `gen/<g u64 BE>/r/<r u8>/manifest` | 62 | route r's endpoint-set manifest (LCM1) |
+| `gen/<g u64 BE>/r/<r u8>/route` | 59 | route r's route record (WHR1) |
+| `gen/<g u64 BE>/sealed` | 56 | route-generation manifest (LCS1) |
+| `staging/<g u64 BE>` | 53 | staging marker (LCG1) |
+| `active` | 43 | the active-generation pointer |
+| `decl/<kind u16 BE><id 16>` | 60 | a declaration |
+| `op/<operation 16>/<seq u64 BE>` | 65 | an operation's status |
+| `op/<operation 16>/head` | 61 | its stream's head (LSH1) |
 
 A generation carries up to 16 routes (`ROUTES_MAX`: a service's ports by
 listener family), each in a directory of its own named by its index
@@ -136,6 +138,12 @@ head's chain is the same chain over the statuses it publishes. A record's own
 chain is as strong as a chain over the field would be.
 
 ## Publication
+
+<p align="center">
+  <img src="../diagrams/catalogue-publication.svg"
+       alt="Publishing a generation: create its staging marker, write its endpoints and policies, write its routes, read everything back to count, digest and seal it, then move the active pointer by compare-and-swap. Nothing is visible before the swap, and garbage collection reclaims what never got there."
+       width="920">
+</p>
 
 A `Publisher` drives one generation through the store in this order,
 every step a KV operation it hands to its I/O one at a time:

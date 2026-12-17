@@ -12,9 +12,10 @@ ASCII/text mode. Sources:
 ## Command set (TCP)
 
 This is the complete set with a handler; anything else — including
-`cas`, `touch`, `gat`, `gats`, `noop`, `verbosity` — answers
-`ERROR`. The `noreply` suffix is not supported: every command
-answers.
+`touch`, `gat`, `gats`, `noop`, `verbosity` — answers `ERROR`, and
+`cas` answers `SERVER_ERROR not yet supported` (its data block is
+passed over). A storage command, `delete`, `incr`, `decr` or
+`flush_all` ending in `noreply` is run and not answered.
 
 | Group | Commands | Replies |
 |---|---|---|
@@ -26,28 +27,35 @@ answers.
 
 ## Semantics and differences from stock memcached
 
-- **Expiry** is the `exptime` field on storage commands,
-  interpreted as **relative seconds only** (0 = never). The stock
-  30-day threshold, beyond which stock memcached reads the value as
-  an absolute Unix timestamp, is not implemented: a large value is
-  simply a long relative expiry. Expiry is applied on `set`, `add`,
-  and `replace`; `append`/`prepend` leave the existing deadline
-  untouched.
+- **Expiry** is the `exptime` field on storage commands, read as
+  stock memcached reads it: 0 is never, up to 30 days counts from now,
+  a larger value is a Unix timestamp, and a negative one or a time
+  already past has expired. Expiry is applied on `set`, `add`, and
+  `replace`; `append`/`prepend` leave the existing deadline untouched.
 - **Flags** are parsed but not stored: `get` always renders the
   flags field as `0`. Clients that encode a serialisation format in
   flags (most language bindings do, for non-string values) will
   misdecode; store plain bytes.
 - **CAS**: `gets` returns a real token — the key's `mod_revision`,
   a monotone unsigned 64-bit value — but no `cas` write consumes
-  it. The token is informational only; `cas` answers `ERROR`.
-- **Arithmetic** is signed 64-bit, Redis-style: a missing key is
-  treated as 0 and created, `decr` can go negative, and overflow or
-  a non-numeric value answers
-  `CLIENT_ERROR cannot increment or decrement non-numeric value`.
-  Stock memcached instead answers `NOT_FOUND` for a missing key,
-  wraps unsigned, and floors `decr` at 0.
+  it. The token is informational only.
+- **Arithmetic** is memcached's: unsigned 64-bit, `incr` wraps, `decr`
+  stops at 0, and a missing key answers `NOT_FOUND` and is not
+  created. A value that is not such a number (a negative one the Redis
+  surface wrote, say) answers
+  `CLIENT_ERROR cannot increment or decrement non-numeric value`. A
+  `decr` that loses a digit stores the shorter number, without stock
+  memcached's trailing space.
+- **`append`/`prepend`** answer `NOT_STORED` for a missing key and do
+  not create it. A value stored as chunks (over 1969 bytes) is not
+  extended: `SERVER_ERROR object too large for cache`.
 - **`flush_all`** flushes the node's whole keyspace, including keys
-  written through the other protocol anchors in the same graph.
+  written through the other protocol anchors in the same graph. A
+  delay other than 0 answers `SERVER_ERROR delayed flush not
+  supported`.
+- **Pipelining**: replies leave in the order the commands were sent.
+  A connection has 64 commands in flight, one per key of a `get`; the
+  commands behind wait to run until replies leave.
 - **No LRU eviction**: keys are removed only by `delete` or expiry,
   so `stats` carries no eviction fields.
 
@@ -94,16 +102,22 @@ cache` — write it over TCP; it reads back over UDP.
 
 ## Errors
 
-The ASCII surface has no dedicated routing-epoch or linearizability
-strings; those conditions surface as generic responses:
+A command that was not served says so as `SERVER_ERROR`, never as a
+miss, `NOT_STORED` or `NOT_FOUND`, which would say something about the
+key. One that fails ends a multi-key `get` without its `END`.
 
 | Condition | Reply |
 |---|---|
-| Routing epoch mismatch, no authority, store refused | the command's failure reply: `NOT_STORED` (storage commands), a miss (`get`), `NOT_FOUND` (`delete`, `incr`, `decr`) |
-| The anchor cannot hand the request to the router, or `MAX_INFLIGHT` requests are open | `SERVER_ERROR backpressure` |
-| Command or value over the buffer budget | `SERVER_ERROR command too large` |
-| Flush refused | `SERVER_ERROR flush failed` |
-| Malformed line | `CLIENT_ERROR bad command line` |
+| Routing epoch mismatch, no authority, store refused or timed out | `SERVER_ERROR not served, retry` |
+| A replicated write the group did not take | `SERVER_ERROR no leader: not stored` |
+| A write whose leader failed before confirming it: it may have been stored | `SERVER_ERROR outcome unknown: the leader failed mid-write` |
+| The anchor cannot hand a write to the router (a `get` waits) | `SERVER_ERROR busy, retry` |
+| Replies or large values waiting past their room | `SERVER_ERROR reply backlog full, retry`, `SERVER_ERROR large values backlogged, retry` |
+| A value over 8192 bytes | `SERVER_ERROR object too large for cache` |
+| A line that does not end within the receive buffer (the connection is closed) | `SERVER_ERROR receive buffer full` |
+| Malformed line, or a key over 250 bytes | `CLIENT_ERROR bad command line format`; the connection is closed when a storage command's length does not read |
+| A data block not ending in CRLF | `CLIENT_ERROR bad data chunk` |
+| A delta that is not an unsigned 64-bit number | `CLIENT_ERROR invalid numeric delta argument` |
 | Unknown command | `ERROR` |
 
 ## Configuration

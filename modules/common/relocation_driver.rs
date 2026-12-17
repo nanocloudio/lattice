@@ -1,67 +1,37 @@
-//! Relocation orchestration core — the pure decision logic that moves a
-//! range's replica set to a different node by driving clustor's Raft
-//! membership changes, advancing the `RelocatePhase` machine as clustor
-//! reports each config change committed. `no_std`, no I/O: the
-//! `range_supervisor` module wraps this with the actual channel sends and
-//! committed-entry observation, exactly as the metrics anchor wraps
-//! `tsquery_core`. Host-tested against the clustor membership API.
+//! Moving a range's replica from one node to another: which Raft
+//! membership change comes next.
 //!
-//! ## The mapping
-//!
-//! Lattice's `RelocatePhase` (`range_lifecycle.rs`) is a per-replica move; it
-//! maps one-to-one onto clustor's membership admin ops (`wire.rs` in
-//! clustor's common sources, values pinned below), submitted as `MSG_ADMIN_COMMAND` to
-//! `operations.admin_requests`:
+//! The group's own configuration is the whole state. Clustor publishes it,
+//! committed, at boot and at every change (`MSG_MEMBERSHIP_STATE`), so the
+//! next step is read off it rather than remembered: a supervisor that
+//! starts again, or one that missed a change, goes on from where the group
+//! is.
 //!
 //! ```text
-//!   (start)            → ADD_LEARNER(target)   → [committed] → LearnerAdded
-//!   LearnerAdded       → await catch-up (clustor installs the snapshot and
-//!                        the promotion gate opens)              → SnapshotInstalled
-//!   SnapshotInstalled  → ADD_VOTER(target)     → [joint committed] → JointConsensus
-//!   JointConsensus     → REMOVE_VOTER(source)  → [C_new committed]  → Promoted
-//!   Promoted           → advance placement epoch (lattice-local)   → EpochAdvanced
-//!   EpochAdvanced      → publish new Binding/leaseholder           → DescriptorPublished
-//!   DescriptorPublished→ await retention floors                    → OldStateRemovable (done)
+//!   target unknown                 ADD_LEARNER(target)
+//!   target a learner, behind       wait: clustor ships it the snapshot
+//!   target a learner, caught up    ADD_VOTER(target)     (a joint change)
+//!   a joint change in progress     wait: clustor finishes it
+//!   target and source voters       REMOVE_VOTER(source)  (a joint change)
+//!   target a voter, source not     publish the map that says so
 //! ```
 //!
-//! Completion is *observed*, never pushed: clustor emits no migration event,
-//! only a committed `CONFIG_CHANGE_MAGIC` entry (`MSG_CONFIG_COMMITTED`). And
-//! `ADD_VOTER` is rejected until the learner's log is within `catchup_lag_max`
-//! of the leader tip — so the driver re-issues it (the `AwaitCatchup` action)
-//! rather than assuming success.
+//! Clustor refuses a change it cannot take now (another is in progress, this
+//! node does not lead), and answers one that is already so without doing
+//! it again. A command is therefore sent until the configuration shows its
+//! effect, never counted as done when it is sent.
+//!
+//! No I/O: `range_supervisor` does it.
 
-#[path = "range_lifecycle.rs"]
-pub mod range_lifecycle;
+use crate::clustor_wire::{
+    MembershipState, ADMIN_OP_ADD_LEARNER, ADMIN_OP_ADD_VOTER, ADMIN_OP_REMOVE_VOTER,
+};
+use crate::range_lifecycle::partition_map::{
+    OrderedRangeMap, RangeDescriptor, Replica, ReplicaRole, MAX_REPLICAS,
+};
 
-use range_lifecycle::RelocatePhase;
-
-// ── clustor admin op codes (clustor's common `wire.rs`) ───────────────
-//
-// Membership ops. Bodies carry a single `[replica_id:u8]`; the target Raft
-// partition is named by the admin envelope's `target_partition`, which the
-// wrapping module supplies.
-
-/// `ADMIN_OP_ADD_VOTER` (clustor `wire.rs`). Rejected until the target is
-/// a caught-up learner (the promotion gate).
-pub const ADMIN_OP_ADD_VOTER: u8 = 0x06;
-/// `ADMIN_OP_REMOVE_VOTER` (clustor `wire.rs`).
-pub const ADMIN_OP_REMOVE_VOTER: u8 = 0x07;
-/// `ADMIN_OP_ADD_LEARNER` (clustor `wire.rs`).
-pub const ADMIN_OP_ADD_LEARNER: u8 = 0x0c;
-/// `ADMIN_OP_REMOVE_LEARNER` (clustor `wire.rs`).
-pub const ADMIN_OP_REMOVE_LEARNER: u8 = 0x0d;
-
-/// Admin acceptance/commit statuses (clustor `wire.rs`). The gate returns
-/// `REJECTED` while the learner is behind; `NOT_LEADER` when this node is not
-/// the partition leader — both mean "retry", not "fail".
-pub const ADMIN_STATUS_OK: u8 = 0x00;
-pub const ADMIN_STATUS_DUPLICATE: u8 = 0x01;
-pub const ADMIN_STATUS_UNSUPPORTED: u8 = 0x80;
-pub const ADMIN_STATUS_REJECTED: u8 = 0x81;
-pub const ADMIN_STATUS_NOT_LEADER: u8 = 0x82;
-
-/// The parameters of one relocation: move the range served by `partition`'s
-/// Raft group from replica `source` to replica `target`.
+/// Move the ranges `partition`'s group serves from replica `source` to
+/// replica `target`.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct Relocation {
     pub partition: u16,
@@ -69,222 +39,129 @@ pub struct Relocation {
     pub target: u8,
 }
 
-/// What the driver should do to make progress from the current phase. The
-/// wrapping module turns `IssueAdmin` into a `MSG_ADMIN_COMMAND` and the other
-/// variants into lattice-local map/epoch work.
+/// What moves the relocation on.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
-pub enum DriverAction {
-    /// Submit a clustor membership op for `partition` naming `replica`, then
-    /// wait for its committed `CONFIG_CHANGE`.
-    IssueAdmin { op: u8, partition: u16, replica: u8 },
-    /// The learner is added; wait for clustor to install the snapshot and the
-    /// promotion gate to open. In practice the module re-issues `ADD_VOTER`
-    /// and treats `REJECTED` as "still catching up".
-    AwaitCatchup,
-    /// Advance the placement epoch (lattice-local, `partition_map`).
-    AdvanceEpoch,
-    /// Publish the new descriptor carrying the moved `Binding`/`leaseholder` —
-    /// the point at which the move becomes visible to routing.
-    PublishDescriptor,
-    /// Membership is settled and published; wait until retention floors permit
-    /// deleting the old replica's state.
-    AwaitRetention,
-    /// Relocation complete; the operation record may be retired.
-    Done,
+pub enum Action {
+    /// Send this membership op for the group, naming `replica`.
+    Admin { op: u8, replica: u8 },
+    /// Nothing: the group is changing, or the learner catching up.
+    Wait,
+    /// The replica has moved: publish the map ([`relocated`]).
+    Publish,
 }
 
-/// The action that advances a relocation whose latest completed phase is
-/// `phase` (or `None` before it has begun). This is the whole decision table;
-/// the module calls it after each observed event to learn the next step.
-pub fn action_for(phase: Option<RelocatePhase>, r: &Relocation) -> DriverAction {
-    match phase {
-        // Not started: add the destination as a learner.
-        None => DriverAction::IssueAdmin {
-            op: ADMIN_OP_ADD_LEARNER,
-            partition: r.partition,
-            replica: r.target,
-        },
-        // Learner added: wait for snapshot install + catch-up.
-        Some(RelocatePhase::LearnerAdded) => DriverAction::AwaitCatchup,
-        // Caught up: promote the learner to a voter (enters joint consensus).
-        Some(RelocatePhase::SnapshotInstalled) => DriverAction::IssueAdmin {
-            op: ADMIN_OP_ADD_VOTER,
-            partition: r.partition,
-            replica: r.target,
-        },
-        // Joint entered: remove the source voter (leader auto-queues C_new).
-        Some(RelocatePhase::JointConsensus) => DriverAction::IssueAdmin {
-            op: ADMIN_OP_REMOVE_VOTER,
-            partition: r.partition,
-            replica: r.source,
-        },
-        // Promoted / old voter removed: the placement epoch advances.
-        Some(RelocatePhase::Promoted) => DriverAction::AdvanceEpoch,
-        // Epoch advanced: publish the new descriptor (publication point).
-        Some(RelocatePhase::EpochAdvanced) => DriverAction::PublishDescriptor,
-        // Published: wait for retention floors before deleting old state.
-        Some(RelocatePhase::DescriptorPublished) => DriverAction::AwaitRetention,
-        // Terminal.
-        Some(RelocatePhase::OldStateRemovable) => DriverAction::Done,
-    }
+/// Is replica `id` in a configuration's set?
+const fn holds(set: u8, id: u8) -> bool {
+    id < 8 && set & (1 << id) != 0
 }
 
-/// The phase reached once the action for `phase` has been confirmed (its
-/// clustor config change committed, or its lattice-local step done). Threads
-/// the existing `RelocatePhase` ordering so the two stay in lockstep.
-pub fn advance(phase: Option<RelocatePhase>) -> Option<RelocatePhase> {
-    match phase {
-        None => Some(RelocatePhase::LearnerAdded),
-        Some(RelocatePhase::LearnerAdded) => Some(RelocatePhase::SnapshotInstalled),
-        Some(RelocatePhase::SnapshotInstalled) => Some(RelocatePhase::JointConsensus),
-        Some(RelocatePhase::JointConsensus) => Some(RelocatePhase::Promoted),
-        Some(RelocatePhase::Promoted) => Some(RelocatePhase::EpochAdvanced),
-        Some(RelocatePhase::EpochAdvanced) => Some(RelocatePhase::DescriptorPublished),
-        Some(RelocatePhase::DescriptorPublished) => Some(RelocatePhase::OldStateRemovable),
-        Some(RelocatePhase::OldStateRemovable) => Some(RelocatePhase::OldStateRemovable),
-    }
-}
-
-// ── Wire contract with clustor (clustor's common `wire.rs`) ───────────────
-
-/// `CONFIG_CHANGE_MAGIC` (clustor `wire.rs`): a committed Raft entry whose
-/// body begins with this magic IS a membership change; the driver advances
-/// `RelocatePhase` when it sees the one it issued commit.
-pub const CONFIG_CHANGE_MAGIC: [u8; 8] = [0xCC, 0x46, 0x47, 0x21, 0x9E, 0x1F, 0x5C, 0xA7];
-/// `MSG_CONFIG_COMMITTED` (clustor `wire.rs`) — carries a config-change body
-/// verbatim.
-pub const MSG_CONFIG_COMMITTED: u8 = 0x1B;
-/// `MSG_ADMIN_COMMAND` (clustor `wire.rs`) — the envelope type the wrapping
-/// module stamps over `encode_admin_command`'s bytes onto clustor
-/// `admin_requests`.
-pub const MSG_ADMIN_COMMAND: u8 = 0x12;
-/// `MSG_COMMITTED_ENTRY` (clustor `wire.rs`) — the per-entry stream on
-/// `consensus.committed_entries` the module observes for confirmations.
-pub const MSG_COMMITTED_ENTRY: u8 = 0x24;
-/// `COMMITTED_ENTRY_HDR` (clustor `wire.rs`): the multi-slot engine writes
-/// each committed-entry payload as
-/// `[partition_id:u16][term:u64][index:u64][body…]` (the partitioned form
-/// `consensus/apply.rs` emits); the config-change body, when present,
-/// begins at this offset with `CONFIG_CHANGE_MAGIC`.
-pub const COMMITTED_ENTRY_HDR: usize = 18;
-pub const CONFIG_CHANGE_OP_JOINT: u8 = 0x01;
-pub const CONFIG_CHANGE_OP_NEW: u8 = 0x02;
-pub const CONFIG_CHANGE_OP_LEARNER: u8 = 0x03;
-/// Max voters in a config-change id list (clustor caps a group's members).
-pub const MAX_CONFIG_VOTERS: usize = 16;
-
-/// Encode the admin-command payload for a membership op:
-/// `[conn_id:u16 LE][op_code:u8][replica_id:u8]` (clustor `admin.rs::on_command`
-/// envelope). The target Raft partition is the operations module's
-/// `target_partition` field, not part of this payload.
-pub fn encode_admin_command(out: &mut [u8], conn_id: u16, op: u8, replica: u8) -> Option<usize> {
-    if out.len() < 4 {
-        return None;
-    }
-    out[..2].copy_from_slice(&conn_id.to_le_bytes());
-    out[2] = op;
-    out[3] = replica;
-    Some(4)
-}
-
-/// A decoded committed config change.
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
-pub struct ConfigChange {
-    pub op: u8,
-    voters: [u8; MAX_CONFIG_VOTERS],
-    n: u8,
-}
-
-impl ConfigChange {
-    pub fn voters(&self) -> &[u8] {
-        &self.voters[..self.n as usize]
-    }
-    pub fn contains(&self, id: u8) -> bool {
-        // Manual scan, not `slice::contains`: the latter lowers to `memchr`,
-        // which is not linked into a PIC `no_std` module.
-        let mut i = 0;
-        while i < self.n as usize {
-            if self.voters[i] == id {
-                return true;
-            }
-            i += 1;
+/// The step that follows from the group's configuration.
+pub fn next(r: &Relocation, group: &MembershipState) -> Action {
+    let m = &group.membership;
+    let admin = |op, replica| Action::Admin { op, replica };
+    if m.joint != 0 {
+        Action::Wait
+    } else if holds(m.current, r.target) {
+        if holds(m.current, r.source) {
+            admin(ADMIN_OP_REMOVE_VOTER, r.source)
+        } else {
+            Action::Publish
         }
-        false
+    } else if !holds(m.learners, r.target) {
+        admin(ADMIN_OP_ADD_LEARNER, r.target)
+    } else if holds(group.caught_up, r.target) {
+        admin(ADMIN_OP_ADD_VOTER, r.target)
+    } else {
+        Action::Wait
     }
 }
 
-/// True if `buf` is a committed config-change entry body.
-pub fn is_config_change(buf: &[u8]) -> bool {
-    buf.len() >= 8 && buf[..8] == CONFIG_CHANGE_MAGIC
+/// The payload of a `MSG_ADMIN_COMMAND` into `operations.admin_requests`:
+/// `[conn_id:u16][partition:u16][op_code:u8][replica_id:u8]`. `partition`
+/// is the group the command changes; each is its own.
+pub fn encode_admin_command(conn_id: u16, partition: u16, op: u8, replica: u8) -> [u8; 6] {
+    let ([c0, c1], [p0, p1]) = (conn_id.to_le_bytes(), partition.to_le_bytes());
+    [c0, c1, p0, p1, op, replica]
 }
 
-/// Decode a committed config-change body
-/// `[MAGIC:8][op:u8][voter_count:u8][voter_ids:u8…]` into its op + id set.
-pub fn parse_config_change(body: &[u8]) -> Option<ConfigChange> {
-    if !is_config_change(body) || body.len() < 10 {
-        return None;
-    }
-    let op = body[8];
-    let count = body[9] as usize;
-    if count > MAX_CONFIG_VOTERS || 10 + count > body.len() {
-        return None;
-    }
-    let mut voters = [0u8; MAX_CONFIG_VOTERS];
-    voters[..count].copy_from_slice(&body[10..10 + count]);
-    Some(ConfigChange {
-        op,
-        voters,
-        n: count as u8,
-    })
+/// Does `map` already show the replica moved, in every range of the
+/// partition?
+pub fn shows(map: &OrderedRangeMap, r: &Relocation) -> bool {
+    let mut ranges = map
+        .ranges()
+        .iter()
+        .filter(|d| d.binding.partition_id == r.partition)
+        .peekable();
+    ranges.peek().is_some() && ranges.all(|d| moved(d, r))
 }
 
-/// Does a committed config change confirm the transition out of `phase` for
-/// relocation `r`? This is how the module decides an `IssueAdmin` step landed:
-///
-/// - `SnapshotInstalled → JointConsensus`: a `JOINT` change that now includes
-///   the target voter.
-/// - `JointConsensus → Promoted`: a `NEW` change that no longer includes the
-///   source voter (the joint exit that finalises the move).
-///
-/// The learner-add (`None → LearnerAdded`) is confirmed by a `LEARNER` change
-/// including the target; other phases advance on lattice-local work, not a
-/// config change.
-pub fn config_confirms(phase: Option<RelocatePhase>, r: &Relocation, cc: &ConfigChange) -> bool {
-    match phase {
-        None => cc.op == CONFIG_CHANGE_OP_LEARNER && cc.contains(r.target),
-        Some(RelocatePhase::SnapshotInstalled) => {
-            cc.op == CONFIG_CHANGE_OP_JOINT && cc.contains(r.target)
+fn moved(d: &RangeDescriptor, r: &Relocation) -> bool {
+    let has = |id| {
+        d.replicas()
+            .iter()
+            .any(|x| x.node_id == u32::from(id) && x.role == ReplicaRole::Voter)
+    };
+    has(r.target) && !has(r.source)
+}
+
+/// `map` with the partition's ranges on their new replicas: the target a
+/// voter and the leaseholder where the source was, the generation and the
+/// placement epoch raised. `None` when the partition serves no range, or a
+/// range cannot hold another replica.
+pub fn relocated(map: &OrderedRangeMap, r: &Relocation) -> Option<OrderedRangeMap> {
+    let mut out = OrderedRangeMap::new(map.routing_epoch);
+    let mut any = false;
+    for d in map.ranges() {
+        let here = d.binding.partition_id == r.partition;
+        any |= here;
+        out.push(if here && !moved(d, r) {
+            on_target(d, r)?
+        } else {
+            *d
+        })?;
+    }
+    any.then_some(out)
+}
+
+fn on_target(d: &RangeDescriptor, r: &Relocation) -> Option<RangeDescriptor> {
+    let (source, target) = (u32::from(r.source), u32::from(r.target));
+    let mut replicas = [Replica::EMPTY; MAX_REPLICAS];
+    let mut n = 0usize;
+    let mut put = |x: Replica| {
+        *replicas.get_mut(n)? = x;
+        n += 1;
+        Some(())
+    };
+    let mut failure_domain = 0;
+    for x in d.replicas() {
+        if x.node_id == target {
+            failure_domain = x.failure_domain;
+        } else if x.node_id != source {
+            put(*x)?;
         }
-        Some(RelocatePhase::JointConsensus) => {
-            cc.op == CONFIG_CHANGE_OP_NEW && !cc.contains(r.source)
-        }
-        _ => false,
     }
-}
-
-/// Extract `(partition_id, ConfigChange)` from a `MSG_COMMITTED_ENTRY` payload
-/// `[partition_id:u16][term:u64][index:u64][body…]` when the committed body is a
-/// membership config change; `None` for an ordinary application entry or a short
-/// frame. This is the module's whole read of the committed stream — it keeps the
-/// 18-byte header layout in the host-tested core rather than in the module.
-pub fn committed_config_change(payload: &[u8]) -> Option<(u16, ConfigChange)> {
-    if payload.len() < COMMITTED_ENTRY_HDR {
-        return None;
-    }
-    let partition = u16::from_le_bytes([payload[0], payload[1]]);
-    let cc = parse_config_change(&payload[COMMITTED_ENTRY_HDR..])?;
-    Some((partition, cc))
-}
-
-/// Whether an admin acceptance status means "retry the same op" (the learner
-/// is still catching up, or leadership moved) rather than a hard failure.
-pub fn status_is_retryable(status: u8) -> bool {
-    matches!(status, ADMIN_STATUS_REJECTED | ADMIN_STATUS_NOT_LEADER)
-}
-
-/// Whether the relocation is at or past its publication point — after this it
-/// is forward-only (an abort would leave a published map inconsistent). Uses
-/// the machine's own `is_published` boundary (`DescriptorPublished`).
-pub fn is_committed_forward(phase: Option<RelocatePhase>) -> bool {
-    phase.map(RelocatePhase::is_published).unwrap_or(false)
+    put(Replica {
+        node_id: target,
+        role: ReplicaRole::Voter,
+        failure_domain,
+    })?;
+    let mut binding = d.binding;
+    binding.placement_epoch = binding.placement_epoch.checked_add(1)?;
+    RangeDescriptor::new(
+        d.database_id,
+        d.partition_map_id,
+        d.routing_kind,
+        d.range_id,
+        d.start_key(),
+        d.end_key(),
+        d.generation.checked_add(1)?,
+        d.lifecycle,
+        binding,
+        replicas.get(..n)?,
+        if d.leaseholder == source {
+            target
+        } else {
+            d.leaseholder
+        },
+    )
 }

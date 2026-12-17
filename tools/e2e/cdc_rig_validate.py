@@ -159,7 +159,7 @@ def main():
         resp_cmd(s, ["TS.ADD", "cdc_warmup", str(100 + i), "1.0"], settle=0.1)
         r = resp_cmd(s, ["FEED.READ", b"\x80\x03\x00\x01", "0", "1"], settle=0.1)
         parts = r.split(b"\r\n")
-        if r.startswith(b"*3\r\n") and len(parts) > 4 and parts[4].isdigit() and int(parts[4]) > 0:
+        if r.startswith(b"*4\r\n") and len(parts) > 4 and parts[4].isdigit() and int(parts[4]) > 0:
             break
         time.sleep(0.25)
     else:

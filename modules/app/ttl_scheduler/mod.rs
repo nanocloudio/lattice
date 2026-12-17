@@ -91,7 +91,6 @@ struct TtlState {
     kv_expiry_inbox: Inbox,
     expire_out: i32,
     tick_out: i32,
-    metrics_out: i32,
     propose_out: i32,
 
     /// Milliseconds between tick proposals (param `tick_interval_ms`).
@@ -120,7 +119,7 @@ struct TtlState {
     /// Deterministic time advanced by the most recent tick.
     now_ms: u64,
 
-    // Telemetry. Monotonic counters emitted on `metrics_out` at
+    // Telemetry. Monotonic counters emitted on the telemetry ring at
     // a coarse step cadence; ids follow the manifest `[observability]
     // metrics` order (0=scheduled, 1=expired).
     m_scheduled: u64,
@@ -149,7 +148,6 @@ impl TtlState {
         self.kv_expiry_inbox = Inbox::new();
         self.expire_out = -1;
         self.tick_out = -1;
-        self.metrics_out = -1;
         self.propose_out = -1;
         self.last_propose_ms = 0;
         self.proposed_ms = 0;
@@ -230,19 +228,12 @@ unsafe fn maybe_propose_tick(sched: &mut TtlState) {
         // `MSG_CLIENT_PROPOSAL [conn_id:u16=0][LATTICE_RECORD_TAG]
         // [MSG_LEASE_TICK][tick_ms:u64]` — the same record envelope
         // `timestamp_allocator` uses, so the committed entry demuxes at
-        // `lattice_apply_bridge` with no new entry kind. Conn ids are
+        // the state worker with no new entry kind. Conn ids are
         // u16 on clustor's client surface; 0 = no client connection.
-        let payload_len = 4 + body.len();
-        let total = 3 + payload_len;
         let mut buf = [0u8; 32];
-        buf[0] = wire::MSG_CLIENT_PROPOSAL;
-        buf[1] = (payload_len & 0xFF) as u8;
-        buf[2] = ((payload_len >> 8) & 0xFF) as u8;
-        buf[3] = 0;
-        buf[4] = 0;
-        buf[5] = wire::LATTICE_RECORD_TAG;
-        buf[6] = MSG_LEASE_TICK;
-        buf[7..7 + body.len()].copy_from_slice(&body);
+        let Some(total) = wire::write_record_proposal(&mut buf, MSG_LEASE_TICK, &body) else {
+            return;
+        };
         (sys.channel_write)(sched.propose_out, buf.as_mut_ptr(), total) == total as i32
     };
     if ok {
@@ -505,7 +496,6 @@ pub extern "C" fn module_new(
         sched.lease_deadlines_in = dev_channel_port(sys, 0, 1);
         sched.kv_expiry_in = dev_channel_port(sys, 0, 2);
         sched.tick_out = dev_channel_port(sys, 1, 1);
-        sched.metrics_out = dev_channel_port(sys, 1, 2);
         sched.propose_out = dev_channel_port(sys, 1, 3);
     }
     // Guarded exactly as `kv_state_worker` guards its own: a graph that
@@ -572,14 +562,13 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
         }
         maybe_propose_tick(sched);
 
-        // Emit module-scope counters on `metrics_out` at a
+        // Emit module-scope counters on the telemetry ring at a
         // coarse cadence (no-op until the port is wired). ids follow the
         // manifest `[observability] metrics` order.
         sched.step_ctr = sched.step_ctr.wrapping_add(1);
         if sched.step_ctr.is_multiple_of(5000) && !sched.syscalls.is_null() {
             telemetry::emit_counters(
                 &*sched.syscalls,
-                sched.metrics_out,
                 &[sched.m_scheduled, sched.m_expired, sched.m_overflowed],
             );
         }

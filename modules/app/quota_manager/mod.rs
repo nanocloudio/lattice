@@ -51,7 +51,6 @@ struct QuotaState {
     out_chan: i32,
     // Dedicated `metrics` output port (output index 3), discovered in
     // module_new; -1 when unwired.
-    metrics_out: i32,
     _pad: i32,
     /// The input's envelope reading (`common/envelope.rs`).
     in_inbox: Inbox,
@@ -68,7 +67,6 @@ impl QuotaState {
         self.syscalls = sys;
         self.in_chan = -1;
         self.out_chan = -1;
-        self.metrics_out = -1;
         self._pad = 0;
         self.in_inbox = Inbox::new();
         self.m_checks = 0;
@@ -118,7 +116,6 @@ pub extern "C" fn module_new(
     s.out_chan = out_chan;
     // Dedicated telemetry port (output index 3: throttle_out, disconnect_out,
     // quota_decision, metrics).
-    s.metrics_out = unsafe { dev_channel_port(&*syscalls.cast::<SyscallTable>(), 1, 3) };
     0
 }
 
@@ -162,11 +159,7 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
         // coarse cadence (no-op until wired). ids follow manifest order.
         s.step_ctr = s.step_ctr.wrapping_add(1);
         if s.step_ctr.is_multiple_of(5000) {
-            telemetry::emit_counters(
-                &*sys,
-                s.metrics_out,
-                &[s.m_checks, s.m_throttles, s.m_disconnects],
-            );
+            telemetry::emit_counters(&*sys, &[s.m_checks, s.m_throttles, s.m_disconnects]);
         }
     }
     StepReturn::Continue

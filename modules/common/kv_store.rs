@@ -19,13 +19,19 @@ pub mod disk_store;
 #[path = "db_context.rs"]
 pub mod db_context;
 
+#[path = "span_move.rs"]
+pub mod span_move;
+
 use disk_store::internal_key::{self, ValueKind};
 #[path = "txn.rs"]
 pub mod txn;
 
 use disk_store::run_storage::RunStorage;
 use disk_store::state_store::{KvStateStore, Progress, StoreError};
-use disk_store::{DiskStore, BATCH_FORMAT_VERSION, BATCH_HDR_LEN, BATCH_MAGIC, RECORD_FIXED};
+use disk_store::{
+    AppliedMeta, DiskStore, ImageEntry, ImageHeader, BATCH_FORMAT_VERSION, BATCH_HDR_LEN,
+    BATCH_MAGIC, IMAGE_FLAG_MEMORY, IMAGE_HDR_LEN, RECORD_FIXED,
+};
 use types::KV_OP_CHUNK_SWEEP;
 use types::{
     DELETE_META_FLAG_MANIFESTS, KV_OP_GET_CHUNK, KV_OP_PUT_CHUNK, KV_OP_PUT_MANIFEST,
@@ -53,35 +59,18 @@ use types::{
     KV_OP_RESTORE, KV_OP_RETAIN, KV_RESULT_DUPLICATE, KV_RESULT_ETCD_TXN, KV_RESULT_EXISTS,
     KV_RESULT_UNSUPPORTED,
 };
+use types::{KV_RESULT_DIRTY_EPOCH, KV_RESULT_RESERVED, KV_RESULT_TOO_LARGE};
 
 // ── Capacities ────────────────────────────────────────────────────────
 
-/// State-machine snapshot body magic ("LKVS") + format version. Bump
-/// the version on any layout change; `snapshot_decode` refuses bodies
-/// it doesn't recognise rather than mis-parsing them.
-pub const SNAPSHOT_MAGIC: u32 = 0x4C4B_5653;
-/// Format 2 adds each record's flags; format 1 bodies still decode (no
-/// record in them is flagged).
-pub const SNAPSHOT_FORMAT_VERSION: u16 = 2;
-/// `[magic:4][format:2][flags:2][revision:8][count:4][rsvd:4][clock:8]`
-///
-/// `clock` is the committed clock frontier — the state machine's `now`
-/// at the position this snapshot was taken. It belongs in the snapshot
-/// for the same reason the revision counter does: a restore that put
-/// the records back but restarted the clock at zero would make every
-/// record whose deadline had already passed VISIBLE AGAIN, and would
-/// then re-age the survivors from zero.
-pub const SNAPSHOT_HDR_LEN: usize = 32;
-/// Body-header flag: this body is one batch of a span copy and another
-/// batch of the same copy follows. The installer merges each batch into the
-/// store the copy's RESET emptied; the copy is whole at the first body
-/// without the flag.
-pub const SNAPSHOT_FLAG_SPAN_MORE: u16 = 0x0001;
-/// Per-record fixed prefix ahead of the key/value bytes:
-/// `[key_len:2][value_len:4][create_rev:8][mod_rev:8][version:8][lease:8][expiry:8][flags:1]`
-pub const SNAPSHOT_REC_FIXED: usize = 47;
-/// Format 1's prefix: the same without `flags`.
-const SNAPSHOT_REC_FIXED_V1: usize = 46;
+/// What an image says of one of the memory store's records besides its key
+/// and value, ahead of the value:
+/// `[create:8][mod:8][version:8][lease:8][expiry:8][commit_ts:8][flags:1]`.
+const IMAGE_ATTRS: usize = 49;
+/// The room one [`KvStore::image_step`] call needs: the header and the
+/// largest record.
+pub const IMAGE_STEP_MIN: usize =
+    IMAGE_HDR_LEN + RECORD_FIXED + IMAGE_ATTRS + MAX_KEY_LEN + MAX_VALUE_LEN;
 
 pub const MAX_KEYS: usize = 1024;
 /// Longest physical key: the 12-byte identity prefix, a keyspace, and the
@@ -91,6 +80,12 @@ pub const MAX_KEYS: usize = 1024;
 /// replicated write carries is the consensus entry's bound.
 pub const MAX_KEY_LEN: usize = 2584;
 pub const MAX_VALUE_LEN: usize = 4096;
+/// Longest key a command may name: a longer one is absent to every read,
+/// and refused (`KV_RESULT_TOO_LARGE`) by every write.
+pub const MAX_COMMAND_KEY: usize = MAX_KEY_LEN - IDENT_LEN;
+/// Bytes of before-images one op of the memory store may need to be undone
+/// ([`UndoLog`]): a transaction over more than this is refused whole.
+pub const UNDO_BYTES: usize = 512 * 1024;
 
 /// Bytes of watch events one command may journal.
 pub const JOURNAL_BYTES: usize = 16384;
@@ -362,6 +357,74 @@ impl KvRecord {
         &self.key[..self.key_len as usize]
     }
 
+    fn set_key(&mut self, key: &[u8]) {
+        self.used = true;
+        self.key_len = key.len() as u16;
+        self.key[..key.len()].copy_from_slice(key);
+    }
+
+    fn set_value(&mut self, value: &[u8]) {
+        self.value_len = value.len() as u32;
+        self.value[..value.len()].copy_from_slice(value);
+    }
+
+    fn meta(&self) -> RecMeta {
+        RecMeta {
+            create_revision: self.create_revision,
+            mod_revision: self.mod_revision,
+            version: self.version,
+            lease_id: self.lease_id,
+            expiry_ms: self.expiry_ms,
+            commit_ts: self.commit_ts,
+            flags: self.flags,
+        }
+    }
+
+    fn set_meta(&mut self, m: &RecMeta) {
+        self.create_revision = m.create_revision;
+        self.mod_revision = m.mod_revision;
+        self.version = m.version;
+        self.lease_id = m.lease_id;
+        self.expiry_ms = m.expiry_ms;
+        self.commit_ts = m.commit_ts;
+        self.flags = m.flags;
+    }
+
+    /// Everything of the record but its key and value.
+    fn attrs(&self) -> [u8; IMAGE_ATTRS] {
+        let words = [
+            self.create_revision,
+            self.mod_revision,
+            self.version,
+            self.lease_id,
+            self.expiry_ms,
+            self.commit_ts,
+        ];
+        let mut out = [0u8; IMAGE_ATTRS];
+        for (d, w) in out.chunks_exact_mut(8).zip(words) {
+            d.copy_from_slice(&w.to_le_bytes());
+        }
+        out[IMAGE_ATTRS - 1] = self.flags;
+        out
+    }
+
+    fn take_attrs(&mut self, attrs: &[u8]) {
+        let word = |i: usize| {
+            let mut b = [0u8; 8];
+            for (d, s) in b.iter_mut().zip(attrs.iter().skip(i * 8)) {
+                *d = *s;
+            }
+            u64::from_le_bytes(b)
+        };
+        self.create_revision = word(0);
+        self.mod_revision = word(1);
+        self.version = word(2);
+        self.lease_id = word(3);
+        self.expiry_ms = word(4);
+        self.commit_ts = word(5);
+        self.flags = attrs.get(IMAGE_ATTRS - 1).copied().unwrap_or(0);
+    }
+
     pub fn value_bytes(&self) -> &[u8] {
         &self.value[..self.value_len as usize]
     }
@@ -377,6 +440,26 @@ pub fn fnv1a64(bytes: &[u8]) -> u64 {
     }
     h
 }
+
+// ── Undo log ──────────────────────────────────────────────────────────
+
+/// What the op in flight changed in the memory store: the record each key it
+/// wrote had before. A refused op puts them back, newest first, so a refusal
+/// never leaves part of an op behind.
+#[repr(C)]
+pub struct UndoLog {
+    /// Changes are noted: an op is in flight that may be refused after a
+    /// write.
+    on: bool,
+    len: usize,
+    revision: u64,
+    compact_rev: u64,
+    buf: [u8; UNDO_BYTES],
+}
+
+/// An entry's bytes after its key and value: the record's attributes, then
+/// `[key_len:u16][value_len:u32][present:u8]`.
+const UNDO_FIXED: usize = IMAGE_ATTRS + 2 + 4 + 1;
 
 // ── Canonical key identity ────────────────────────────────────────────
 //
@@ -450,6 +533,13 @@ pub struct KvStore {
     /// The revision a Compact retired history below. The memory provider
     /// holds no history, so it only answers repeat and future compacts.
     pub compact_rev: u64,
+    /// An op is in flight ([`Materializer::op_begin`]), at this committed
+    /// clock. Per-command state, never persisted.
+    in_op: bool,
+    now_ms: u64,
+    /// Why the op in flight could not write (0: no such reason).
+    refusal: u8,
+    undo: UndoLog,
     pub records: [KvRecord; MAX_KEYS],
 }
 
@@ -468,6 +558,11 @@ impl KvStore {
         self.keylog.clear();
         self.keylog.on = false;
         self.compact_rev = 0;
+        self.in_op = false;
+        self.now_ms = 0;
+        self.refusal = 0;
+        self.undo.on = false;
+        self.undo.len = 0;
         let mut i = 0;
         while i < MAX_KEYS {
             self.records[i] = KvRecord::empty();
@@ -531,42 +626,6 @@ impl KvStore {
         self.lookup_present(ck)
     }
 
-    pub fn insert_fresh(&mut self, slot_idx: usize, key: &[u8], value: &[u8]) -> bool {
-        if key.len() > MAX_KEY_LEN || value.len() > MAX_VALUE_LEN {
-            return false;
-        }
-        // Fail closed when the table is full. `lookup` returns
-        // `Err(first_free)` normally, but with no free slot it wraps and
-        // returns `Err(start)` — an OCCUPIED slot. Writing there would
-        // silently destroy an unrelated key AND inflate `used_count`
-        // past `MAX_KEYS`. Every caller already treats `false` as
-        // `KV_RESULT_INTERNAL`, so a full store rejects the write
-        // instead of corrupting a live record.
-        //
-        // Without this check, writing 2500 distinct keys into the
-        // 1024-slot table leaves earlier keys silently absent while
-        // their SETs are all acked OK — observed live on the rig.
-        if self.records[slot_idx].used {
-            return false;
-        }
-        let rev = self.advance_revision();
-        let slot = &mut self.records[slot_idx];
-        slot.used = true;
-        slot.key_len = key.len() as u16;
-        slot.value_len = value.len() as u32;
-        slot.create_revision = rev;
-        slot.mod_revision = rev;
-        slot.version = 1;
-        slot.lease_id = 0;
-        slot.expiry_ms = 0;
-        slot.flags = 0;
-        slot.commit_ts = self.pending_commit_ts;
-        slot.key[..key.len()].copy_from_slice(key);
-        slot.value[..value.len()].copy_from_slice(value);
-        self.used_count += 1;
-        true
-    }
-
     /// The revision a write takes: a new one, or — inside a batch whose
     /// revision is already taken — the batch's.
     pub fn advance_revision(&mut self) -> u64 {
@@ -579,45 +638,147 @@ impl KvStore {
         self.revision
     }
 
-    pub fn update_value(&mut self, slot_idx: usize, value: &[u8]) -> bool {
-        if value.len() > MAX_VALUE_LEN {
+    /// Delete the record at `slot_idx` for the op in flight: `false` when it
+    /// holds none, or the op changes more than one may.
+    pub fn delete_at(&mut self, slot_idx: usize) -> bool {
+        let Some(r) = self.records.get(slot_idx).filter(|r| r.used) else {
             return false;
+        };
+        let mut key = [0u8; MAX_KEY_LEN];
+        let n = r.key_len as usize;
+        key[..n].copy_from_slice(r.key_bytes());
+        self.undo_note(&key[..n]) && self.release_slot(slot_idx)
+    }
+
+    /// Note what `key` holds, for [`Self::roll_back`]. `false` when the op
+    /// has changed more than the log holds: it is refused.
+    fn undo_note(&mut self, key: &[u8]) -> bool {
+        if !self.undo.on {
+            return true;
         }
-        let rev = self.advance_revision();
-        let ts = self.pending_commit_ts;
-        let slot = &mut self.records[slot_idx];
-        slot.value_len = value.len() as u32;
-        slot.value[..value.len()].copy_from_slice(value);
-        slot.mod_revision = rev;
-        slot.version = slot.version.saturating_add(1);
-        slot.commit_ts = ts;
-        // A write states its value afresh: what it is (a manifest) is
-        // set by the op that wrote one, after it.
-        slot.flags = 0;
+        let found = self.lookup_present(key);
+        let KvStore { records, undo, .. } = self;
+        let old = found.and_then(|i| records.get(i));
+        let value = old.map_or(&[][..], KvRecord::value_bytes);
+        let need = key.len() + value.len() + UNDO_FIXED;
+        let Some(d) = undo.buf.get_mut(undo.len..undo.len + need) else {
+            self.refusal = KV_RESULT_TOO_LARGE;
+            return false;
+        };
+        let mut p = 0usize;
+        let mut put = |b: &[u8]| {
+            d[p..p + b.len()].copy_from_slice(b);
+            p += b.len();
+        };
+        put(key);
+        put(value);
+        put(&old.map_or([0; IMAGE_ATTRS], KvRecord::attrs));
+        put(&(key.len() as u16).to_le_bytes());
+        put(&(value.len() as u32).to_le_bytes());
+        put(&[u8::from(old.is_some())]);
+        undo.len += need;
         true
     }
 
-    /// Delete the record at `slot_idx` and compact any probe-chain
-    /// records that may have skipped over it.
-    pub fn delete_at(&mut self, slot_idx: usize) -> bool {
+    /// Put back everything the op in flight changed.
+    fn roll_back(&mut self) {
+        self.undo.on = false;
+        while let Some(tail) = self.undo.len.checked_sub(7) {
+            let mut t = [0u8; 7];
+            t.copy_from_slice(&self.undo.buf[tail..tail + 7]);
+            let klen = usize::from(u16::from_le_bytes([t[0], t[1]]));
+            let vlen = u32::from_le_bytes([t[2], t[3], t[4], t[5]]) as usize;
+            let at = tail - IMAGE_ATTRS - vlen - klen;
+            let mut key = [0u8; MAX_KEY_LEN];
+            key[..klen].copy_from_slice(&self.undo.buf[at..at + klen]);
+            let slot = self.lookup(&key[..klen]);
+            if t[6] == 0 {
+                if let Ok(i) = slot {
+                    self.release_slot(i);
+                }
+            } else {
+                // The key's own slot, or one its removal left free.
+                let (Ok(i) | Err(i)) = slot;
+                self.used_count += u32::from(slot.is_err());
+                let KvStore { records, undo, .. } = self;
+                let r = &mut records[i];
+                r.set_key(&key[..klen]);
+                r.set_value(&undo.buf[at + klen..at + klen + vlen]);
+                r.take_attrs(&undo.buf[at + klen + vlen..tail]);
+            }
+            self.undo.len = at;
+        }
+        self.revision = self.undo.revision;
+        self.compact_rev = self.undo.compact_rev;
+    }
+
+    /// Write `user`'s record whole, as `meta` states it, creating it or
+    /// replacing the one there. `false` when it cannot be, the reason in
+    /// `refusal`.
+    fn store_record(&mut self, user: &[u8], value: &[u8], meta: &RecMeta) -> bool {
+        let mut kbuf = [0u8; MAX_KEY_LEN];
+        let key = match self.compose_key(user, &mut kbuf) {
+            Some(k) if value.len() <= MAX_VALUE_LEN => k,
+            _ => {
+                self.refusal = KV_RESULT_TOO_LARGE;
+                return false;
+            }
+        };
+        if !self.undo_note(key) {
+            return false;
+        }
+        let mut slot = self.lookup(key);
+        if slot.is_err() && self.used_count as usize >= MAX_KEYS {
+            // Full. What has expired on the committed clock is absent to
+            // every replica, whichever of them has reclaimed it: it makes
+            // room here, or the write is refused on all of them alike.
+            self.reap_all(self.now_ms);
+            slot = self.lookup(key);
+        }
+        let i = match slot {
+            Ok(i) => i,
+            Err(i) if !self.records[i].used => {
+                self.records[i].set_key(key);
+                self.used_count += 1;
+                i
+            }
+            Err(_) => {
+                self.refusal = KV_RESULT_QUOTA;
+                return false;
+            }
+        };
+        let r = &mut self.records[i];
+        r.set_value(value);
+        r.set_meta(meta);
+        true
+    }
+
+    /// Release every record past its deadline at `now_ms`.
+    fn reap_all(&mut self, now_ms: u64) {
+        let _ = self.reap_expired(now_ms, 0, 2 * MAX_KEYS);
+    }
+
+    /// Empty the slot at `slot_idx` and compact any probe-chain records
+    /// that may have skipped over it.
+    fn release_slot(&mut self, slot_idx: usize) -> bool {
         if !self.records[slot_idx].used {
             return false;
         }
-        self.records[slot_idx] = KvRecord::empty();
+        self.records[slot_idx].used = false;
         self.used_count = self.used_count.saturating_sub(1);
-
-        // Re-insert any keys that were probed past this slot.
+        // A key probed past the slot must be reachable without it: each
+        // record of the chain behind goes to the first free slot from its
+        // home.
+        let mut hole = slot_idx;
         let mut j = (slot_idx + 1) % MAX_KEYS;
-        while self.records[j].used {
-            let stash = self.records[j];
-            self.records[j] = KvRecord::empty();
-            let key_len = stash.key_len as usize;
-            let hash = fnv1a64(&stash.key[..key_len]);
-            let mut k = (hash as usize) % MAX_KEYS;
-            while self.records[k].used {
-                k = (k + 1) % MAX_KEYS;
+        while j != slot_idx && self.records[j].used {
+            let home = fnv1a64(self.records[j].key_bytes()) as usize % MAX_KEYS;
+            // Does its probe, from `home` to `j`, pass the hole?
+            if (j + MAX_KEYS - home) % MAX_KEYS >= (j + MAX_KEYS - hole) % MAX_KEYS {
+                self.records.copy_within(j..j + 1, hole);
+                self.records[j].used = false;
+                hole = j;
             }
-            self.records[k] = stash;
             j = (j + 1) % MAX_KEYS;
         }
         true
@@ -650,10 +811,10 @@ impl KvStore {
             }
             let klen = r.key_len as usize;
             if fnv1a64(&r.key[..klen]) == key_hash && is_expired(r, now_ms) {
-                if self.delete_at(idx) {
+                if self.release_slot(idx) {
                     released += 1;
                 }
-                // `delete_at` rehashes the chain behind this slot, so
+                // `release_slot` rehashes the chain behind this slot, so
                 // re-examine `idx` rather than stepping over whatever
                 // moved into it.
             } else {
@@ -677,12 +838,12 @@ impl KvStore {
         let mut idx = cursor % MAX_KEYS;
         let mut released = 0u32;
         let mut visited = 0usize;
-        while visited < budget && visited < MAX_KEYS {
+        while visited < budget {
             if self.records[idx].used && is_expired(&self.records[idx], now_ms) {
-                if self.delete_at(idx) {
+                if self.release_slot(idx) {
                     released += 1;
                 }
-                // `delete_at` rehashes the probe chain behind this slot,
+                // `release_slot` rehashes the probe chain behind this slot,
                 // so the slot is re-examined on the next pass rather
                 // than advancing over a record that moved into it.
             } else {
@@ -693,272 +854,160 @@ impl KvStore {
         (idx, released)
     }
 
-    pub fn flush(&mut self) {
-        let mut i = 0;
-        while i < MAX_KEYS {
-            if self.records[i].used {
-                self.records[i] = KvRecord::empty();
-            }
-            i += 1;
-        }
-        self.used_count = 0;
-        self.revision = self.revision.wrapping_add(1);
-    }
-
-    /// Serialise the live state into `out` as a state-machine snapshot
-    /// body. Only USED records are written, so the encoded
-    /// size tracks live data rather than the fixed
-    /// `MAX_KEYS * sizeof(KvRecord)` arena.
-    ///
-    /// Returns `Some(len)` on success, or **`None` if the state does not
-    /// fit** in `out`. Callers MUST treat `None` as "no snapshot this
-    /// round" and leave the WAL authoritative — never persist a truncated
-    /// body. Compaction is gated on a durable snapshot, so failing closed
-    /// here simply means the log keeps growing, which is safe; emitting a
-    /// short body would silently lose keys on restore.
-    ///
-    /// Layout (little-endian):
-    /// ```text
-    /// header  [magic:u32][format:u16][flags:u16][revision:u64][count:u32]
-    ///         [rsvd:u32][clock_ms:u64]
-    /// record  [key_len:u16][value_len:u32][create_rev:u64][mod_rev:u64]
-    ///         [version:u64][lease_id:u64][expiry_ms:u64][key][value]
-    /// ```
-    ///
-    /// `clock_ms` is the caller's committed clock frontier. Record
-    /// deadlines are absolute against that clock, so a body carrying
-    /// the records without it is not a restorable state — see
-    /// [`snapshot_clock_ms`].
-    pub fn snapshot_encode(&self, out: &mut [u8], clock_ms: u64) -> Option<usize> {
-        if out.len() < SNAPSHOT_HDR_LEN {
-            return None;
-        }
-        let mut p = SNAPSHOT_HDR_LEN;
-        let mut count: u32 = 0;
-
-        let mut i = 0;
-        while i < MAX_KEYS {
-            let r = &self.records[i];
-            if r.used {
-                let klen = r.key_len as usize;
-                let vlen = r.value_len as usize;
-                // Defensive: a record whose lengths exceed the arena is
-                // corrupt; refuse the whole snapshot rather than emit it.
-                if klen > MAX_KEY_LEN || vlen > MAX_VALUE_LEN {
-                    return None;
-                }
-                let need = SNAPSHOT_REC_FIXED + klen + vlen;
-                if p + need > out.len() {
-                    return None; // fail closed — see doc comment
-                }
-                out[p..p + 2].copy_from_slice(&r.key_len.to_le_bytes());
-                out[p + 2..p + 6].copy_from_slice(&r.value_len.to_le_bytes());
-                out[p + 6..p + 14].copy_from_slice(&r.create_revision.to_le_bytes());
-                out[p + 14..p + 22].copy_from_slice(&r.mod_revision.to_le_bytes());
-                out[p + 22..p + 30].copy_from_slice(&r.version.to_le_bytes());
-                out[p + 30..p + 38].copy_from_slice(&r.lease_id.to_le_bytes());
-                out[p + 38..p + 46].copy_from_slice(&r.expiry_ms.to_le_bytes());
-                out[p + 46] = r.flags;
-                p += SNAPSHOT_REC_FIXED;
-                out[p..p + klen].copy_from_slice(&r.key[..klen]);
-                p += klen;
-                out[p..p + vlen].copy_from_slice(&r.value[..vlen]);
-                p += vlen;
-                count += 1;
-            }
-            i += 1;
-        }
-
-        out[0..4].copy_from_slice(&SNAPSHOT_MAGIC.to_le_bytes());
-        out[4..6].copy_from_slice(&SNAPSHOT_FORMAT_VERSION.to_le_bytes());
-        out[6..8].copy_from_slice(&0u16.to_le_bytes()); // flags
-        out[8..16].copy_from_slice(&self.revision.to_le_bytes());
-        out[16..20].copy_from_slice(&count.to_le_bytes());
-        out[20..24].copy_from_slice(&0u32.to_le_bytes()); // reserved
-        out[24..32].copy_from_slice(&clock_ms.to_le_bytes());
-        Some(p)
-    }
-
-    /// Encode ONLY the records whose key lies in the half-open span
-    /// `[start, end)` — the elastic split's span-scoped snapshot.
-    ///
-    /// The elastic split ships a span's bytes to a demand-provisioned
-    /// partition (possibly on another node) by streaming this body over
-    /// the app-snapshot chunk path, then restoring it with
-    /// [`snapshot_restore`] on the target. The wire format is byte-identical
-    /// to [`snapshot_encode`] — a span snapshot is a whole-store snapshot of
-    /// exactly the span — so the target installs it with no new decode path.
-    ///
-    /// Bounds are USER-key bytes, ordered lexicographically. An empty
-    /// `start` is unbounded below, an empty `end` unbounded above (so an
-    /// empty/empty span is the whole store, matching `snapshot_encode`).
-    /// Fails closed (returns `None`) on a corrupt record or an undersized
-    /// `out`, exactly as `snapshot_encode` does — a truncated span body
-    /// would silently drop keys the cutover then loses.
-    pub fn snapshot_encode_span(
-        &self,
-        out: &mut [u8],
-        clock_ms: u64,
-        start: &[u8],
-        end: &[u8],
-    ) -> Option<usize> {
-        if out.len() < SNAPSHOT_HDR_LEN {
-            return None;
-        }
-        let mut p = SNAPSHOT_HDR_LEN;
-        let mut count: u32 = 0;
-
-        let mut i = 0;
-        while i < MAX_KEYS {
-            let r = &self.records[i];
-            if r.used {
-                let klen = r.key_len as usize;
-                let vlen = r.value_len as usize;
-                if klen > MAX_KEY_LEN || vlen > MAX_VALUE_LEN {
-                    return None;
-                }
-                let key = &r.key[..klen];
-                // Half-open [start, end): >= start, and < end unless end
-                // is empty (unbounded above).
-                let in_span = key >= start && (end.is_empty() || key < end);
-                if in_span {
-                    let need = SNAPSHOT_REC_FIXED + klen + vlen;
-                    if p + need > out.len() {
-                        return None; // fail closed
-                    }
-                    out[p..p + 2].copy_from_slice(&r.key_len.to_le_bytes());
-                    out[p + 2..p + 6].copy_from_slice(&r.value_len.to_le_bytes());
-                    out[p + 6..p + 14].copy_from_slice(&r.create_revision.to_le_bytes());
-                    out[p + 14..p + 22].copy_from_slice(&r.mod_revision.to_le_bytes());
-                    out[p + 22..p + 30].copy_from_slice(&r.version.to_le_bytes());
-                    out[p + 30..p + 38].copy_from_slice(&r.lease_id.to_le_bytes());
-                    out[p + 38..p + 46].copy_from_slice(&r.expiry_ms.to_le_bytes());
-                    out[p + 46] = r.flags;
-                    p += SNAPSHOT_REC_FIXED;
-                    out[p..p + klen].copy_from_slice(&r.key[..klen]);
-                    p += klen;
-                    out[p..p + vlen].copy_from_slice(&r.value[..vlen]);
-                    p += vlen;
-                    count += 1;
-                }
-            }
-            i += 1;
-        }
-
-        out[0..4].copy_from_slice(&SNAPSHOT_MAGIC.to_le_bytes());
-        out[4..6].copy_from_slice(&SNAPSHOT_FORMAT_VERSION.to_le_bytes());
-        out[6..8].copy_from_slice(&0u16.to_le_bytes()); // flags
-        out[8..16].copy_from_slice(&self.revision.to_le_bytes());
-        out[16..20].copy_from_slice(&count.to_le_bytes());
-        out[20..24].copy_from_slice(&0u32.to_le_bytes()); // reserved
-        out[24..32].copy_from_slice(&clock_ms.to_le_bytes());
-        Some(p)
-    }
-
-    /// One batch of a span copy: the records whose key lies in
-    /// `[from, end)`, in key order, as many as fit `out`, in the span body
-    /// format ([`Self::snapshot_encode_span`]). Returns the body length and,
-    /// when records of the span remain past this batch, the length of the
-    /// key the next batch starts from (an inclusive bound), written to
-    /// `next`. A batch with more to follow carries
-    /// [`SNAPSHOT_FLAG_SPAN_MORE`].
-    ///
-    /// A span larger than one body ships as successive batches, each
-    /// encoded when the previous one has been taken. Key order makes the
-    /// resume point a key rather than a slot, so it holds across the
-    /// probe-chain compaction a delete performs between batches.
-    ///
-    /// Fails closed (`None`) on a corrupt record, or when `out` or `next`
-    /// cannot hold the record a batch must carry.
-    pub fn snapshot_encode_span_batch(
-        &self,
-        out: &mut [u8],
-        clock_ms: u64,
-        from: &[u8],
-        end: &[u8],
-        next: &mut [u8],
-    ) -> Option<(usize, Option<usize>)> {
-        if out.len() < SNAPSHOT_HDR_LEN {
-            return None;
-        }
-        let mut order = [0u16; MAX_KEYS];
-        let mut n = 0usize;
-        let mut i = 0;
-        while i < MAX_KEYS {
-            let r = &self.records[i];
-            if r.used {
-                let klen = r.key_len as usize;
-                if klen > MAX_KEY_LEN || r.value_len as usize > MAX_VALUE_LEN {
-                    return None;
-                }
-                let key = &r.key[..klen];
-                if key >= from && (end.is_empty() || key < end) {
-                    order[n] = i as u16;
-                    n += 1;
-                }
-            }
-            i += 1;
-        }
-        sort_slots_by_key(&self.records, &mut order[..n]);
-
-        let mut p = SNAPSHOT_HDR_LEN;
-        let mut count: u32 = 0;
-        let mut more = None;
-        for &slot in &order[..n] {
-            let r = &self.records[slot as usize];
-            let klen = r.key_len as usize;
-            let vlen = r.value_len as usize;
-            let need = SNAPSHOT_REC_FIXED + klen + vlen;
-            if p + need > out.len() {
-                if count == 0 || klen > next.len() {
-                    return None;
-                }
-                next[..klen].copy_from_slice(&r.key[..klen]);
-                more = Some(klen);
-                break;
-            }
-            out[p..p + 2].copy_from_slice(&r.key_len.to_le_bytes());
-            out[p + 2..p + 6].copy_from_slice(&r.value_len.to_le_bytes());
-            out[p + 6..p + 14].copy_from_slice(&r.create_revision.to_le_bytes());
-            out[p + 14..p + 22].copy_from_slice(&r.mod_revision.to_le_bytes());
-            out[p + 22..p + 30].copy_from_slice(&r.version.to_le_bytes());
-            out[p + 30..p + 38].copy_from_slice(&r.lease_id.to_le_bytes());
-            out[p + 38..p + 46].copy_from_slice(&r.expiry_ms.to_le_bytes());
-            out[p + 46] = r.flags;
-            p += SNAPSHOT_REC_FIXED;
-            out[p..p + klen].copy_from_slice(&r.key[..klen]);
-            p += klen;
-            out[p..p + vlen].copy_from_slice(&r.value[..vlen]);
-            p += vlen;
-            count += 1;
-        }
-
-        let flags = if more.is_some() {
-            SNAPSHOT_FLAG_SPAN_MORE
-        } else {
-            0
+    /// Begin an image of the whole store at `meta` — what the state machine
+    /// stands at — for [`Self::image_step`] to write. The store holds one
+    /// version of a key, so no write may be applied until the image is
+    /// finished.
+    pub fn image_begin(&self, enc: &mut ImageEncoder, meta: &AppliedMeta) {
+        *enc = ImageEncoder {
+            header: ImageHeader {
+                flags: IMAGE_FLAG_MEMORY,
+                range_generation: 0,
+                highest_revision: self.revision,
+                compact_revision: self.compact_rev,
+                compaction_floor: 0,
+                meta: *meta,
+            },
+            header_sent: false,
+            slot: 0,
+            emitted: 0,
         };
-        out[0..4].copy_from_slice(&SNAPSHOT_MAGIC.to_le_bytes());
-        out[4..6].copy_from_slice(&SNAPSHOT_FORMAT_VERSION.to_le_bytes());
-        out[6..8].copy_from_slice(&flags.to_le_bytes());
-        out[8..16].copy_from_slice(&self.revision.to_le_bytes());
-        out[16..20].copy_from_slice(&count.to_le_bytes());
-        out[20..24].copy_from_slice(&0u32.to_le_bytes()); // reserved
-        out[24..32].copy_from_slice(&clock_ms.to_le_bytes());
-        Some((p, more))
     }
 
-    /// Merge one span-copy batch into the store: [`Self::snapshot_decode`]
-    /// without the clear, the store's revision raised to the body's when
-    /// the body's is higher. A key the store already holds is a malformed
-    /// copy (a span's batches are disjoint): like every failed decode it
-    /// leaves the store CLEARED.
-    pub fn snapshot_merge(&mut self, src: &[u8]) -> bool {
-        let ok = self.decode_records(src, false);
-        if !ok {
-            self.init();
+    /// The image's next bytes (the format `disk_store.rs` documents) into
+    /// `out`, as many whole records as fit: `(bytes, finished)`. `None`
+    /// when not even one fits: `out` must hold [`IMAGE_STEP_MIN`].
+    pub fn image_step(&self, enc: &mut ImageEncoder, out: &mut [u8]) -> Option<(usize, bool)> {
+        let mut p = 0usize;
+        if !enc.header_sent {
+            out.get_mut(..IMAGE_HDR_LEN)?
+                .copy_from_slice(&enc.header.encode());
+            p = IMAGE_HDR_LEN;
+            enc.header_sent = true;
         }
-        ok
+        while let Some(r) = self.records.get(enc.slot) {
+            if r.used {
+                let key = r.key_bytes();
+                let value = r.value_bytes();
+                let vlen = IMAGE_ATTRS + value.len();
+                let Some(d) = out.get_mut(p..p + RECORD_FIXED + key.len() + vlen) else {
+                    return (p > 0).then_some((p, false));
+                };
+                d[0..2].copy_from_slice(&(key.len() as u16).to_le_bytes());
+                d[2..6].copy_from_slice(&(vlen as u32).to_le_bytes());
+                let at = RECORD_FIXED + key.len();
+                d[RECORD_FIXED..at].copy_from_slice(key);
+                d[at..at + IMAGE_ATTRS].copy_from_slice(&r.attrs());
+                d[at + IMAGE_ATTRS..].copy_from_slice(value);
+                p += RECORD_FIXED + key.len() + vlen;
+                enc.emitted += 1;
+            }
+            enc.slot += 1;
+        }
+        let Some(d) = out.get_mut(p..p + disk_store::IMAGE_END_LEN) else {
+            return (p > 0).then_some((p, false));
+        };
+        d.copy_from_slice(&disk_store::image_end(enc.emitted));
+        Some((p + disk_store::IMAGE_END_LEN, true))
+    }
+
+    /// Begin installing an image: the store is emptied.
+    pub fn install_begin(&mut self, ins: &mut ImageInstaller) {
+        self.init();
+        *ins = ImageInstaller::new();
+    }
+
+    /// Take the image's next bytes, split anywhere. `Ok(Some(meta))` once
+    /// the `last` of them completed it: the store is then the one the image
+    /// was made from, at `meta`. Any `Err` leaves the store EMPTY — part of
+    /// an image must never be mistaken for a good one.
+    pub fn install_chunk(
+        &mut self,
+        ins: &mut ImageInstaller,
+        data: &[u8],
+        last: bool,
+    ) -> Result<Option<AppliedMeta>, StoreError> {
+        let mut at = 0usize;
+        while at < data.len() {
+            match self.install_entry(ins, data, &mut at) {
+                Some(true) => {}
+                Some(false) => break,
+                None => {
+                    self.install_begin(ins);
+                    return Err(StoreError::Malformed);
+                }
+            }
+        }
+        if !last {
+            return Ok(None);
+        }
+        if !ins.complete {
+            self.install_begin(ins);
+            return Err(StoreError::Malformed);
+        }
+        self.revision = ins.header.highest_revision;
+        self.compact_rev = ins.header.compact_revision;
+        Ok(Some(ins.header.meta))
+    }
+
+    /// Take the header or one entry from `data` at `at`: `Some(false)` when
+    /// it straddles the chunk's end, `None` when the image is malformed.
+    fn install_entry(
+        &mut self,
+        ins: &mut ImageInstaller,
+        data: &[u8],
+        at: &mut usize,
+    ) -> Option<bool> {
+        if ins.complete {
+            return None; // bytes past the end
+        }
+        if !ins.header_done {
+            if !ins.stage(data, at, IMAGE_HDR_LEN) {
+                return Some(false);
+            }
+            ins.header = ImageHeader::decode(&ins.staged)?;
+            if ins.header.flags != IMAGE_FLAG_MEMORY {
+                return None;
+            }
+            ins.header_done = true;
+            ins.staged_len = 0;
+            return Some(true);
+        }
+        if !ins.stage(data, at, RECORD_FIXED) {
+            return Some(false);
+        }
+        let mut fixed = [0u8; RECORD_FIXED];
+        for (d, b) in fixed.iter_mut().zip(ins.staged.iter()) {
+            *d = *b;
+        }
+        let (klen, vlen) = match disk_store::image_entry(&fixed) {
+            ImageEntry::Record(k, v) => (k, v.checked_sub(IMAGE_ATTRS)?),
+            ImageEntry::End(n) => {
+                ins.complete = n == ins.entries;
+                return ins.complete.then_some(true);
+            }
+        };
+        if klen > MAX_KEY_LEN || vlen > MAX_VALUE_LEN {
+            return None;
+        }
+        let len = RECORD_FIXED + klen + IMAGE_ATTRS + vlen;
+        if !ins.stage(data, at, len) {
+            return Some(false);
+        }
+        let rec = ins.staged.get(RECORD_FIXED..len)?;
+        let (key, rest) = rec.split_at_checked(klen)?;
+        let (attrs, value) = rest.split_at_checked(IMAGE_ATTRS)?;
+        // A key already present is a duplicate. Through the normal probe
+        // path, so the table's invariants are rebuilt rather than assumed.
+        let slot = self.lookup(key).err()?;
+        let r = self.records.get_mut(slot).filter(|r| !r.used)?;
+        r.set_key(key);
+        r.set_value(value);
+        r.take_attrs(attrs);
+        self.used_count += 1;
+        ins.entries += 1;
+        ins.staged_len = 0;
+        Some(true)
     }
 
     /// `(deadline_ms, key_hash)` for the record in `slot`, if it holds
@@ -980,188 +1029,79 @@ impl KvStore {
         }
         Some((r.expiry_ms, fnv1a64(&r.key[..r.key_len as usize])))
     }
+}
 
-    /// The committed clock frontier a snapshot body was taken at, or
-    /// `0` if the body is too short to carry one. Read this alongside
-    /// [`Self::snapshot_decode`] and latch it as the restored state
-    /// machine's `now`: the records' deadlines are absolute against it.
-    pub fn snapshot_clock_ms(src: &[u8]) -> u64 {
-        if src.len() < SNAPSHOT_HDR_LEN {
-            return 0;
+/// An image of a [`KvStore`] being written ([`KvStore::image_begin`]).
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct ImageEncoder {
+    header: ImageHeader,
+    header_sent: bool,
+    /// The table slot the next step starts at.
+    slot: usize,
+    emitted: u32,
+}
+
+impl ImageEncoder {
+    pub const fn new() -> Self {
+        Self {
+            header: ImageHeader::EMPTY,
+            header_sent: false,
+            slot: 0,
+            emitted: 0,
         }
-        u64::from_le_bytes([
-            src[24], src[25], src[26], src[27], src[28], src[29], src[30], src[31],
-        ])
+    }
+}
+
+impl Default for ImageEncoder {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// An image being installed into a [`KvStore`]
+/// ([`KvStore::install_begin`]): `staged` holds the header or the one entry
+/// that straddles the chunks so far.
+#[repr(C)]
+pub struct ImageInstaller {
+    header: ImageHeader,
+    header_done: bool,
+    complete: bool,
+    entries: u32,
+    staged_len: usize,
+    staged: [u8; IMAGE_STEP_MIN],
+}
+
+impl ImageInstaller {
+    pub const fn new() -> Self {
+        Self {
+            header: ImageHeader::EMPTY,
+            header_done: false,
+            complete: false,
+            entries: 0,
+            staged_len: 0,
+            staged: [0; IMAGE_STEP_MIN],
+        }
     }
 
-    /// Restore state from a snapshot body produced by
-    /// `snapshot_encode`. The store is cleared first, so this is a
-    /// REPLACE (clustor's app-snapshot contract discards current
-    /// state), not a merge.
-    ///
-    /// Records are re-inserted through the normal hash/probe path so the
-    /// linear-probe invariants are rebuilt correctly rather than assumed
-    /// from slot positions; the per-record revision metadata is then
-    /// restored verbatim and `revision` is set last (plain inserts would
-    /// otherwise bump it).
-    ///
-    /// Returns false — leaving the store CLEARED — on a malformed body
-    /// (bad magic/format, truncation, over-long key/value, duplicate or
-    /// unindexable key). A partial restore must never be mistaken for a
-    /// good one; the caller fails closed and replays from the log.
-    pub fn snapshot_decode(&mut self, src: &[u8]) -> bool {
-        self.decode_records(src, true)
+    /// Copy from `data` at `at` until `want` bytes are staged: whether
+    /// they are.
+    fn stage(&mut self, data: &[u8], at: &mut usize, want: usize) -> bool {
+        let room = self.staged.iter_mut().take(want).skip(self.staged_len);
+        let mut took = 0usize;
+        for (d, b) in room.zip(data.iter().skip(*at)) {
+            *d = *b;
+            took += 1;
+        }
+        self.staged_len += took;
+        *at += took;
+        self.staged_len >= want
     }
+}
 
-    /// The records of a snapshot body into the store: cleared first when
-    /// `replace`, the body's revision adopted then; otherwise added to what
-    /// the store holds, its revision kept unless the body's is higher.
-    fn decode_records(&mut self, src: &[u8], replace: bool) -> bool {
-        if src.len() < SNAPSHOT_HDR_LEN {
-            return false;
-        }
-        let magic = u32::from_le_bytes([src[0], src[1], src[2], src[3]]);
-        let format = u16::from_le_bytes([src[4], src[5]]);
-        if magic != SNAPSHOT_MAGIC || !(1..=SNAPSHOT_FORMAT_VERSION).contains(&format) {
-            return false;
-        }
-        let fixed = if format == 1 {
-            SNAPSHOT_REC_FIXED_V1
-        } else {
-            SNAPSHOT_REC_FIXED
-        };
-        let revision = u64::from_le_bytes([
-            src[8], src[9], src[10], src[11], src[12], src[13], src[14], src[15],
-        ]);
-        let count = u32::from_le_bytes([src[16], src[17], src[18], src[19]]) as usize;
-        if count > MAX_KEYS {
-            return false;
-        }
-
-        let held_revision = self.revision;
-        if replace {
-            self.init();
-        }
-
-        let mut p = SNAPSHOT_HDR_LEN;
-        let mut done = 0usize;
-        while done < count {
-            if p + fixed > src.len() {
-                self.init();
-                return false;
-            }
-            let key_len = u16::from_le_bytes([src[p], src[p + 1]]) as usize;
-            let value_len =
-                u32::from_le_bytes([src[p + 2], src[p + 3], src[p + 4], src[p + 5]]) as usize;
-            let create_revision = u64::from_le_bytes([
-                src[p + 6],
-                src[p + 7],
-                src[p + 8],
-                src[p + 9],
-                src[p + 10],
-                src[p + 11],
-                src[p + 12],
-                src[p + 13],
-            ]);
-            let mod_revision = u64::from_le_bytes([
-                src[p + 14],
-                src[p + 15],
-                src[p + 16],
-                src[p + 17],
-                src[p + 18],
-                src[p + 19],
-                src[p + 20],
-                src[p + 21],
-            ]);
-            let version = u64::from_le_bytes([
-                src[p + 22],
-                src[p + 23],
-                src[p + 24],
-                src[p + 25],
-                src[p + 26],
-                src[p + 27],
-                src[p + 28],
-                src[p + 29],
-            ]);
-            let lease_id = u64::from_le_bytes([
-                src[p + 30],
-                src[p + 31],
-                src[p + 32],
-                src[p + 33],
-                src[p + 34],
-                src[p + 35],
-                src[p + 36],
-                src[p + 37],
-            ]);
-            let expiry_ms = u64::from_le_bytes([
-                src[p + 38],
-                src[p + 39],
-                src[p + 40],
-                src[p + 41],
-                src[p + 42],
-                src[p + 43],
-                src[p + 44],
-                src[p + 45],
-            ]);
-            let flags = if format == 1 { 0 } else { src[p + 46] };
-            p += fixed;
-
-            if key_len > MAX_KEY_LEN || value_len > MAX_VALUE_LEN {
-                self.init();
-                return false;
-            }
-            if p + key_len + value_len > src.len() {
-                self.init();
-                return false;
-            }
-            let key_end = p + key_len;
-            let val_end = key_end + value_len;
-
-            // Index through the normal probe path. A key already present
-            // means a duplicate in the body (corrupt); `Err(slot)` with a
-            // full table means unindexable. Both fail closed.
-            let slot = {
-                let key = &src[p..key_end];
-                match self.lookup(key) {
-                    Ok(_) => {
-                        self.init();
-                        return false;
-                    }
-                    Err(slot) => slot,
-                }
-            };
-            if self.records[slot].used {
-                self.init();
-                return false;
-            }
-
-            {
-                let (key, value) = src[p..val_end].split_at(key_len);
-                if !self.insert_fresh(slot, key, value) {
-                    self.init();
-                    return false;
-                }
-            }
-            // insert_fresh stamped fresh revisions; restore the originals.
-            let rec = &mut self.records[slot];
-            rec.create_revision = create_revision;
-            rec.mod_revision = mod_revision;
-            rec.version = version;
-            rec.lease_id = lease_id;
-            rec.expiry_ms = expiry_ms;
-            rec.flags = flags;
-
-            p = val_end;
-            done += 1;
-        }
-
-        // Set last: the inserts above each bumped `revision`.
-        self.revision = if replace {
-            revision
-        } else {
-            revision.max(held_revision)
-        };
-        true
+impl Default for ImageInstaller {
+    fn default() -> Self {
+        Self::new()
     }
 }
 
@@ -1330,38 +1270,60 @@ fn parse_decimal_i64(bytes: &[u8]) -> Option<i64> {
     if rest.is_empty() {
         return None;
     }
+    // Taken as it is signed: the least value has no positive twin.
     let mut acc: i64 = 0;
     for &b in rest {
         if !b.is_ascii_digit() {
             return None;
         }
-        acc = acc.checked_mul(10)?.checked_add((b - b'0') as i64)?;
+        let d = i64::from(b - b'0');
+        acc = acc.checked_mul(10)?;
+        acc = if neg {
+            acc.checked_sub(d)?
+        } else {
+            acc.checked_add(d)?
+        };
     }
-    Some(if neg { -acc } else { acc })
+    Some(acc)
+}
+
+/// A number as memcached reads one: digits alone, within 64 bits.
+fn parse_decimal_u64(bytes: &[u8]) -> Option<u64> {
+    if bytes.is_empty() {
+        return None;
+    }
+    let mut acc = 0u64;
+    for &b in bytes {
+        if !b.is_ascii_digit() {
+            return None;
+        }
+        acc = acc.checked_mul(10)?.checked_add(u64::from(b - b'0'))?;
+    }
+    Some(acc)
 }
 
 fn format_decimal_i64(n: i64, out: &mut [u8]) -> usize {
-    if n == 0 {
-        out[0] = b'0';
-        return 1;
+    if n < 0 {
+        out[0] = b'-';
+        return 1 + format_decimal_u64(n.unsigned_abs(), &mut out[1..]);
     }
-    let neg = n < 0;
-    let mut v: u64 = if neg { (-(n as i128)) as u64 } else { n as u64 };
-    let mut buf = [0u8; 32];
-    let mut idx = 32;
-    while v > 0 {
+    format_decimal_u64(n as u64, out)
+}
+
+fn format_decimal_u64(mut v: u64, out: &mut [u8]) -> usize {
+    let mut buf = [0u8; 20];
+    let mut idx = buf.len();
+    loop {
         idx -= 1;
         buf[idx] = b'0' + (v % 10) as u8;
         v /= 10;
+        if v == 0 {
+            break;
+        }
     }
-    let digits = 32 - idx;
-    let mut write_at = 0;
-    if neg {
-        out[0] = b'-';
-        write_at = 1;
-    }
-    out[write_at..write_at + digits].copy_from_slice(&buf[idx..]);
-    write_at + digits
+    let digits = buf.len() - idx;
+    out[..digits].copy_from_slice(&buf[idx..]);
+    digits
 }
 
 // ── Materializer: the physical provider beneath the interpreter ──────
@@ -1396,6 +1358,59 @@ pub struct RecMeta {
     pub commit_ts: u64,
     /// [`RECORD_MANIFEST`] when the value is a large value's manifest.
     pub flags: u8,
+}
+
+/// What a write states of its record, besides the value.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Attrs {
+    /// Absolute deadline on the committed clock (0: none).
+    pub expiry_ms: u64,
+    pub lease_id: u64,
+    pub flags: u8,
+}
+
+impl Attrs {
+    pub const NONE: Attrs = Attrs {
+        expiry_ms: 0,
+        lease_id: 0,
+        flags: 0,
+    };
+
+    /// What a write that says nothing of them leaves: the deadline and the
+    /// lease of the record it replaces. Not its flags: a value is written
+    /// afresh, and the write says what it is.
+    fn kept(old: Option<&RecMeta>) -> Attrs {
+        old.map_or(Attrs::NONE, |m| Attrs {
+            expiry_ms: m.expiry_ms,
+            lease_id: m.lease_id,
+            flags: 0,
+        })
+    }
+}
+
+/// The metadata of a write at `rev` over `old` (the live record it
+/// replaces).
+fn written(old: Option<&RecMeta>, attrs: Attrs, rev: u64, commit_ts: u64) -> RecMeta {
+    RecMeta {
+        create_revision: old.map_or(rev, |m| m.create_revision),
+        mod_revision: rev,
+        version: old.map_or(1, |m| m.version.saturating_add(1)),
+        lease_id: attrs.lease_id,
+        expiry_ms: attrs.expiry_ms,
+        commit_ts,
+        flags: attrs.flags,
+    }
+}
+
+/// What became of the op ([`Materializer::op_end`]).
+pub enum OpEnd {
+    /// It stands, and its answer with it.
+    Stands,
+    /// Nothing of it does. The code says why when the store knows better
+    /// than the op, which could only say that a write failed.
+    Refused(Option<u8>),
+    /// It met a full memtable, which has been emptied: apply it again.
+    Again,
 }
 
 /// Outcome of a live (expiry-filtered) point lookup.
@@ -1439,17 +1454,15 @@ pub enum HistOutcome {
 /// stamp identical `create_revision`/`mod_revision`/`version` values
 /// for identical command streams.
 ///
-/// Revision assignment (verified against the memory provider, which
-/// defines the byte contract): `insert_new`/`update_existing` claim
-/// ONE fresh revision per materialized write — so a single command
-/// may claim SEVERAL revisions (MSET claims one per pair, TXN one
-/// per mutating sub-op write) — while DELETE claims one shared
-/// revision for every tombstone it writes plus the single op-end
-/// bump, FLUSH one shared revision for all its tombstones, and
-/// `set_expiry` claims none (it rewrites a version in place). Replay
-/// idempotence on the disk provider keys off exactly this
-/// per-materialized-write assignment (see `DiskMaterializer`).
-pub trait Materializer {
+/// A write claims ONE fresh revision, or — inside a batch
+/// ([`begin_batch`](Materializer::begin_batch)) whose revision is taken —
+/// the batch's. A single command may so claim several (MSET one per pair,
+/// TXN one per op that writes).
+///
+/// Every op runs between [`op_begin`](Materializer::op_begin) and
+/// [`op_end`](Materializer::op_end): one that is refused leaves nothing of
+/// itself behind.
+pub trait Materializer: span_move::StoredWalk {
     /// Bind the canonical identity `(tenant, database, keyspace)`
     /// for the command about to be applied. Every physical key this
     /// materializer reads or writes until the next call is scoped to it,
@@ -1468,6 +1481,12 @@ pub trait Materializer {
     /// resolve path re-binds it per staged op from the resolve record.
     /// Default no-op keeps timestamp-less providers valid.
     fn set_commit_ts(&mut self, _ts: u64) {}
+    /// The timestamp bound by [`set_commit_ts`](Self::set_commit_ts). Read
+    /// back after a command, it says how far one that wrote for another
+    /// transaction moved it.
+    fn commit_ts(&self) -> u64 {
+        0
+    }
     /// The journal this command's watch events go to, when the host
     /// keeps one ([`EventJournal`]). Default: none.
     fn journal(&mut self) -> Option<&mut EventJournal> {
@@ -1493,10 +1512,15 @@ pub trait Materializer {
             k.whole(identity);
         }
     }
+    /// Begin an op at the committed clock `now_ms`.
+    fn op_begin(&mut self, op: u8, now_ms: u64);
+    /// End it: a `refused` one is undone whole.
+    fn op_end(&mut self, refused: bool) -> OpEnd;
+    /// Is an op in flight?
+    fn in_op(&self) -> bool;
     /// Current engine revision (returned in `MSG_KV_APPLIED`).
     fn revision(&self) -> u64;
-    /// Bump the engine revision without writing a record (the DELETE
-    /// batch-end / FLUSH bump).
+    /// Claim a revision without writing a record.
     fn bump_revision(&mut self);
     /// Open a write batch: every write until [`end_batch`](Self::end_batch)
     /// takes ONE revision (the first write's), as etcd's Txn commits.
@@ -1504,30 +1528,18 @@ pub trait Materializer {
     /// Close the write batch.
     fn end_batch(&mut self);
     /// Live point lookup: newest version, expired records reported
-    /// `Absent` (the memory provider also lazily reclaims the slot —
-    /// a physical, non-observable difference).
+    /// `Absent`. Changes nothing: a read runs on whichever replica answers
+    /// it, and is in no log.
     fn get_live(&mut self, key: &[u8], now_ms: u64, val_out: &mut [u8]) -> GetOutcome;
-    /// Create a record that does not currently exist: fresh meta
-    /// (`create = mod = new revision`, `version = 1`), bumps the
-    /// engine revision. `false` = capacity/fault (caller fails closed).
-    fn insert_new(&mut self, key: &[u8], value: &[u8]) -> bool;
-    /// Overwrite an existing record's value: bumps the engine
-    /// revision, `mod = new revision`, `version += 1`, preserves
-    /// `create_revision`/`lease`/`expiry`.
-    fn update_existing(&mut self, key: &[u8], value: &[u8]) -> bool;
-    /// Set the absolute expiry deadline without touching revisions.
-    fn set_expiry(&mut self, key: &[u8], expiry_ms: u64) -> bool;
-    /// Set the lease a live record is attached to (0 = none) without
-    /// touching revisions; the put that carries it has already bumped them.
-    fn set_lease(&mut self, key: &[u8], lease_id: u64) -> bool;
-    /// Set a live record's flags ([`RECORD_MANIFEST`]) without touching
-    /// revisions; the write that carries them has already bumped them.
-    fn set_flags(&mut self, key: &[u8], flags: u8) -> bool;
+    /// Write `key`, over the live record `old` (`None`: it is absent), as
+    /// `attrs` states it. `false` when it was refused, the op's end
+    /// ([`op_end`](Self::op_end)) saying why.
+    fn write(&mut self, key: &[u8], value: &[u8], old: Option<&RecMeta>, attrs: Attrs) -> bool;
     /// Write one of the store's own bookkeeping records (large values'
     /// chunks and their references) as part of the op in progress: at the
     /// revision it takes (batch-aware — every such write of one op shares
-    /// it). One op never writes a bookkeeping key twice with different
-    /// kinds: a disk store holds one version per key and revision.
+    /// it). One op never both writes and removes a bookkeeping key: a disk
+    /// store holds one version per key and revision.
     fn put_meta(&mut self, key: &[u8], value: &[u8]) -> bool;
     /// Remove a bookkeeping record the same way.
     fn remove_meta(&mut self, key: &[u8]) -> bool;
@@ -1546,12 +1558,10 @@ pub trait Materializer {
     /// The revision the op in progress writes at: the batch's, once taken,
     /// else the next.
     fn op_revision(&self) -> u64;
-    /// Remove a live record. Expiry-filtered: DELETE of an expired key
-    /// reports `false` (the key is logically gone — Redis semantics —
-    /// and the count must be a function of logical state, never of
-    /// whether a physical reap happened to run first). Does not bump
-    /// the revision; the interpreter bumps once per DELETE op that
-    /// removed anything. `None` = provider fault.
+    /// Remove a live record, at the revision the op writes at. DELETE of an
+    /// expired key reports `false`: the key is logically gone, and the
+    /// count must be a function of logical state, never of whether a
+    /// physical reap happened to run first. `None`: refused.
     fn remove(&mut self, key: &[u8], now_ms: u64) -> Option<bool>;
     /// The SCAN/RANGE op. Cursor semantics are provider-defined
     /// (opaque to clients per the redis SCAN contract): the memory
@@ -1567,9 +1577,8 @@ pub trait Materializer {
     /// Walk the live keys of `[start, end)` (an empty `end` is unbounded
     /// above) as of `at_rev` (0 = the current revision), calling
     /// `f(user_key, value, meta)` for each until it returns `false`.
-    /// The order is the provider's ([`walk_sorted`](Self::walk_sorted)
-    /// says whether it is ascending key order). Returns `KV_RESULT_OK`,
-    /// or `KV_RESULT_COMPACTED` when `at_rev` is below what the provider
+    /// Ascending key order on every provider: what a bounded walk takes is
+    /// a function of the store's contents alone. Returns `KV_RESULT_OK`, or `KV_RESULT_COMPACTED` when `at_rev` is below what the provider
     /// retains, or `KV_RESULT_INTERNAL` on a fault. The shared
     /// [`KV_OP_RANGE_META`] op is built on it.
     fn walk_live_meta<F: FnMut(&[u8], &[u8], &RecMeta) -> bool>(
@@ -1580,12 +1589,6 @@ pub trait Materializer {
         now_ms: u64,
         f: F,
     ) -> u8;
-    /// Whether [`walk_live_meta`](Self::walk_live_meta) walks in
-    /// ascending key order (the disk provider's sorted runs do; the
-    /// memory provider's hash slots do not).
-    fn walk_sorted(&self) -> bool {
-        false
-    }
     /// The SCAN_VERSIONS op: every version in a span whose revision
     /// falls in `(from, to]`, tombstones included. Same
     /// `(result_code, len)` shape, with a `KV_RESULT_VERSIONS` body,
@@ -1609,16 +1612,10 @@ pub trait Materializer {
     /// FLUSHDB: drop every record and bump the revision once.
     fn flush_all(&mut self) -> bool;
 
-    /// Record slots the provider can still accept as NEW keys. The txn
-    /// interpreter reads this to keep `KV_OP_TXN` all-or-nothing: it
-    /// refuses a multi-put transaction whose inserts would not all fit
-    /// BEFORE applying any op, rather than tearing at the put that fills
-    /// the store (an INSERT that wrote its row but not its index entry
-    /// would corrupt the secondary index). Chunk uploads and the chunk
-    /// sweep read it the same way ([`SWEEP_ROOM`]). Providers with no
-    /// fixed ceiling — the disk store — return `usize::MAX` and are never
-    /// pre-flighted.
-    fn free_slots(&self) -> usize {
+    /// Records the provider can still take as NEW keys at the committed
+    /// clock. A chunk upload, the chunk sweep ([`SWEEP_ROOM`]) and a restore
+    /// ask it before they write. The disk store has no fixed number.
+    fn free_slots(&mut self) -> usize {
         usize::MAX
     }
 
@@ -1804,6 +1801,91 @@ pub fn apply_mat_ctx<M: Materializer>(
     now_ms: u64,
     policy: ReadPolicy,
 ) -> (u8, usize) {
+    if let Some(code) = span_move::refusal(store, op, body) {
+        return (code, 0);
+    }
+    if store.in_op() {
+        // Part of the op in flight, which stands or falls whole.
+        return dispatch(store, op, body, out_body, now_ms, policy);
+    }
+    let identity = store.key_identity();
+    let events = store.journal().map_or((0, false), |j| (j.len, j.overflow));
+    let keys = store.keylog().map_or((0, false), |k| (k.len, k.overflow));
+    loop {
+        store.op_begin(op, now_ms);
+        let (code, len) = dispatch(store, op, body, out_body, now_ms, policy);
+        let end = store.op_end(refused(code, len));
+        // An op that gave up part-way may have left either bound elsewhere.
+        store.set_key_identity(identity.0, identity.1, identity.2);
+        if matches!(end, OpEnd::Stands) {
+            return (code, len);
+        }
+        if let Some(j) = store.journal() {
+            (j.len, j.overflow) = events;
+        }
+        if let Some(k) = store.keylog() {
+            (k.len, k.overflow) = keys;
+        }
+        match end {
+            OpEnd::Refused(Some(why)) if code == KV_RESULT_INTERNAL => return (why, 0),
+            OpEnd::Again => {}
+            _ => return (code, len),
+        }
+    }
+}
+
+/// Does an answer say the op did nothing? Such an op leaves nothing behind.
+/// (A manifest's bytes come back as `KV_RESULT_MANIFEST` too; refused, it
+/// has none.)
+const fn refused(code: u8, len: usize) -> bool {
+    match code {
+        KV_RESULT_MANIFEST => len == 0,
+        KV_RESULT_NOT_FOUND
+        | KV_RESULT_EXISTS
+        | KV_RESULT_WRONG_TYPE
+        | KV_RESULT_CAS_FAILED
+        | KV_RESULT_QUOTA
+        | KV_RESULT_DIRTY_EPOCH
+        | KV_RESULT_COMPACTED
+        | KV_RESULT_TXN_PENDING
+        | KV_RESULT_FUTURE_REV
+        | KV_RESULT_DUPLICATE
+        | KV_RESULT_TOO_LARGE
+        | KV_RESULT_BAD_CHUNK
+        | KV_RESULT_MISSING_CHUNK
+        | KV_RESULT_RESERVED
+        | KV_RESULT_UNSUPPORTED
+        | KV_RESULT_INTERNAL => true,
+        _ => false,
+    }
+}
+
+/// Is a refusal one a single-key op gives for what it found, having written
+/// nothing — an answer of its own within a transaction, where any other
+/// (no room, a fault, a malformed op) refuses the transaction whole?
+const fn refused_for_state(code: u8) -> bool {
+    matches!(
+        code,
+        KV_RESULT_NOT_FOUND
+            | KV_RESULT_WRONG_TYPE
+            | KV_RESULT_CAS_FAILED
+            | KV_RESULT_COMPACTED
+            | KV_RESULT_TXN_PENDING
+            | KV_RESULT_FUTURE_REV
+            | KV_RESULT_MANIFEST
+            | KV_RESULT_BAD_CHUNK
+            | KV_RESULT_MISSING_CHUNK
+    )
+}
+
+fn dispatch<M: Materializer>(
+    store: &mut M,
+    op: u8,
+    body: &[u8],
+    out_body: &mut [u8],
+    now_ms: u64,
+    policy: ReadPolicy,
+) -> (u8, usize) {
     // Snapshot policy redirects the plain read ops onto the historical
     // path. Writes are unaffected: a mutation is ordered by consensus,
     // never by a read timestamp.
@@ -1835,6 +1917,14 @@ pub fn apply_mat_ctx<M: Materializer>(
         KV_OP_GET_CHUNK => apply_get_chunk(store, body, out_body, now_ms),
         KV_OP_CHUNK_SWEEP => batched(store, |s| apply_chunk_sweep(s, body, out_body, now_ms)),
         KV_OP_DELETE => batched(store, |s| apply_delete(s, body, out_body, now_ms)),
+        types::KV_OP_SPAN_GATE => batched(store, |s| {
+            span_move::apply_span_gate(s, body, out_body, now_ms)
+        }),
+        types::KV_OP_SPAN_READ => span_move::apply_span_read(store, body, out_body, now_ms),
+        types::KV_OP_SPAN_WRITE => batched(store, |s| {
+            span_move::apply_span_write(s, body, out_body, now_ms)
+        }),
+        types::KV_OP_PART => batched(store, |s| span_move::apply_part(s, body, out_body, now_ms)),
         KV_OP_INCR => apply_incr_or_decr(store, body, out_body, true, now_ms),
         KV_OP_DECR => apply_incr_or_decr(store, body, out_body, false, now_ms),
         KV_OP_APPEND => apply_append(store, body, out_body, now_ms),
@@ -1860,7 +1950,15 @@ pub fn apply_mat_ctx<M: Materializer>(
             store.end_batch();
             r
         }
-        KV_OP_SCAN_VERSIONS => store.scan_versions_op(body, out_body),
+        KV_OP_SCAN_VERSIONS => {
+            let settles = parse_scan_versions_body(body)
+                .is_some_and(|w| w.flags & types::VERSIONS_FLAG_SETTLE != 0);
+            match settles.then(|| oldest_intent(store, out_body, now_ms)) {
+                Some(Some(Some(len))) => (KV_RESULT_TXN_PENDING, len),
+                Some(None) => (KV_RESULT_INTERNAL, 0),
+                _ => store.scan_versions_op(body, out_body),
+            }
+        }
         KV_OP_SNAPSHOT_VERSIONS => store.snapshot_versions_op(body, out_body, now_ms),
         KV_OP_GET_AT => apply_get_at(store, body, out_body, now_ms),
         KV_OP_SCAN_AT => apply_scan_at(store, body, out_body, now_ms),
@@ -1872,6 +1970,14 @@ pub fn apply_mat_ctx<M: Materializer>(
         KV_OP_IDEMPOTENT => apply_idempotent(store, body, out_body, now_ms),
         KV_OP_IDEMPOTENT_LOOKUP => apply_idempotent_lookup(store, body, out_body, now_ms),
         KV_OP_FLUSH => {
+            // A staged write is its transaction's to drop: flushed, half of
+            // one that commits would be lost.
+            match intent_here(store, out_body, now_ms) {
+                Some(None) => {}
+                Some(Some(len)) => return (KV_RESULT_TXN_PENDING, len),
+                None => return (KV_RESULT_INTERNAL, 0),
+            }
+            store.note_whole();
             if store.flush_all() {
                 (KV_RESULT_OK, 0)
             } else {
@@ -1930,6 +2036,10 @@ pub const fn implements(op: u8) -> bool {
             | KV_OP_IDEMPOTENT
             | KV_OP_IDEMPOTENT_LOOKUP
             | KV_OP_FLUSH
+            | types::KV_OP_SPAN_GATE
+            | types::KV_OP_SPAN_READ
+            | types::KV_OP_SPAN_WRITE
+            | types::KV_OP_PART
     )
 }
 
@@ -1937,17 +2047,6 @@ pub const fn implements(op: u8) -> bool {
 /// Records with `expiry_ms == 0` never expire.
 fn is_expired(record: &KvRecord, now_ms: u64) -> bool {
     record.expiry_ms != 0 && now_ms >= record.expiry_ms
-}
-
-/// Filter `lookup_present` through the TTL gate: if the slot is
-/// present but expired, lazily delete it and report not-found.
-fn lookup_live(store: &mut KvStore, key: &[u8], now_ms: u64) -> Option<usize> {
-    let idx = store.lookup_present(key)?;
-    if is_expired(&store.records[idx], now_ms) {
-        let _ = store.delete_at(idx);
-        return None;
-    }
-    Some(idx)
 }
 
 // ── Memory materializer (the historical KvStore behaviour) ───────────
@@ -1987,6 +2086,43 @@ impl Materializer for KvStore {
         self.pending_commit_ts = ts;
     }
 
+    fn commit_ts(&self) -> u64 {
+        self.pending_commit_ts
+    }
+
+    fn op_begin(&mut self, op: u8, now_ms: u64) {
+        self.in_op = true;
+        self.now_ms = now_ms;
+        self.refusal = 0;
+        self.batch = 0;
+        // An op that only removes checks itself before it starts, and
+        // nothing can refuse it then: it takes no before-images.
+        self.undo.on = !matches!(
+            op,
+            KV_OP_DELETE | KV_OP_DELETE_META | KV_OP_LEASE_REVOKE | KV_OP_CHUNK_SWEEP | KV_OP_FLUSH
+        );
+        self.undo.len = 0;
+        self.undo.revision = self.revision;
+        self.undo.compact_rev = self.compact_rev;
+    }
+
+    fn op_end(&mut self, refused: bool) -> OpEnd {
+        self.in_op = false;
+        self.batch = 0;
+        if !refused {
+            self.undo.on = false;
+            return OpEnd::Stands;
+        }
+        if self.undo.on {
+            self.roll_back();
+        }
+        OpEnd::Refused((self.refusal != 0).then_some(self.refusal))
+    }
+
+    fn in_op(&self) -> bool {
+        self.in_op
+    }
+
     fn revision(&self) -> u64 {
         self.revision
     }
@@ -2004,11 +2140,10 @@ impl Materializer for KvStore {
     }
 
     fn get_live(&mut self, key: &[u8], now_ms: u64, val_out: &mut [u8]) -> GetOutcome {
-        let mut kbuf = [0u8; MAX_KEY_LEN];
-        let Some(key) = self.compose_key(key, &mut kbuf) else {
-            return GetOutcome::Absent;
-        };
-        let Some(idx) = lookup_live(self, key, now_ms) else {
+        let Some(idx) = self
+            .user_lookup_present(key)
+            .filter(|&i| !is_expired(&self.records[i], now_ms))
+        else {
             return GetOutcome::Absent;
         };
         let r = &self.records[idx];
@@ -2019,172 +2154,53 @@ impl Materializer for KvStore {
         val_out[..n].copy_from_slice(r.value_bytes());
         GetOutcome::Found {
             value_len: n,
-            meta: RecMeta {
-                create_revision: r.create_revision,
-                mod_revision: r.mod_revision,
-                version: r.version,
-                lease_id: r.lease_id,
-                expiry_ms: r.expiry_ms,
-                commit_ts: r.commit_ts,
-                flags: r.flags,
-            },
+            meta: r.meta(),
         }
     }
 
-    fn insert_new(&mut self, key: &[u8], value: &[u8]) -> bool {
-        let user = key;
+    fn write(&mut self, key: &[u8], value: &[u8], old: Option<&RecMeta>, attrs: Attrs) -> bool {
         let rev = self.op_revision();
-        let mut kbuf = [0u8; MAX_KEY_LEN];
-        let Some(key) = self.compose_key(key, &mut kbuf) else {
+        let meta = written(old, attrs, rev, self.pending_commit_ts);
+        if !self.store_record(key, value, &meta) {
             return false;
-        };
-        let done = match self.lookup(key) {
-            // The interpreter only inserts keys it just observed as
-            // absent; a present key here is a logic fault — fail closed.
-            Ok(_) => false,
-            Err(idx) => self.insert_fresh(idx, key, value),
-        };
-        if done {
-            self.note_key(rev, KEY_CREATED, user);
         }
-        done
-    }
-
-    fn update_existing(&mut self, key: &[u8], value: &[u8]) -> bool {
-        let user = key;
-        let rev = self.op_revision();
-        let mut kbuf = [0u8; MAX_KEY_LEN];
-        let Some(key) = self.compose_key(key, &mut kbuf) else {
-            return false;
+        self.advance_revision();
+        let hint = if old.is_some() {
+            KEY_MODIFIED
+        } else {
+            KEY_CREATED
         };
-        let done = match self.lookup(key) {
-            Ok(idx) => self.update_value(idx, value),
-            Err(_) => false,
-        };
-        if done {
-            self.note_key(rev, KEY_MODIFIED, user);
-        }
-        done
-    }
-
-    fn set_expiry(&mut self, key: &[u8], expiry_ms: u64) -> bool {
-        let mut kbuf = [0u8; MAX_KEY_LEN];
-        let Some(key) = self.compose_key(key, &mut kbuf) else {
-            return false;
-        };
-        match self.lookup_present(key) {
-            Some(idx) => {
-                self.records[idx].expiry_ms = expiry_ms;
-                true
-            }
-            None => false,
-        }
-    }
-
-    fn set_lease(&mut self, key: &[u8], lease_id: u64) -> bool {
-        let mut kbuf = [0u8; MAX_KEY_LEN];
-        let Some(key) = self.compose_key(key, &mut kbuf) else {
-            return false;
-        };
-        match self.lookup_present(key) {
-            Some(idx) => {
-                self.records[idx].lease_id = lease_id;
-                true
-            }
-            None => false,
-        }
-    }
-
-    fn set_flags(&mut self, key: &[u8], flags: u8) -> bool {
-        let mut kbuf = [0u8; MAX_KEY_LEN];
-        let Some(key) = self.compose_key(key, &mut kbuf) else {
-            return false;
-        };
-        match self.lookup_present(key) {
-            Some(idx) => {
-                self.records[idx].flags = flags;
-                true
-            }
-            None => false,
-        }
+        self.note_key(rev, hint, key);
+        true
     }
 
     fn put_meta(&mut self, key: &[u8], value: &[u8]) -> bool {
-        let mut kbuf = [0u8; MAX_KEY_LEN];
-        let Some(key) = self.compose_key(key, &mut kbuf) else {
-            return false;
-        };
-        if value.len() > MAX_VALUE_LEN {
+        let meta = written(None, Attrs::NONE, self.op_revision(), 0);
+        if !self.store_record(key, value, &meta) {
             return false;
         }
-        let idx = match self.lookup(key) {
-            Ok(idx) => idx,
-            Err(slot) if !self.records[slot].used => {
-                let r = &mut self.records[slot];
-                r.used = true;
-                r.key_len = key.len() as u16;
-                r.key[..key.len()].copy_from_slice(key);
-                r.version = 0;
-                r.lease_id = 0;
-                r.expiry_ms = 0;
-                r.commit_ts = 0;
-                r.flags = 0;
-                r.create_revision = 0;
-                self.used_count += 1;
-                slot
-            }
-            Err(_) => return false,
-        };
-        let rev = self.advance_revision();
-        let r = &mut self.records[idx];
-        if r.create_revision == 0 {
-            r.create_revision = rev;
-        }
-        r.value_len = value.len() as u32;
-        r.value[..value.len()].copy_from_slice(value);
-        r.mod_revision = rev;
-        r.version = r.version.saturating_add(1);
+        self.advance_revision();
         true
     }
 
     fn remove_meta(&mut self, key: &[u8]) -> bool {
-        let mut kbuf = [0u8; MAX_KEY_LEN];
-        let Some(key) = self.compose_key(key, &mut kbuf) else {
-            return false;
-        };
-        match self.lookup_present(key) {
+        match self.user_lookup_present(key) {
             Some(idx) => {
+                if !self.delete_at(idx) {
+                    return false;
+                }
                 self.advance_revision();
-                self.delete_at(idx)
+                true
             }
             None => true,
         }
     }
 
     fn import_exact(&mut self, key: &[u8], value: &[u8], meta: &RecMeta) -> bool {
-        let user = key;
-        let mut kbuf = [0u8; MAX_KEY_LEN];
-        let Some(key) = self.compose_key(key, &mut kbuf) else {
-            return false;
-        };
-        let Err(idx) = self.lookup(key) else {
-            return false; // the caller found it absent: a logic fault
-        };
-        // `insert_fresh` claims a revision; the import claims none.
-        let (revision, batch) = (self.revision, self.batch);
-        if !self.insert_fresh(idx, key, value) {
+        if !self.store_record(key, value, meta) {
             return false;
         }
-        self.revision = revision;
-        self.batch = batch;
-        let r = &mut self.records[idx];
-        r.create_revision = meta.create_revision;
-        r.mod_revision = meta.mod_revision;
-        r.version = meta.version;
-        r.lease_id = meta.lease_id;
-        r.flags = meta.flags;
-        r.commit_ts = meta.commit_ts;
-        self.note_key(meta.mod_revision, KEY_CREATED, user);
+        self.note_key(meta.mod_revision, KEY_CREATED, key);
         true
     }
 
@@ -2205,20 +2221,18 @@ impl Materializer for KvStore {
     }
 
     fn remove(&mut self, key: &[u8], now_ms: u64) -> Option<bool> {
-        let user = key;
-        let rev = self.op_revision();
-        let mut kbuf = [0u8; MAX_KEY_LEN];
-        let Some(key) = self.compose_key(key, &mut kbuf) else {
+        let Some(idx) = self
+            .user_lookup_present(key)
+            .filter(|&i| !is_expired(&self.records[i], now_ms))
+        else {
             return Some(false);
         };
-        let removed = match lookup_live(self, key, now_ms) {
-            Some(idx) => self.delete_at(idx),
-            None => false,
-        };
-        if removed {
-            self.note_key(rev, KEY_DELETED, user);
+        if !self.delete_at(idx) {
+            return None;
         }
-        Some(removed)
+        let rev = self.advance_revision();
+        self.note_key(rev, KEY_DELETED, key);
+        Some(true)
     }
 
     fn scan_op(&mut self, body: &[u8], out: &mut [u8], now_ms: u64) -> (u8, usize) {
@@ -2247,26 +2261,21 @@ impl Materializer for KvStore {
         if at_rev != 0 && at_rev < self.revision {
             return KV_RESULT_COMPACTED;
         }
-        for idx in 0..MAX_KEYS {
-            let record = &self.records[idx];
-            if !record.used || is_expired(record, now_ms) {
-                continue;
+        let mut order = [0u16; MAX_KEYS];
+        let mut n = 0usize;
+        for (idx, r) in self.records.iter().enumerate() {
+            let user = r.key_bytes().strip_prefix(&self.key_identity[..]);
+            let spanned = user.is_some_and(|k| k >= start && (end.is_empty() || k < end));
+            if r.used && spanned && !is_expired(r, now_ms) {
+                order[n] = idx as u16;
+                n += 1;
             }
-            let Some(key) = record.key_bytes().strip_prefix(&self.key_identity[..]) else {
-                continue;
-            };
-            if key < start || (!end.is_empty() && key >= end) {
-                continue;
-            }
-            let meta = RecMeta {
-                create_revision: record.create_revision,
-                mod_revision: record.mod_revision,
-                version: record.version,
-                lease_id: record.lease_id,
-                expiry_ms: record.expiry_ms,
-                commit_ts: record.commit_ts,
-                flags: record.flags,
-            };
+        }
+        sort_slots_by_key(&self.records, &mut order[..n]);
+        for &idx in &order[..n] {
+            let record = &self.records[usize::from(idx)];
+            let key = record.key_bytes().get(IDENT_LEN..).unwrap_or(&[]);
+            let meta = record.meta();
             if !f(key, record.value_bytes(), &meta) {
                 break;
             }
@@ -2323,7 +2332,7 @@ impl Materializer for KvStore {
                     }
                 };
                 let in_span = key >= start && (end.is_empty() || key < end);
-                if in_span {
+                if in_span && !is_txn_state(key) {
                     let val = record.value_bytes();
                     let need = 8 + 8 + 1 + 2 + key.len() + 4 + val.len();
                     if out_off + need > out.len() {
@@ -2362,41 +2371,24 @@ impl Materializer for KvStore {
     }
 
     fn flush_all(&mut self) -> bool {
-        self.note_whole();
-        // FLUSH clears THIS identity's keys only. Delete every slot
-        // whose stored key carries the current identity prefix; the
-        // probe-chain compaction in `delete_at` keeps the table valid as
-        // we go, so re-scan from the top after each removal.
-        loop {
-            let mut hit: Option<usize> = None;
-            let mut i = 0;
-            while i < MAX_KEYS {
-                if self.records[i].used
-                    && self.records[i]
-                        .key_bytes()
-                        .starts_with(&self.key_identity[..])
-                {
-                    hit = Some(i);
-                    break;
-                }
+        // THIS identity's keys only. A release moves records behind the
+        // slot into it, never before it: one pass meets every record.
+        let mut i = 0;
+        while i < MAX_KEYS {
+            let r = &self.records[i];
+            if r.used && r.key_bytes().starts_with(&self.key_identity[..]) {
+                self.release_slot(i);
+            } else {
                 i += 1;
             }
-            match hit {
-                Some(idx) => {
-                    self.delete_at(idx);
-                }
-                None => break,
-            }
         }
-        self.revision = self.revision.wrapping_add(1);
+        self.advance_revision();
         true
     }
 
-    /// The fixed-size hash table has `MAX_KEYS` slots; `used_count`
-    /// tracks the live ones, so the remainder is what a txn's inserts
-    /// may still claim.
-    fn free_slots(&self) -> usize {
-        (MAX_KEYS as u32).saturating_sub(self.used_count) as usize
+    fn free_slots(&mut self) -> usize {
+        self.reap_all(self.now_ms);
+        MAX_KEYS.saturating_sub(self.used_count as usize)
     }
 
     /// The memory provider holds ONLY current values, so the oldest
@@ -2699,59 +2691,19 @@ const DISK_COMPACT_STEP_CAP: u32 = 512;
 /// quarantines/recovers — an error is never downgraded to an
 /// empty/absent result.
 ///
-/// ## Replay idempotence across the recovery boundary
+/// ## After a restart
 ///
-/// After `recover()` the materialization already reflects every write
-/// with an assigned revision `<= replay_floor` (the recovered
-/// `highest_revision`), and the WAL then re-feeds the committed
-/// command stream from the start. The engine re-runs every replayed
-/// command IN FULL — the revision counter, control flow and expiry
-/// bookkeeping advance exactly as they did originally — while this
-/// provider makes the physical side idempotent:
-///
-/// - **Reads are as-of**: while `revision < replay_floor`, every
-///   lookup/scan is served at MVCC revision = the current engine
-///   revision, so a replayed command observes exactly the state its
-///   original execution observed (this is what keeps data-dependent
-///   control flow — INCR arithmetic, NX/XX, CAS witnesses, TXN
-///   branches — deterministic). Requires history retention at or
-///   below the replay window: the compaction floor must not have
-///   advanced past un-replayed history (the GC-floor contract ties
-///   floor advancement to durable snapshot coverage).
-/// - **Writes below the floor are suppressed** (`ts < replay_floor`):
-///   the flush order guarantees every distinct-revision write below
-///   the recovered high-water is already durable (flush persists the
-///   whole memtable, and writes are revision-ordered), so re-applying
-///   is pure churn.
-/// - **Writes AT the floor re-apply idempotently** (`ts ==
-///   replay_floor`): several sibling writes can share one revision
-///   (multi-key DELETE / FLUSH tombstones — see the revision
-///   assignment note on `Materializer`), and an in-line flush between
-///   siblings can persist some but not all of them. Re-applying is an
-///   exact-encoded-key overwrite (deterministic replay per the
-///   provider contract) for the persisted ones and heals the lost
-///   ones.
-/// - **Same-revision overwrites** (`set_expiry` rewrites a version in
-///   place, claiming no new revision) are never ts-suppressed: the
-///   as-of read plus the existing equality short-circuit skips them
-///   when the materialized bytes already match and re-issues them
-///   when a crash lost the overwrite.
-///
-/// Caveat (pre-existing, shared with the memory provider's
-/// replay-from-empty path): `now_ms` during replay is the CURRENT
-/// clock, so TTL decisions can drift from the original execution for
-/// records whose deadline falls inside the outage window.
+/// A manifest is published at a position between two ops and says which
+/// (`AppliedMeta`), so the log's next entry applies to exactly the store it
+/// first applied to. An op is never published in part: one that finds the
+/// memtable full is undone before room is made for it. The one op that may
+/// write more than a memtable holds, `FLUSH`, only removes: begun again, it
+/// goes on from what it had removed.
 pub struct DiskMaterializer<'a, S: RunStorage> {
     pub store: DiskStore<'a, S>,
     /// Engine revision mirror (seed from `DiskState::highest_revision`
     /// after `recover()`/install; read back after each command).
     pub revision: u64,
-    /// Recovered high-water revision: writes with an assigned
-    /// revision strictly below it are already materialized and are
-    /// suppressed during WAL replay; reads while `revision <
-    /// replay_floor` are served as-of the current engine revision.
-    /// `0` = fresh store, no replay window.
-    pub replay_floor: u64,
     /// Advisory: the provider wants a flush cycle (memtable at the
     /// high-water mark). The hosting module drives `store.flush()` at
     /// a step boundary.
@@ -2762,11 +2714,10 @@ pub struct DiskMaterializer<'a, S: RunStorage> {
     /// stamped into every version this command writes. Per-command
     /// state like `key_identity`, never persisted on its own.
     pub pending_commit_ts: u64,
-    /// Latched RETRYABLE refusal: the memtable filled while a chunked
-    /// flush was already draining it. Distinct from `fault` — nothing
-    /// is wrong with the store, the write simply arrived during the
-    /// one window where no more room can be made. The hosting module
-    /// counts it as flush backpressure.
+    /// The op found no room in the memtable, and none could be made for it
+    /// now: a flush is on its way, or the device deferred a call. Nothing is
+    /// wrong, and nothing of the op stands: the host applies it again once
+    /// the store has moved.
     pub backpressure: bool,
     /// The revision this command's reply is AS-OF, when that differs
     /// from the engine revision: a version scan pins its window ceiling
@@ -2789,17 +2740,22 @@ pub struct DiskMaterializer<'a, S: RunStorage> {
     /// Where this command's changed keys are staged, when the host serves a
     /// store provider.
     pub keylog: Option<&'a mut KeyLog>,
+    /// Where the op in flight began, to undo it to.
+    mark: Option<(disk_store::ApplyMark, u64)>,
+    /// The op met a full memtable.
+    full: bool,
+    /// Why the op could not write (0: no such reason).
+    refusal: u8,
 }
 
 impl<'a, S: RunStorage> DiskMaterializer<'a, S> {
-    pub fn new(store: DiskStore<'a, S>, revision: u64, replay_floor: u64) -> Self {
+    pub fn new(store: DiskStore<'a, S>, revision: u64) -> Self {
         // One command, one memo. Clearing here means the memo can never
         // outlive the command that filled it.
         store.state.memo_clear();
         Self {
             store,
             revision,
-            replay_floor,
             flush_wanted: false,
             fault: false,
             backpressure: false,
@@ -2809,6 +2765,9 @@ impl<'a, S: RunStorage> DiskMaterializer<'a, S> {
             batch: 0,
             events: None,
             keylog: None,
+            mark: None,
+            full: false,
+            refusal: 0,
         }
     }
 
@@ -2822,10 +2781,25 @@ impl<'a, S: RunStorage> DiskMaterializer<'a, S> {
         }
     }
 
-    fn batch_taken(&mut self) {
+    /// The op wrote at `ts`.
+    fn claim(&mut self, ts: u64) {
+        self.revision = ts;
         if self.batch == 1 {
             self.batch = 2;
         }
+    }
+
+    /// Write one record whole, as `meta` states it.
+    fn put_record(&mut self, key: &[u8], value: &[u8], meta: &RecMeta) -> bool {
+        if key.len() > MAX_COMMAND_KEY || value.len() > MAX_VALUE_LEN {
+            self.refusal = KV_RESULT_TOO_LARGE;
+            return false;
+        }
+        let mut payload = [0u8; disk_store::MAX_VALUE_LEN];
+        encode_disk_meta(&mut payload, meta);
+        let n = DISK_META_LEN + value.len();
+        payload[DISK_META_LEN..n].copy_from_slice(value);
+        self.put_version(key, meta.mod_revision, ValueKind::Value, &payload[..n])
     }
 
     /// The identity span `[prefix, successor)` for scans this identity
@@ -2838,43 +2812,14 @@ impl<'a, S: RunStorage> DiskMaterializer<'a, S> {
         (lo, hi)
     }
 
-    /// True while replayed committed commands are being re-run over
-    /// an already-materialized prefix.
-    fn in_replay(&self) -> bool {
-        self.revision < self.replay_floor
-    }
-
-    /// The MVCC revision reads must be served at: as-of the current
-    /// engine revision inside the replay window, latest (`0`)
-    /// otherwise. Callers must special-case `revision == 0` inside
-    /// the window (nothing exists before the first committed write,
-    /// but the provider treats `0` as "latest").
-    fn read_revision(&self) -> u64 {
-        if self.in_replay() {
-            self.revision
-        } else {
-            0
-        }
-    }
-
-    /// Make room for one more batch: flush the memtable; if the run
-    /// set is full, drive a same-floor compaction to completion
-    /// (bounded by the provider's fixed capacities — see
-    /// `DISK_COMPACT_STEP_CAP`) and flush again. `false` latches
-    /// `fault`.
+    /// Empty the memtable: flush it; if the run set is full, drive a
+    /// same-floor compaction to completion (bounded by the provider's fixed
+    /// capacities — see `DISK_COMPACT_STEP_CAP`) and flush again. `false`
+    /// latches `fault` or `backpressure`.
     fn make_room(&mut self) -> bool {
-        // A chunked flush is already working on this memtable. Running
-        // an unbounded `flush()` here would re-create the exact defect
-        // chunking exists to remove — a whole-memtable write inside one
-        // command step — and it would collide with the in-flight run
-        // besides. The memtable genuinely being at capacity while a
-        // flush is mid-flight IS backpressure: the write is refused,
-        // the client retries, and the flush finishes on its own steps.
-        //
-        // Reported as backpressure rather than a fault so the module
-        // counts it on `disk_flush_backpressure` and logs it, instead
-        // of quarantining the store over a condition that resolves
-        // itself in a few steps.
+        // A chunked flush already drains this memtable, on its own steps:
+        // the op waits for it, rather than write the whole memtable inside
+        // one step.
         if self.store.flush_in_progress() {
             self.backpressure = true;
             return false;
@@ -2901,7 +2846,7 @@ impl<'a, S: RunStorage> DiskMaterializer<'a, S> {
                     .unwrap_or((self.store.state.compaction_floor, 0));
                 let mut steps = 0u32;
                 loop {
-                    match self.store.compact(floor, cursor) {
+                    match self.store.merge(floor, cursor) {
                         Ok(Progress::Done) => break,
                         Ok(Progress::InProgress { cursor: c }) => {
                             if self.store.state.io_wait {
@@ -2946,28 +2891,17 @@ impl<'a, S: RunStorage> DiskMaterializer<'a, S> {
         }
     }
 
-    /// Materialize one version through the committed-batch contract.
-    /// Handles memtable `Backpressure` by flushing (and compacting if
-    /// the run set is full) and retrying once — bounded, never a loop.
+    /// Materialize one version through the committed-batch contract. A full
+    /// memtable ends the op ([`Materializer::op_end`] undoes it, makes room
+    /// and has it begun again), unless it is one that may stand in part.
     fn put_version(&mut self, user_key: &[u8], ts: u64, kind: ValueKind, payload: &[u8]) -> bool {
         if self.fault {
             return false;
         }
-        if ts <= self.replay_floor && self.replay_written(user_key, ts, kind, payload) {
-            // WAL replay of a write the recovered materialization
-            // already reflects byte-for-byte — suppress. Anything
-            // that does NOT verify (a same-revision sibling lost to a
-            // mid-command flush boundary, a lost same-ts expiry
-            // overwrite, or a materialization that disagrees with the
-            // authoritative log) falls through and re-applies as an
-            // exact-encoded-key overwrite — deterministic replay per
-            // the provider contract, never a silent suppression.
-            return true;
-        }
         let mut kbuf = [0u8; disk_store::MAX_ENCODED_KEY];
         let (it, id, ik) = self.key_identity;
         let Some(klen) = internal_key::encode(&mut kbuf, it, id, ik, user_key, ts, kind) else {
-            self.fault = true;
+            self.refusal = KV_RESULT_TOO_LARGE;
             return false;
         };
         let mut b = [0u8; DISK_BATCH_MAX];
@@ -2986,38 +2920,19 @@ impl<'a, S: RunStorage> DiskMaterializer<'a, S> {
         loop {
             match self.store.apply(&b[..p]) {
                 Ok(r) => {
-                    // REFRESH the memo rather than clear it. The write
-                    // just established the latest view of this key, so
-                    // the memo can hold exactly what was written — which
-                    // is both correct for a read-after-write inside the
-                    // same command and the thing that makes
-                    // `apply_put`'s unconditional trailing `set_expiry`
-                    // free instead of a third full run scan.
-                    //
-                    // Clearing here would be safe but wasteful; storing
-                    // anything OTHER than the bytes just written would
-                    // be corruption, so the two arms below mirror the
-                    // two kinds `put_version` can write and nothing else.
-                    if !self.in_replay() {
-                        let prefix = &kbuf[..klen - internal_key::VERSION_SUFFIX_LEN];
-                        match kind {
-                            ValueKind::Value => {
-                                self.store.state.memo_put(prefix, Some(payload));
-                            }
-                            ValueKind::PointTombstone => {
-                                self.store.state.memo_put(prefix, None);
-                            }
-                            // Any other kind is not a point-visible
-                            // latest-view record, so the memo cannot
-                            // describe the result: drop it rather than
-                            // guess.
-                            _ => self.store.state.memo_clear(),
-                        }
-                    }
+                    self.store.state.memo_clear();
                     if r.flush_wanted {
                         self.flush_wanted = true;
                     }
                     return true;
+                }
+                Err(StoreError::Backpressure) if self.store.state.apply_excluded() => {
+                    self.backpressure = true;
+                    return false;
+                }
+                Err(StoreError::Backpressure) if !self.store.state.op_partial() => {
+                    self.full = true;
+                    return false;
                 }
                 Err(StoreError::Backpressure) if !retried => {
                     if !self.make_room() {
@@ -3033,82 +2948,35 @@ impl<'a, S: RunStorage> DiskMaterializer<'a, S> {
         }
     }
 
-    /// Replay verification: does the materialization, viewed as-of
-    /// `ts`, already reflect this write byte-for-byte? For a value
-    /// write that means the visible version's payload (meta prefix
-    /// included, hence `mod_revision == ts`) equals the bytes being
-    /// written; for a tombstone it means the key is already absent
-    /// as-of `ts` (tombstoned at-or-before, or never existed — both
-    /// match the post-write state). Any read fault or mismatch
-    /// answers `false` so the caller re-applies rather than
-    /// suppressing — fail closed, never a silent drop.
-    fn replay_written(
-        &mut self,
-        user_key: &[u8],
-        ts: u64,
-        kind: ValueKind,
-        payload: &[u8],
-    ) -> bool {
-        let mut pbuf = [0u8; disk_store::MAX_ENCODED_KEY];
-        let (it, id, ik) = self.key_identity;
-        let Some(plen) = internal_key::encode_prefix(&mut pbuf, it, id, ik, user_key) else {
-            return false;
-        };
-        let mut have = [0u8; disk_store::MAX_VALUE_LEN];
-        match self.store.get_at(&pbuf[..plen], ts, &mut have) {
-            Ok(n) => kind == ValueKind::Value && n == payload.len() && have[..n] == *payload,
-            Err(StoreError::NotFound) => kind == ValueKind::PointTombstone,
-            Err(_) => false,
-        }
-    }
-
-    /// Newest visible version of `user_key` — at latest normally, or
-    /// as-of the current engine revision inside the replay window
-    /// (see the struct docs) — expiry NOT yet filtered. Copies the
+    /// Newest version of `user_key` — expiry NOT yet filtered. Copies the
     /// whole payload (meta prefix + value) into `payload_out` (sized
     /// `disk_store::MAX_VALUE_LEN`).
     fn read_latest(&mut self, user_key: &[u8], payload_out: &mut [u8]) -> ReadLatest {
         if self.fault {
             return ReadLatest::Fault;
         }
-        if self.in_replay() && self.revision == 0 {
-            // Before the first committed write nothing existed; the
-            // provider can't express "as-of revision 0" (0 = latest).
-            return ReadLatest::Absent;
-        }
         let mut pbuf = [0u8; disk_store::MAX_ENCODED_KEY];
         let (it, id, ik) = self.key_identity;
         let Some(plen) = internal_key::encode_prefix(&mut pbuf, it, id, ik, user_key) else {
-            self.fault = true;
-            return ReadLatest::Fault;
+            // Longer than any key stored: no record has it.
+            return ReadLatest::Absent;
         };
-        // Memo only covers the LATEST view. An as-of read (replay
-        // window) asks a different question and must never be served
-        // from, or written into, a latest-view cache.
-        let memoizable = !self.in_replay();
-        if memoizable {
-            match self.store.state.memo_get(&pbuf[..plen], payload_out) {
-                Some(Some(n)) => {
-                    return match decode_disk_meta(&payload_out[..n.min(DISK_META_LEN)]) {
-                        Some(meta) if n >= DISK_META_LEN => ReadLatest::Found(n, meta),
-                        _ => ReadLatest::Fault,
-                    };
-                }
-                Some(None) => return ReadLatest::Absent,
-                None => {}
+        match self.store.state.memo_get(&pbuf[..plen], payload_out) {
+            Some(Some(n)) => {
+                return match decode_disk_meta(&payload_out[..n.min(DISK_META_LEN)]) {
+                    Some(meta) if n >= DISK_META_LEN => ReadLatest::Found(n, meta),
+                    _ => ReadLatest::Fault,
+                };
             }
+            Some(None) => return ReadLatest::Absent,
+            None => {}
         }
-        match self
-            .store
-            .get_at(&pbuf[..plen], self.read_revision(), payload_out)
-        {
+        match self.store.get_at(&pbuf[..plen], 0, payload_out) {
             Ok(n) => match decode_disk_meta(&payload_out[..n.min(DISK_META_LEN)]) {
                 Some(meta) if n >= DISK_META_LEN => {
-                    if memoizable {
-                        self.store
-                            .state
-                            .memo_put(&pbuf[..plen], Some(&payload_out[..n]));
-                    }
+                    self.store
+                        .state
+                        .memo_put(&pbuf[..plen], Some(&payload_out[..n]));
                     ReadLatest::Found(n, meta)
                 }
                 _ => {
@@ -3117,9 +2985,7 @@ impl<'a, S: RunStorage> DiskMaterializer<'a, S> {
                 }
             },
             Err(StoreError::NotFound) => {
-                if memoizable {
-                    self.store.state.memo_put(&pbuf[..plen], None);
-                }
+                self.store.state.memo_put(&pbuf[..plen], None);
                 ReadLatest::Absent
             }
             Err(_) => {
@@ -3159,15 +3025,58 @@ impl<S: RunStorage> Materializer for DiskMaterializer<'_, S> {
         self.pending_commit_ts = ts;
     }
 
+    fn commit_ts(&self) -> u64 {
+        self.pending_commit_ts
+    }
+
+    fn op_begin(&mut self, _op: u8, _now_ms: u64) {
+        self.mark = Some((self.store.state.apply_mark(), self.revision));
+        self.full = false;
+        self.refusal = 0;
+        self.batch = 0;
+        self.store.state.memo_clear();
+    }
+
+    fn op_end(&mut self, refused: bool) -> OpEnd {
+        self.batch = 0;
+        let Some((mark, revision)) = self.mark.take() else {
+            return OpEnd::Stands;
+        };
+        if !refused && !self.full {
+            return OpEnd::Stands;
+        }
+        // Whether the op began on an empty memtable: what does not fit one
+        // will not fit it later either.
+        let alone = self.full && self.store.state.began_empty(&mark);
+        if !self.store.state.stands_at(&mark) && !self.store.state.undo_to(&mark) {
+            self.fault = true;
+        }
+        self.revision = revision;
+        if self.fault || self.backpressure {
+            OpEnd::Refused(None)
+        } else if alone {
+            OpEnd::Refused(Some(KV_RESULT_TOO_LARGE))
+        } else if self.full {
+            if self.make_room() {
+                OpEnd::Again
+            } else {
+                OpEnd::Refused(None)
+            }
+        } else {
+            OpEnd::Refused((self.refusal != 0).then_some(self.refusal))
+        }
+    }
+
+    fn in_op(&self) -> bool {
+        self.mark.is_some()
+    }
+
     fn revision(&self) -> u64 {
         self.revision
     }
 
     fn bump_revision(&mut self) {
-        if self.batch != 2 {
-            self.revision = self.revision.wrapping_add(1);
-            self.batch_taken();
-        }
+        self.claim(self.batch_ts());
     }
 
     fn begin_batch(&mut self) {
@@ -3203,146 +3112,28 @@ impl<S: RunStorage> Materializer for DiskMaterializer<'_, S> {
         }
     }
 
-    fn insert_new(&mut self, key: &[u8], value: &[u8]) -> bool {
-        if key.len() > MAX_KEY_LEN || value.len() > MAX_VALUE_LEN {
-            return false; // mirror the memory provider's capacity gate
-        }
+    fn write(&mut self, key: &[u8], value: &[u8], old: Option<&RecMeta>, attrs: Attrs) -> bool {
         let ts = self.batch_ts();
-        let meta = RecMeta {
-            create_revision: ts,
-            mod_revision: ts,
-            version: 1,
-            lease_id: 0,
-            expiry_ms: 0,
-            commit_ts: self.pending_commit_ts,
-            flags: 0,
-        };
-        let mut payload = [0u8; disk_store::MAX_VALUE_LEN];
-        encode_disk_meta(&mut payload, &meta);
-        payload[DISK_META_LEN..DISK_META_LEN + value.len()].copy_from_slice(value);
-        if !self.put_version(
-            key,
-            ts,
-            ValueKind::Value,
-            &payload[..DISK_META_LEN + value.len()],
-        ) {
+        let meta = written(old, attrs, ts, self.pending_commit_ts);
+        if !self.put_record(key, value, &meta) {
             return false;
         }
-        self.revision = ts;
-        self.batch_taken();
-        self.note_key(ts, KEY_CREATED, key);
+        self.claim(ts);
+        let hint = if old.is_some() {
+            KEY_MODIFIED
+        } else {
+            KEY_CREATED
+        };
+        self.note_key(ts, hint, key);
         true
-    }
-
-    fn update_existing(&mut self, key: &[u8], value: &[u8]) -> bool {
-        if key.len() > MAX_KEY_LEN || value.len() > MAX_VALUE_LEN {
-            return false;
-        }
-        let mut payload = [0u8; disk_store::MAX_VALUE_LEN];
-        let old = match self.read_latest(key, &mut payload) {
-            ReadLatest::Found(_, meta) => meta,
-            _ => return false, // caller observed it live; fail closed
-        };
-        let ts = self.batch_ts();
-        let meta = RecMeta {
-            create_revision: old.create_revision,
-            mod_revision: ts,
-            version: old.version.saturating_add(1),
-            lease_id: old.lease_id,
-            expiry_ms: old.expiry_ms,
-            commit_ts: self.pending_commit_ts,
-            // A write states its value afresh (see `update_value`).
-            flags: 0,
-        };
-        encode_disk_meta(&mut payload, &meta);
-        payload[DISK_META_LEN..DISK_META_LEN + value.len()].copy_from_slice(value);
-        if !self.put_version(
-            key,
-            ts,
-            ValueKind::Value,
-            &payload[..DISK_META_LEN + value.len()],
-        ) {
-            return false;
-        }
-        self.revision = ts;
-        self.batch_taken();
-        self.note_key(ts, KEY_MODIFIED, key);
-        true
-    }
-
-    fn set_expiry(&mut self, key: &[u8], expiry_ms: u64) -> bool {
-        let mut payload = [0u8; disk_store::MAX_VALUE_LEN];
-        let (n, meta) = match self.read_latest(key, &mut payload) {
-            ReadLatest::Found(n, meta) => (n, meta),
-            _ => return false,
-        };
-        if meta.expiry_ms == expiry_ms {
-            return true; // already the requested deadline
-        }
-        // Rewrite the SAME version (same encoded key: identical
-        // timestamp and kind) with the new deadline — the provider
-        // treats an exact-key overwrite as deterministic replay.
-        // expiry_ms sits at meta offsets 38..46 (commit_ts follows it).
-        payload[38..46].copy_from_slice(&expiry_ms.to_le_bytes());
-        self.put_version(key, meta.mod_revision, ValueKind::Value, &payload[..n])
-    }
-
-    fn set_lease(&mut self, key: &[u8], lease_id: u64) -> bool {
-        let mut payload = [0u8; disk_store::MAX_VALUE_LEN];
-        let (n, meta) = match self.read_latest(key, &mut payload) {
-            ReadLatest::Found(n, meta) => (n, meta),
-            _ => return false,
-        };
-        if meta.lease_id == lease_id {
-            return true;
-        }
-        // The same version rewritten, as `set_expiry` does; the lease
-        // sits at meta offsets 30..38.
-        payload[30..38].copy_from_slice(&lease_id.to_le_bytes());
-        self.put_version(key, meta.mod_revision, ValueKind::Value, &payload[..n])
-    }
-
-    fn set_flags(&mut self, key: &[u8], flags: u8) -> bool {
-        let mut payload = [0u8; disk_store::MAX_VALUE_LEN];
-        let (n, meta) = match self.read_latest(key, &mut payload) {
-            ReadLatest::Found(n, meta) => (n, meta),
-            _ => return false,
-        };
-        if meta.flags == flags {
-            return true;
-        }
-        // The same version rewritten; the flags sit at meta offset 2.
-        payload[2] = flags;
-        self.put_version(key, meta.mod_revision, ValueKind::Value, &payload[..n])
     }
 
     fn put_meta(&mut self, key: &[u8], value: &[u8]) -> bool {
-        if key.len() > MAX_KEY_LEN || value.len() > MAX_VALUE_LEN {
-            return false;
-        }
         let ts = self.batch_ts();
-        let meta = RecMeta {
-            create_revision: ts,
-            mod_revision: ts,
-            version: 1,
-            lease_id: 0,
-            expiry_ms: 0,
-            commit_ts: 0,
-            flags: 0,
-        };
-        let mut payload = [0u8; disk_store::MAX_VALUE_LEN];
-        encode_disk_meta(&mut payload, &meta);
-        payload[DISK_META_LEN..DISK_META_LEN + value.len()].copy_from_slice(value);
-        if !self.put_version(
-            key,
-            ts,
-            ValueKind::Value,
-            &payload[..DISK_META_LEN + value.len()],
-        ) {
+        if !self.put_record(key, value, &written(None, Attrs::NONE, ts, 0)) {
             return false;
         }
-        self.revision = ts;
-        self.batch_taken();
+        self.claim(ts);
         true
     }
 
@@ -3356,26 +3147,14 @@ impl<S: RunStorage> Materializer for DiskMaterializer<'_, S> {
                 if !self.put_version(key, ts, ValueKind::PointTombstone, &[]) {
                     return false;
                 }
-                self.revision = ts;
-                self.batch_taken();
+                self.claim(ts);
                 true
             }
         }
     }
 
     fn import_exact(&mut self, key: &[u8], value: &[u8], meta: &RecMeta) -> bool {
-        if key.len() > MAX_KEY_LEN || value.len() > MAX_VALUE_LEN {
-            return false;
-        }
-        let mut payload = [0u8; disk_store::MAX_VALUE_LEN];
-        encode_disk_meta(&mut payload, meta);
-        payload[DISK_META_LEN..DISK_META_LEN + value.len()].copy_from_slice(value);
-        if !self.put_version(
-            key,
-            meta.mod_revision,
-            ValueKind::Value,
-            &payload[..DISK_META_LEN + value.len()],
-        ) {
+        if !self.put_record(key, value, meta) {
             return false;
         }
         self.note_key(meta.mod_revision, KEY_CREATED, key);
@@ -3403,10 +3182,6 @@ impl<S: RunStorage> Materializer for DiskMaterializer<'_, S> {
                 Some(false) // expired = logically gone already
             }
             ReadLatest::Found(_, _) => {
-                // Tombstone at the revision the interpreter's
-                // batch-end bump will publish (DELETE bumps once for
-                // the whole op, matching the memory provider).
-                //
                 // A timestamped delete carries its commit timestamp as
                 // the tombstone's 8-byte payload — the
                 // one version kind with no meta prefix to hold it. An
@@ -3417,6 +3192,7 @@ impl<S: RunStorage> Materializer for DiskMaterializer<'_, S> {
                 let payload_bytes = cts.to_le_bytes();
                 let tomb: &[u8] = if cts != 0 { &payload_bytes } else { &[] };
                 if self.put_version(key, ts, ValueKind::PointTombstone, tomb) {
+                    self.claim(ts);
                     self.note_key(ts, KEY_DELETED, key);
                     Some(true)
                 } else {
@@ -3430,18 +3206,14 @@ impl<S: RunStorage> Materializer for DiskMaterializer<'_, S> {
         let mut off = 0;
         let cursor = read_u64(body, &mut off).unwrap_or(0);
         let limit = read_u16(body, &mut off).unwrap_or(64);
-        // As-of "before the first committed write" is empty (the
-        // provider can't express revision 0; see `read_revision`).
-        let empty = self.in_replay() && self.revision == 0;
-        self.scan_from(self.read_revision(), empty, cursor, limit, out, now_ms)
+        self.scan_from(0, cursor, limit, out, now_ms)
     }
 
     fn range_scan_op(&mut self, body: &[u8], out: &mut [u8], now_ms: u64) -> (u8, usize) {
         let Some(q) = parse_range_scan_body(body) else {
             return (KV_RESULT_INTERNAL, 0);
         };
-        let empty = self.in_replay() && self.revision == 0;
-        self.range_from(self.read_revision(), empty, &q, out, now_ms)
+        self.range_from(&q, out, now_ms)
     }
 
     fn walk_live_meta<F: FnMut(&[u8], &[u8], &RecMeta) -> bool>(
@@ -3452,14 +3224,6 @@ impl<S: RunStorage> Materializer for DiskMaterializer<'_, S> {
         now_ms: u64,
         mut f: F,
     ) -> u8 {
-        if self.in_replay() && self.revision == 0 {
-            return KV_RESULT_OK;
-        }
-        let at = if at_rev == 0 {
-            self.read_revision()
-        } else {
-            at_rev
-        };
         let (it, id, ik) = self.key_identity;
         let (_, ident_hi) = self.ident_span();
         let mut startbuf = [0u8; disk_store::MAX_ENCODED_KEY];
@@ -3490,7 +3254,7 @@ impl<S: RunStorage> Materializer for DiskMaterializer<'_, S> {
         let mut resume = 0u64;
         let mut sbuf = [0u8; DISK_SCAN_BUF];
         loop {
-            let p = match self.store.scan_at(span, at, resume, 64, &mut sbuf) {
+            let p = match self.store.scan_at(span, at_rev, resume, 64, &mut sbuf) {
                 Ok(p) => p,
                 Err(disk_store::state_store::StoreError::Compacted) => return KV_RESULT_COMPACTED,
                 Err(_) => {
@@ -3540,10 +3304,6 @@ impl<S: RunStorage> Materializer for DiskMaterializer<'_, S> {
         }
     }
 
-    fn walk_sorted(&self) -> bool {
-        true
-    }
-
     fn scan_versions_op(&mut self, body: &[u8], out: &mut [u8]) -> (u8, usize) {
         let Some(w) = parse_scan_versions_body(body) else {
             return (KV_RESULT_INTERNAL, 0);
@@ -3580,7 +3340,10 @@ impl<S: RunStorage> Materializer for DiskMaterializer<'_, S> {
             start: &startbuf[..slen],
             end: &endbuf[..elen],
         };
-        // `to = 0` means "up to now", and "now" is PINNED at the
+        // `to = 0`, or past the present, means "up to now": what is
+        // written after the window opened is no part of it, or a later
+        // page would count its ordinals over different records. "Now" is
+        // PINNED at the
         // window's open to the highest revision materialized: the walk
         // may pause across steps with writes landing in between, and a
         // window whose ceiling moved with them would count its ordinals
@@ -3592,14 +3355,12 @@ impl<S: RunStorage> Materializer for DiskMaterializer<'_, S> {
         // completion must name the ceiling explicitly; it is reported
         // as the reply's revision for exactly that. A first page opens
         // a new window at "now" unless it is its own paused re-drive.
-        let hi = if w.to != 0 {
+        let hi = if w.to != 0 && w.to <= self.revision {
             w.to
         } else if let Some(pinned) = self.store.state.scan_window_ceiling(span, w.from, w.cursor) {
             pinned
-        } else if self.in_replay() {
-            self.revision
         } else {
-            self.store.state.highest_revision
+            self.revision
         };
         self.reply_revision = hi;
         let page_key = disk_store::ScanPageKey {
@@ -3832,15 +3593,8 @@ impl<S: RunStorage> Materializer for DiskMaterializer<'_, S> {
         if out.len() < 10 {
             return (KV_RESULT_INTERNAL, 0);
         }
-        // As-of semantics follow `range_from`: 0 = latest (or the
-        // replay-window as-of), explicit revisions answered from
-        // retained history or refused COMPACTED by the store.
-        let at = if at_rev != 0 {
-            at_rev
-        } else {
-            self.read_revision()
-        };
-        let force_empty = at_rev == 0 && self.in_replay() && self.revision == 0;
+        // 0 is latest; an explicit revision is answered from retained
+        // history or refused COMPACTED by the store.
         let (it, id, ik) = self.key_identity;
         let (_, ident_hi) = self.ident_span();
         let mut startbuf = [0u8; disk_store::MAX_ENCODED_KEY];
@@ -3870,12 +3624,12 @@ impl<S: RunStorage> Materializer for DiskMaterializer<'_, S> {
         let mut out_off = 10usize;
         let mut emitted: u16 = 0;
         let mut resume = q.cursor;
-        let mut done = force_empty;
+        let mut done = false;
         let mut sbuf = [0u8; DISK_SCAN_BUF];
         'outer: while !done && emitted < q.limit {
             let p = match self.store.scan_at(
                 span,
-                at,
+                at_rev,
                 resume,
                 usize::from(q.limit - emitted),
                 &mut sbuf,
@@ -3917,6 +3671,9 @@ impl<S: RunStorage> Materializer for DiskMaterializer<'_, S> {
                 }
                 let uval = &val[DISK_META_LEN..];
                 let ulen = dec.user_key_len;
+                if is_txn_state(ubuf.get(..ulen).unwrap_or(&[])) {
+                    continue; // no client's write, ordinal consumed
+                }
                 let need = 8 + 8 + 1 + 2 + ulen + 4 + uval.len();
                 if out_off + need > out.len() {
                     resume -= 1; // not emitted — do not consume the ordinal
@@ -3961,88 +3718,69 @@ impl<S: RunStorage> Materializer for DiskMaterializer<'_, S> {
         if self.fault {
             return false;
         }
-        self.note_whole();
-        // Tombstone every currently-visible key at revision + 1, then
-        // publish the bump — the disk equivalent of the memory
-        // provider's clear-plus-bump. Bounded by the provider's
-        // logical capacity (≤ 8704 versions); worst-case cost is
-        // documented on the worker's step budget.
-        let revn = self.revision;
-        let ts = self.revision.wrapping_add(1);
-        // Same rule as the single-key delete: a timestamped tombstone
-        // carries its commit timestamp as the 8-byte payload. A bare
-        // tombstone decodes to commit_ts 0 on the versions surface, and
-        // the CDC consumer contract discards any event at or below the
-        // key's applied timestamp — a flush that dropped the stamp
-        // would emit delete events every conforming consumer throws
-        // away.
-        let cts = self.pending_commit_ts;
-        let cts_bytes = cts.to_le_bytes();
-        let tomb: &[u8] = if cts != 0 { &cts_bytes } else { &[] };
-        if revn > 0 {
-            // FLUSH clears THIS identity's keys, not the whole
-            // store — a tenant's flush must not tombstone another's.
-            let (ident_lo, ident_hi) = self.ident_span();
-            let hibuf = ident_hi.unwrap_or([0u8; IDENT_LEN]);
+        // A tombstone over every key of THIS identity, all at one revision.
+        // There may be more of them than a memtable holds, so this op alone
+        // makes room as it goes: what a wait finds done is done, and the op
+        // begun again tombstones what is left.
+        self.store.state.mark_partial();
+        let ts = self.batch_ts();
+        // As the single-key delete: a timestamped tombstone carries its
+        // commit timestamp, without which the change feed's consumers would
+        // take it for older than the value it deletes.
+        let cts_bytes = self.pending_commit_ts.to_le_bytes();
+        let tomb: &[u8] = if self.pending_commit_ts != 0 {
+            &cts_bytes
+        } else {
+            &[]
+        };
+        let (ident_lo, ident_hi) = self.ident_span();
+        let hibuf = ident_hi.unwrap_or([0u8; IDENT_LEN]);
+        let end: &[u8] = if ident_hi.is_some() { &hibuf } else { &[] };
+        // Where the next page starts: past every version of the last key.
+        let mut from = [0xFFu8; disk_store::MAX_ENCODED_KEY];
+        from[..IDENT_LEN].copy_from_slice(&ident_lo);
+        let mut from_len = IDENT_LEN;
+        let mut sbuf = [0u8; DISK_SCAN_BUF];
+        loop {
             let span = disk_store::state_store::KeySpan {
-                start: &ident_lo[..],
-                end: if ident_hi.is_some() { &hibuf[..] } else { b"" },
+                start: &from[..from_len],
+                end,
             };
-            let mut resume = 0u64;
-            let mut sbuf = [0u8; DISK_SCAN_BUF];
-            loop {
-                // Scan pinned at the pre-flush revision so the
-                // tombstones we add (ts = revn + 1) stay invisible to
-                // the walk and the visible-ordinal cursor stays stable.
-                let p = match self
-                    .store
-                    .scan_at(span, revn, resume, usize::MAX, &mut sbuf)
-                {
-                    Ok(p) => p,
-                    Err(_) => {
-                        self.fault = true;
-                        return false;
-                    }
-                };
-                let mut at = 0usize;
-                for _ in 0..p.entries {
-                    let klen = u16::from_le_bytes([sbuf[at], sbuf[at + 1]]) as usize;
-                    let vlen = u32::from_le_bytes([
-                        sbuf[at + 2],
-                        sbuf[at + 3],
-                        sbuf[at + 4],
-                        sbuf[at + 5],
-                    ]) as usize;
-                    at += 6;
-                    let key = &sbuf[at..at + klen];
-                    at += klen + vlen;
-                    let mut ubuf = [0u8; MAX_KEY_LEN];
-                    let Some(dec) = internal_key::decode(key, &mut ubuf) else {
-                        self.fault = true;
-                        return false;
-                    };
-                    if !self.put_version(
-                        &ubuf[..dec.user_key_len],
-                        ts,
-                        ValueKind::PointTombstone,
-                        tomb,
-                    ) {
-                        return false;
-                    }
-                    resume += 1;
+            let p = match self.store.scan_at(span, 0, 0, usize::MAX, &mut sbuf) {
+                Ok(p) if p.entries > 0 || matches!(p.progress, Progress::Done) => p,
+                _ => {
+                    self.fault = true;
+                    return false;
                 }
-                match p.progress {
-                    Progress::Done => break,
-                    Progress::InProgress { .. } => {
-                        if p.entries == 0 {
-                            self.fault = true;
-                            return false;
-                        }
-                    }
+            };
+            let mut at = 0usize;
+            for _ in 0..p.entries {
+                let klen = u16::from_le_bytes([sbuf[at], sbuf[at + 1]]) as usize;
+                let vlen =
+                    u32::from_le_bytes([sbuf[at + 2], sbuf[at + 3], sbuf[at + 4], sbuf[at + 5]])
+                        as usize;
+                at += 6;
+                let key = &sbuf[at..at + klen];
+                at += klen + vlen;
+                let mut ubuf = [0u8; MAX_KEY_LEN];
+                let Some(dec) = internal_key::decode(key, &mut ubuf) else {
+                    self.fault = true;
+                    return false;
+                };
+                let plen = klen - internal_key::VERSION_SUFFIX_LEN;
+                from[..plen].copy_from_slice(&key[..plen]);
+                from[plen..klen].fill(0xFF);
+                from_len = klen;
+                let user = &ubuf[..dec.user_key_len];
+                if !self.put_version(user, ts, ValueKind::PointTombstone, tomb) {
+                    return false;
                 }
             }
+            if matches!(p.progress, Progress::Done) {
+                break;
+            }
         }
-        self.revision = ts;
+        self.claim(ts);
         true
     }
 
@@ -4085,8 +3823,8 @@ impl<S: RunStorage> Materializer for DiskMaterializer<'_, S> {
         let mut pbuf = [0u8; disk_store::MAX_ENCODED_KEY];
         let (it, id, ik) = self.key_identity;
         let Some(plen) = internal_key::encode_prefix(&mut pbuf, it, id, ik, key) else {
-            self.fault = true;
-            return HistOutcome::Fault;
+            // Longer than any key stored: no record has it.
+            return HistOutcome::Absent;
         };
         let mut payload = [0u8; disk_store::MAX_VALUE_LEN];
         match self.store.get_at(&pbuf[..plen], revision, &mut payload) {
@@ -4132,189 +3870,19 @@ impl<S: RunStorage> Materializer for DiskMaterializer<'_, S> {
         out: &mut [u8],
         now_ms: u64,
     ) -> (u8, usize) {
-        if revision == 0 {
-            let empty = self.in_replay() && self.revision == 0;
-            return self.scan_from(self.read_revision(), empty, cursor, limit, out, now_ms);
-        }
-        if revision < self.read_horizon() {
+        if revision != 0 && revision < self.read_horizon() {
             return (KV_RESULT_COMPACTED, 0);
         }
-        self.scan_from(revision, false, cursor, limit, out, now_ms)
+        self.scan_from(revision, cursor, limit, out, now_ms)
     }
 }
 
 impl<S: RunStorage> DiskMaterializer<'_, S> {
-    /// Span export for the elastic split, disk provider: stream the
-    /// CURRENT record of every key in the half-open span `[start, end)`
-    /// into the portable span-snapshot body
-    /// ([`KvStore::snapshot_encode_span`]'s wire format, so the target
-    /// installs it with no new decode path). Bounds are STORED-key bytes
-    /// (12-byte identity ++ user key), exactly as the memory provider
-    /// takes them; empty = unbounded.
-    ///
-    /// MVCC history does not travel: the destination partition's
-    /// revision space is independent of the source's, so porting version
-    /// history would be semantically wrong — a span moves as its current
-    /// state, the same contract the memory provider ships. Historical
-    /// reads of the moved span on the target answer from the move
-    /// onward.
-    ///
-    /// Fails closed (`None`) on a provider fault, a corrupt record, or
-    /// an out-of-budget body — a truncated span would silently drop keys
-    /// the cutover then loses.
-    pub fn snapshot_encode_span(
-        &mut self,
-        out: &mut [u8],
-        clock_ms: u64,
-        start: &[u8],
-        end: &[u8],
-    ) -> Option<usize> {
-        let mut next = [0u8; MAX_KEY_LEN];
-        match self.snapshot_encode_span_batch(out, clock_ms, start, end, &mut next)? {
-            (n, None) => Some(n),
-            (_, Some(_)) => None, // the span outgrows one body
-        }
-    }
-
-    /// One batch of a span copy, disk provider: the CURRENT records of
-    /// `[from, end)` in key order, as many as fit `out`, with the resume
-    /// key (inclusive, STORED-key form) in `next` when more remain —
-    /// [`KvStore::snapshot_encode_span_batch`]'s contract, body flag
-    /// included.
-    pub fn snapshot_encode_span_batch(
-        &mut self,
-        out: &mut [u8],
-        clock_ms: u64,
-        from: &[u8],
-        end: &[u8],
-        next: &mut [u8],
-    ) -> Option<(usize, Option<usize>)> {
-        if out.len() < SNAPSHOT_HDR_LEN {
-            return None;
-        }
-        // A stored-key bound (identity ++ user key) converts to the
-        // provider's encoded-key form: escaping is order-preserving and
-        // the identity prefix rides fixed-width at the front of both
-        // forms, so the half-open semantics carry over unchanged.
-        fn encoded_bound(bound: &[u8], buf: &mut [u8]) -> Option<usize> {
-            if bound.is_empty() {
-                return Some(0);
-            }
-            if bound.len() < IDENT_LEN {
-                return None;
-            }
-            let t = u32::from_be_bytes(bound[0..4].try_into().ok()?);
-            let d = u32::from_be_bytes(bound[4..8].try_into().ok()?);
-            let k = u32::from_be_bytes(bound[8..12].try_into().ok()?);
-            internal_key::encode_prefix(buf, t, d, k, &bound[IDENT_LEN..])
-        }
-        let mut sb = [0u8; disk_store::MAX_ENCODED_KEY];
-        let mut eb = [0u8; disk_store::MAX_ENCODED_KEY];
-        let sn = encoded_bound(from, &mut sb)?;
-        let en = encoded_bound(end, &mut eb)?;
-        let span = disk_store::state_store::KeySpan {
-            start: &sb[..sn],
-            end: &eb[..en],
-        };
-
-        let mut p = SNAPSHOT_HDR_LEN;
-        let mut count: u32 = 0;
-        let mut more = None;
-        let mut resume = 0u64;
-        let mut sbuf = [0u8; DISK_SCAN_BUF];
-        'scan: loop {
-            let prog = match self.store.scan_at(span, 0, resume, usize::MAX, &mut sbuf) {
-                Ok(v) => v,
-                Err(_) => {
-                    self.fault = true;
-                    return None;
-                }
-            };
-            let mut at = 0usize;
-            for _ in 0..prog.entries {
-                let klen = u16::from_le_bytes([sbuf[at], sbuf[at + 1]]) as usize;
-                let vlen =
-                    u32::from_le_bytes([sbuf[at + 2], sbuf[at + 3], sbuf[at + 4], sbuf[at + 5]])
-                        as usize;
-                at += 6;
-                let key = &sbuf[at..at + klen];
-                let val = &sbuf[at + klen..at + klen + vlen];
-                at += klen + vlen;
-                resume += 1;
-                let mut ubuf = [0u8; MAX_KEY_LEN];
-                let dec = internal_key::decode(key, &mut ubuf)?;
-                let meta = decode_disk_meta(val)?;
-                let user = &ubuf[..dec.user_key_len];
-                let public = &val[DISK_META_LEN..];
-                let stored_klen = IDENT_LEN + user.len();
-                if stored_klen > MAX_KEY_LEN {
-                    return None; // uninstallable on any target — refuse whole
-                }
-                let need = SNAPSHOT_REC_FIXED + stored_klen + public.len();
-                if p + need > out.len() {
-                    // The batch is full: the next one starts at this key.
-                    if count == 0 || stored_klen > next.len() {
-                        return None; // fail closed — never a truncated span
-                    }
-                    next[0..4].copy_from_slice(&dec.tenant.to_be_bytes());
-                    next[4..8].copy_from_slice(&dec.database.to_be_bytes());
-                    next[8..12].copy_from_slice(&dec.keyspace.to_be_bytes());
-                    next[12..stored_klen].copy_from_slice(user);
-                    more = Some(stored_klen);
-                    break 'scan;
-                }
-                out[p..p + 2].copy_from_slice(&(stored_klen as u16).to_le_bytes());
-                out[p + 2..p + 6].copy_from_slice(&(public.len() as u32).to_le_bytes());
-                out[p + 6..p + 14].copy_from_slice(&meta.create_revision.to_le_bytes());
-                out[p + 14..p + 22].copy_from_slice(&meta.mod_revision.to_le_bytes());
-                out[p + 22..p + 30].copy_from_slice(&meta.version.to_le_bytes());
-                out[p + 30..p + 38].copy_from_slice(&meta.lease_id.to_le_bytes());
-                out[p + 38..p + 46].copy_from_slice(&meta.expiry_ms.to_le_bytes());
-                out[p + 46] = meta.flags;
-                p += SNAPSHOT_REC_FIXED;
-                out[p..p + 4].copy_from_slice(&dec.tenant.to_be_bytes());
-                out[p + 4..p + 8].copy_from_slice(&dec.database.to_be_bytes());
-                out[p + 8..p + 12].copy_from_slice(&dec.keyspace.to_be_bytes());
-                out[p + 12..p + 12 + user.len()].copy_from_slice(user);
-                p += stored_klen;
-                out[p..p + public.len()].copy_from_slice(public);
-                p += public.len();
-                count += 1;
-            }
-            match prog.progress {
-                Progress::Done => break,
-                Progress::InProgress { .. } => {
-                    if prog.entries == 0 {
-                        // No forward progress possible — refuse rather
-                        // than spin.
-                        return None;
-                    }
-                }
-            }
-        }
-        out[0..4].copy_from_slice(&SNAPSHOT_MAGIC.to_le_bytes());
-        out[4..6].copy_from_slice(&SNAPSHOT_FORMAT_VERSION.to_le_bytes());
-        let flags = if more.is_some() {
-            SNAPSHOT_FLAG_SPAN_MORE
-        } else {
-            0
-        };
-        out[6..8].copy_from_slice(&flags.to_le_bytes());
-        out[8..16].copy_from_slice(&self.revision.to_le_bytes());
-        out[16..20].copy_from_slice(&count.to_le_bytes());
-        out[20..24].copy_from_slice(&0u32.to_le_bytes()); // reserved
-        out[24..32].copy_from_slice(&clock_ms.to_le_bytes());
-        Some((p, more))
-    }
-
     /// The merged ordered walk behind both `scan_op` and `scan_as_of`.
-    /// `at_rev` is the MVCC revision to serve at (`0` = latest);
-    /// `force_empty` short-circuits the "nothing existed yet" case the
-    /// provider cannot express as a revision.
+    /// `at_rev` is the MVCC revision to serve at (`0` = latest).
     fn scan_from(
         &mut self,
         at_rev: u64,
-        force_empty: bool,
         cursor: u64,
         limit: u16,
         out: &mut [u8],
@@ -4329,7 +3897,7 @@ impl<S: RunStorage> DiskMaterializer<'_, S> {
         // cursor is provider-defined and opaque to clients, exactly as
         // the memory provider's slot cursor is.
         let mut resume = cursor;
-        let mut done = force_empty;
+        let mut done = false;
         // The full SCAN is bounded to this identity's span, not the
         // whole store — otherwise a Redis SCAN would walk every tenant.
         let (ident_lo, ident_hi) = self.ident_span();
@@ -4426,14 +3994,7 @@ impl<S: RunStorage> DiskMaterializer<'_, S> {
     /// itself (the version suffix follows the terminator), so comparing
     /// encoded keys against it excludes `end` exactly as an exclusive
     /// bound must.
-    fn range_from(
-        &mut self,
-        at_rev: u64,
-        force_empty: bool,
-        q: &RangeQuery<'_>,
-        out: &mut [u8],
-        now_ms: u64,
-    ) -> (u8, usize) {
+    fn range_from(&mut self, q: &RangeQuery<'_>, out: &mut [u8], now_ms: u64) -> (u8, usize) {
         let (start, end, cursor, limit) = (q.start, q.end, q.cursor, q.limit);
         if out.len() < 10 {
             return (KV_RESULT_INTERNAL, 0);
@@ -4471,25 +4032,23 @@ impl<S: RunStorage> DiskMaterializer<'_, S> {
         let mut out_off = 10usize;
         let mut emitted: u16 = 0;
         let mut resume = cursor;
-        let mut done = force_empty;
+        let mut done = false;
         let mut sbuf = [0u8; DISK_SCAN_BUF];
         'outer: while !done && emitted < limit {
-            let p = match self.store.scan_at(
-                span,
-                at_rev,
-                resume,
-                usize::from(limit - emitted),
-                &mut sbuf,
-            ) {
-                Ok(p) => p,
-                Err(disk_store::state_store::StoreError::Compacted) => {
-                    return (KV_RESULT_COMPACTED, 0)
-                }
-                Err(_) => {
-                    self.fault = true;
-                    return (KV_RESULT_INTERNAL, 0);
-                }
-            };
+            let p =
+                match self
+                    .store
+                    .scan_at(span, 0, resume, usize::from(limit - emitted), &mut sbuf)
+                {
+                    Ok(p) => p,
+                    Err(disk_store::state_store::StoreError::Compacted) => {
+                        return (KV_RESULT_COMPACTED, 0)
+                    }
+                    Err(_) => {
+                        self.fault = true;
+                        return (KV_RESULT_INTERNAL, 0);
+                    }
+                };
             let mut at = 0usize;
             for _ in 0..p.entries {
                 let klen = u16::from_le_bytes([sbuf[at], sbuf[at + 1]]) as usize;
@@ -4629,6 +4188,12 @@ fn parse_scan_versions_body(body: &[u8]) -> Option<VersionWindow<'_>> {
     })
 }
 
+/// Whether a [`KV_OP_SCAN_VERSIONS`] answered as of `revision` was asked for
+/// a window ending there, rather than for everything up to now.
+pub fn versions_window_bounded(body: &[u8], revision: u64) -> bool {
+    parse_scan_versions_body(body).is_some_and(|w| w.to != 0 && w.to == revision)
+}
+
 /// A decoded [`KV_OP_SCAN_VERSIONS`] request: the key span, the
 /// revision window, and where to resume.
 struct VersionWindow<'a> {
@@ -4636,7 +4201,7 @@ struct VersionWindow<'a> {
     end: &'a [u8],
     /// Exclusive lower bound.
     from: u64,
-    /// Inclusive upper bound; `0` means "up to now".
+    /// Inclusive upper bound; `0`, or past the present, means "up to now".
     to: u64,
     cursor: u64,
     limit: u16,
@@ -4649,12 +4214,13 @@ struct VersionWindow<'a> {
     flags: u8,
 }
 
-/// Resolve a window's upper bound: `0` means "up to now", matching the
+/// Resolve a window's upper bound: `0` (or a revision yet to come) means
+/// "up to now", matching the
 /// `revision = 0 means latest` convention every other historical op
 /// uses. A watcher resuming without a known ceiling wants everything
 /// that has happened since it left, and that is what 0 asks for.
 fn normalize_to(to: u64, current: u64) -> u64 {
-    if to == 0 {
+    if to == 0 || to > current {
         current
     } else {
         to
@@ -4773,8 +4339,8 @@ fn range_meta_put_as(
 }
 
 /// [`KV_OP_RANGE_META`]: count every match, then emit them in the asked
-/// order — one streaming pass when the provider already walks in it (the
-/// disk provider, ascending keys), else by repeated selection (each pass
+/// order — one streaming pass when that is how a store walks (ascending
+/// keys), else by repeated selection (each pass
 /// finds the next entry after the last one emitted; cheap over the
 /// memory provider's table, and bounded on any provider by the answer's
 /// buffer).
@@ -4838,7 +4404,7 @@ fn apply_range_meta<M: Materializer>(
     let mut at = 11usize;
     let mut emitted = 0u64;
     let desc = q.order == 2;
-    if !count_only && q.target == 0 && !desc && store.walk_sorted() {
+    if !count_only && q.target == 0 && !desc {
         let r = store.walk_live_meta(start, end, q.at_rev, now_ms, |k, v, m| {
             if !passes(m) {
                 return true;
@@ -4956,14 +4522,27 @@ fn apply_get<M: Materializer>(
     let Some(key) = read_key(body, &mut off) else {
         return (KV_RESULT_INTERNAL, 0);
     };
-    // A key under an unresolved cross-range intent has no answer yet.
-    // Name the deciding authority and refuse retryably rather than
-    // serve the pre-intent value (a stale read) or absent (an invented
-    // delete). See `KV_RESULT_TXN_PENDING`.
-    if let Some((id, home)) = intent_on(store, key, now_ms) {
-        return pending_body(out, id, home);
-    }
+    // A key under an undecided cross-range intent has no answer yet. Name
+    // the deciding authority and refuse retryably rather than serve the
+    // pre-intent value (a stale read) or absent (an invented delete). See
+    // `KV_RESULT_TXN_PENDING`.
     let mut scratch = [0u8; MAX_VALUE_LEN];
+    match shadow_on(store, key, now_ms, &mut scratch) {
+        Ok(None | Some(Shadow::Aborted(_))) => {}
+        Ok(Some(Shadow::Undecided(by))) => return pending_body(out, &by, key),
+        Ok(Some(Shadow::Committed { by, staged, .. })) => {
+            return match staged_value(&scratch[staged]) {
+                Some(Some(v)) if v.len() <= out.len() => {
+                    out[..v.len()].copy_from_slice(v);
+                    (KV_RESULT_OK, v.len())
+                }
+                Some(Some(_)) => (KV_RESULT_INTERNAL, 0),
+                Some(None) => (KV_RESULT_NOT_FOUND, 0),
+                None => pending_body(out, &by, key),
+            };
+        }
+        Err(()) => return (KV_RESULT_INTERNAL, 0),
+    }
     match store.get_live(key, now_ms, &mut scratch) {
         GetOutcome::Absent => (KV_RESULT_NOT_FOUND, 0),
         GetOutcome::Found { value_len: n, meta } => {
@@ -5091,15 +4670,10 @@ fn apply_put<M: Materializer>(
     let get = (flags & PUT_FLAG_GET) != 0;
     let keepttl = (flags & PUT_FLAG_KEEPTTL) != 0;
 
-    let mut key_copy = [0u8; MAX_KEY_LEN];
-    let kn = key.len().min(MAX_KEY_LEN);
-    key_copy[..kn].copy_from_slice(&key[..kn]);
-    let key_slice = &key_copy[..kn];
-
     // The live lookup treats an expired record as absent before NX/XX
     // evaluation, so callers never overwrite a TTL'd entry through XX.
     let mut prev = [0u8; MAX_VALUE_LEN];
-    let existing = match store.get_live(key_slice, now_ms, &mut prev) {
+    let existing = match store.get_live(key, now_ms, &mut prev) {
         GetOutcome::Absent => None,
         GetOutcome::Found { value_len, meta } => Some((value_len, meta)),
         GetOutcome::TooBig | GetOutcome::Fault => return (KV_RESULT_INTERNAL, 0),
@@ -5125,8 +4699,28 @@ fn apply_put<M: Materializer>(
         }
     }
 
+    // The value found (Redis's GET option): `[present:u8][value]`, so an
+    // empty value is not read as none. A manifest goes back bare.
+    let mut prev_value_len = 0usize;
+    if get && !prev_meta {
+        let mark = usize::from(!was_manifest);
+        let value = existing.map_or(&[][..], |(n, _)| &prev[..n]);
+        prev_value_len = mark + value.len();
+        let Some(o) = out.get_mut(..prev_value_len) else {
+            return (KV_RESULT_INTERNAL, 0);
+        };
+        o[..mark].fill(u8::from(exists));
+        o[mark..].copy_from_slice(value);
+    }
+
     if nx && exists {
-        return (KV_RESULT_CAS_FAILED, 0);
+        // Not written; GET still answers the value that stands.
+        let result = if prev_value_len > 0 && was_manifest {
+            KV_RESULT_MANIFEST
+        } else {
+            KV_RESULT_CAS_FAILED
+        };
+        return (result, prev_value_len);
     }
     if xx && !exists {
         return (KV_RESULT_CAS_FAILED, 0);
@@ -5145,15 +4739,7 @@ fn apply_put<M: Materializer>(
         prev_meta_len = 1;
         if let Some((n, m)) = existing {
             let mut at = 1usize;
-            if !range_meta_put_as(
-                out,
-                &mut at,
-                key_slice,
-                &prev[..n],
-                &m,
-                false,
-                reads_manifests,
-            ) {
+            if !range_meta_put_as(out, &mut at, key, &prev[..n], &m, false, reads_manifests) {
                 return (KV_RESULT_INTERNAL, 0);
             }
             prev_meta_len = at;
@@ -5169,57 +4755,34 @@ fn apply_put<M: Materializer>(
         _ => value,
     };
 
-    let prev_value_bytes: Option<usize> = if get && exists {
-        let n = existing.map(|(n, _)| n).unwrap_or(0);
-        if n > out.len() {
-            return (KV_RESULT_INTERNAL, 0);
-        }
-        out[..n].copy_from_slice(&prev[..n]);
-        Some(n)
-    } else {
-        None
-    };
-
-    let prior_expiry = existing.map(|(_, m)| m.expiry_ms).unwrap_or(0);
-
-    if exists {
-        if !store.update_existing(key_slice, value) {
-            return (KV_RESULT_INTERNAL, 0);
-        }
-    } else if !store.insert_new(key_slice, value) {
-        return (KV_RESULT_INTERNAL, 0);
-    }
-
+    let old = existing.map(|(_, m)| m);
     // Expiry policy:
     //   KEEPTTL + existing key  → retain prior deadline
     //   ttl_ms > 0              → absolute deadline = now_ms + ttl_ms
     //   ttl_ms == 0 (and no KEEPTTL) → clear (sticky-set with no TTL)
-    let new_expiry = if keepttl && exists {
-        prior_expiry
-    } else if ttl_ms > 0 {
-        now_ms.saturating_add(ttl_ms)
+    let expiry_ms = match old {
+        Some(m) if keepttl => m.expiry_ms,
+        _ if ttl_ms > 0 => now_ms.saturating_add(ttl_ms),
+        _ => 0,
+    };
+    // The lease the key carries now: the put's, or the one it had.
+    let kept_lease = old.map_or(0, |m| m.lease_id);
+    let lease_id = match lease {
+        Some(l) if !ignore_lease => l,
+        _ => kept_lease,
+    };
+    // A manifest when this write put one, or kept one's value.
+    let flags = if manifest || (ignore_value && was_manifest) {
+        RECORD_MANIFEST
     } else {
         0
     };
-    if !store.set_expiry(key_slice, new_expiry) {
-        return (KV_RESULT_INTERNAL, 0);
-    }
-    // The lease the key carries now: the put's, or (ignore_lease) the
-    // one it had. A put without the lease flag leaves it as it was.
-    let new_lease = if ignore_lease {
-        existing.map(|(_, m)| m.lease_id)
-    } else {
-        lease
+    let attrs = Attrs {
+        expiry_ms,
+        lease_id,
+        flags,
     };
-    if let Some(l) = new_lease {
-        if !store.set_lease(key_slice, l) {
-            return (KV_RESULT_INTERNAL, 0);
-        }
-    }
-    // What the record is now: a manifest when this write put one, or
-    // kept one's value (ignore_value).
-    if (manifest || (ignore_value && was_manifest)) && !store.set_flags(key_slice, RECORD_MANIFEST)
-    {
+    if !store.write(key, value, old.as_ref(), attrs) {
         return (KV_RESULT_INTERNAL, 0);
     }
     // References: the new manifest holds its root; the one it replaced
@@ -5243,7 +4806,6 @@ fn apply_put<M: Materializer>(
         let (create, version) = existing.map_or((0, 1), |(_, m)| {
             (m.create_revision, m.version.saturating_add(1))
         });
-        let lease_now = new_lease.or(existing.map(|(_, m)| m.lease_id)).unwrap_or(0);
         let prev_kv = existing.map(|(n, m)| (&prev[..n], m));
         // A manifest's event says so: its value is the manifest, which a
         // watcher resolves (or refuses), never renders as the value.
@@ -5253,11 +4815,11 @@ fn apply_put<M: Materializer>(
             } else {
                 KV_OP_PUT
             },
-            key_slice,
+            key,
             value,
             create,
             version,
-            lease_now,
+            lease_id,
             prev_kv.as_ref().map(|(v, m)| (*v, m)),
         );
     }
@@ -5265,12 +4827,11 @@ fn apply_put<M: Materializer>(
         return (KV_RESULT_OK, prev_meta_len);
     }
 
-    match prev_value_bytes {
+    if get && was_manifest {
         // The previous value was a manifest, which this reader reads.
-        Some(n) if was_manifest => (KV_RESULT_MANIFEST, n),
-        Some(n) => (KV_RESULT_OK, n),
-        None => (KV_RESULT_OK, 0),
+        return (KV_RESULT_MANIFEST, prev_value_len);
     }
+    (KV_RESULT_OK, prev_value_len)
 }
 
 // ── Large values: chunks ──────────────────────────────────────────────
@@ -5358,6 +4919,9 @@ pub fn write_bound(op: u8, body: &[u8]) -> Option<usize> {
         }
         // The hold, and the lapsed ones it sweeps.
         KV_OP_RETAIN => Some(1 + RETAIN_SWEEP),
+        types::KV_OP_SPAN_GATE | types::KV_OP_SPAN_WRITE | types::KV_OP_PART => {
+            span_move::write_bound(op, body)
+        }
         _ => None,
     }
 }
@@ -5588,6 +5152,12 @@ fn apply_put_chunk<M: Materializer>(
 /// Most queue entries one sweep takes.
 pub const SWEEP_BUDGET_MAX: usize = 64;
 
+/// Records a sweep's pass may have written when it takes one more chunk: the
+/// largest node's removal (its own records, and two for each child) still
+/// fits the disk store's memtable.
+const SWEEP_WRITES: usize =
+    disk_store::MEMTABLE_MAX_ENTRIES - CHUNK_RECORDS - 2 * kv_chunks::FANOUT;
+
 /// A due-list of queue entries.
 type Due = [kv_chunks::Queued; SWEEP_BUDGET_MAX];
 
@@ -5613,7 +5183,7 @@ struct DueAt {
 
 /// The entries of the chunk queue `ks` due by `due` (every entry, with
 /// `None`), at most `left`, into `got`: how many. `None` on a provider
-/// fault. A sorted walk stops at the first entry not due: the queue
+/// fault. The walk stops at the first entry not due: the queue
 /// sorts by revision, and the committed clock never runs backwards
 /// along the log, so nothing after it is due either.
 fn due_entries<M: Materializer>(
@@ -5624,7 +5194,6 @@ fn due_entries<M: Materializer>(
     got: &mut Due,
 ) -> Option<usize> {
     let mut n = 0usize;
-    let sorted = store.walk_sorted();
     let (t, d, k) = store.key_identity();
     store.set_key_identity(kv_chunks::QUEUE_TENANT, kv_chunks::QUEUE_DATABASE, ks);
     let r = store.walk_live_meta(&[], &[], 0, 0, |key, value, _| {
@@ -5646,10 +5215,8 @@ fn due_entries<M: Materializer>(
                 *g = q;
             }
             n += 1;
-        } else if sorted {
-            return false;
         }
-        n < left
+        taken && n < left
     });
     store.set_key_identity(t, d, k);
     (r == KV_RESULT_OK).then_some(n)
@@ -5704,6 +5271,10 @@ fn apply_chunk_sweep<M: Materializer>(
         queued_before_ms,
     };
     let mut got: Due = [NO_ENTRY; SWEEP_BUDGET_MAX];
+    // A pass stops where its writes might outgrow what one op may add to
+    // the disk store's memtable: the next takes the rest.
+    let mut writes = 0usize;
+    let mut cut = false;
     // Releases: a superseded manifest's root loses its reference.
     let Some(n) = due_entries(store, kv_chunks::KS_CHUNK_RETIRE, Some(due), left, &mut got) else {
         return (KV_RESULT_INTERNAL, 0);
@@ -5718,6 +5289,7 @@ fn apply_chunk_sweep<M: Materializer>(
         }
     }
     left -= n;
+    writes += 3 * n;
     // Unreferenced chunks: gone, a node's children released. A node the
     // store has no room to take apart stays queued; the pass goes on to
     // the rest, whose removals make room.
@@ -5726,10 +5298,14 @@ fn apply_chunk_sweep<M: Materializer>(
     };
     let mut short_of_room = false;
     for q in &got[..n] {
+        if writes > SWEEP_WRITES {
+            cut = true;
+            break;
+        }
         match as_identity(store, q.tenant, q.database, |s| {
             remove_chunk(s, q.rev, &q.hash, now_ms)
         }) {
-            Removal::Done => {}
+            Removal::Done(children) => writes += CHUNK_RECORDS + 2 * children,
             Removal::NoRoom => short_of_room = true,
             Removal::Fault => return (KV_RESULT_INTERNAL, 0),
         }
@@ -5757,7 +5333,7 @@ fn apply_chunk_sweep<M: Materializer>(
     let Some(o) = out.first_mut() else {
         return (KV_RESULT_INTERNAL, 0);
     };
-    *o = if (r_due || z_due) && !short_of_room {
+    *o = if cut || ((r_due || z_due) && !short_of_room) {
         SWEEP_MORE
     } else {
         0
@@ -5767,7 +5343,8 @@ fn apply_chunk_sweep<M: Materializer>(
 
 /// What taking one unreferenced chunk apart came to.
 enum Removal {
-    Done,
+    /// Gone, and this many children with a reference fewer.
+    Done(usize),
     /// Left as it was: the store has no room for the entries its
     /// children would queue.
     NoRoom,
@@ -5823,7 +5400,7 @@ fn remove_chunk<M: Materializer>(
         })
         && node.is_none_or(|p| kv_chunks::children(p).all(|c| decref_chunk(store, &c, now_ms)));
     if ok {
-        Removal::Done
+        Removal::Done(children)
     } else {
         Removal::Fault
     }
@@ -5873,32 +5450,24 @@ fn apply_cas<M: Materializer>(
         return (KV_RESULT_INTERNAL, 0);
     };
 
-    let mut key_copy = [0u8; MAX_KEY_LEN];
-    let kn = key.len().min(MAX_KEY_LEN);
-    key_copy[..kn].copy_from_slice(&key[..kn]);
-    let key_slice = &key_copy[..kn];
-
     // The live lookup sees an expired record as absent, so the
     // witness check sees a fresh world.
     let mut scratch = [0u8; MAX_VALUE_LEN];
-    match store.get_live(key_slice, now_ms, &mut scratch) {
+    match store.get_live(key, now_ms, &mut scratch) {
         GetOutcome::Found { meta, value_len } => {
             // Existing record: witness must equal the current mod_revision.
             if meta.mod_revision != witness {
                 return (KV_RESULT_CAS_FAILED, 0);
             }
             let old_root = manifest_root(&scratch[..value_len], &meta);
-            if !store.update_existing(key_slice, value) {
+            // No expiry of its own: the deadline stays, and the lease.
+            if !store.write(key, value, Some(&meta), Attrs::kept(Some(&meta))) {
                 return (KV_RESULT_INTERNAL, 0);
             }
             if let Some(root) = old_root {
                 if !release_root(store, &root, now_ms) {
                     return (KV_RESULT_INTERNAL, 0);
                 }
-            }
-            // CAS doesn't carry an expiry field — preserve the prior deadline.
-            if !store.set_expiry(key_slice, meta.expiry_ms) {
-                return (KV_RESULT_INTERNAL, 0);
             }
             (KV_RESULT_OK, 0)
         }
@@ -5907,7 +5476,7 @@ fn apply_cas<M: Materializer>(
             if witness != 0 {
                 return (KV_RESULT_CAS_FAILED, 0);
             }
-            if !store.insert_new(key_slice, value) {
+            if !store.write(key, value, None, Attrs::NONE) {
                 return (KV_RESULT_INTERNAL, 0);
             }
             (KV_RESULT_OK, 0)
@@ -5930,7 +5499,6 @@ fn apply_txn<M: Materializer>(
     let Some(cmp_count) = read_u16(body, &mut off) else {
         return (KV_RESULT_INTERNAL, 0);
     };
-    let cmps_start = off;
     let mut succeeded = true;
     let mut c = 0u16;
     while c < cmp_count {
@@ -5964,8 +5532,6 @@ fn apply_txn<M: Materializer>(
         }
         c += 1;
     }
-    let _ = cmps_start;
-
     // Skip past the THEN list when ELSE will run, and vice versa.
     let Some(then_count) = read_u16(body, &mut off) else {
         return (KV_RESULT_INTERNAL, 0);
@@ -6015,49 +5581,6 @@ fn apply_txn<M: Materializer>(
         (else_count, else_start, local_off)
     };
 
-    // Pre-flight capacity, so a multi-put transaction is all-or-nothing.
-    // Count the NEW keys the chosen branch's puts would insert and refuse
-    // the whole txn up front if they would not all fit, rather than
-    // tearing at the op that fills the store: an INSERT that persisted its
-    // row but not its index entry leaves a corrupt secondary index that
-    // reports rows the scan cannot find. Overwrites cost no slot, so an
-    // UPDATE against a near-full store still commits. Providers with no
-    // ceiling (`usize::MAX`) skip the walk entirely.
-    let free = store.free_slots();
-    if free != usize::MAX {
-        let mut new_keys = 0usize;
-        let mut o = branch_start;
-        let mut n = 0u16;
-        while n < branch_count {
-            let Some(op_byte) = read_u8(body, &mut o) else {
-                return (KV_RESULT_INTERNAL, 0);
-            };
-            let Some(blen) = read_u16(body, &mut o) else {
-                return (KV_RESULT_INTERNAL, 0);
-            };
-            let bend = o + blen as usize;
-            if bend > branch_end {
-                return (KV_RESULT_INTERNAL, 0);
-            }
-            // Slot-consuming ops lead with `[key_len:u16][key…]`; only a
-            // PUT/INCR of an ABSENT key claims a slot.
-            if op_byte == KV_OP_PUT || op_byte == KV_OP_INCR {
-                let mut ko = o;
-                if let Some(k) = read_key(body, &mut ko) {
-                    let mut probe = [0u8; MAX_VALUE_LEN];
-                    if let GetOutcome::Absent = store.get_live(k, now_ms, &mut probe) {
-                        new_keys += 1;
-                    }
-                }
-            }
-            o = bend;
-            n += 1;
-        }
-        if new_keys > free {
-            return (KV_RESULT_INTERNAL, 0);
-        }
-    }
-
     // Header: [succeeded:u8][op_count:u16 LE]
     if out.len() < 3 {
         return (KV_RESULT_INTERNAL, 0);
@@ -6068,6 +5591,7 @@ fn apply_txn<M: Materializer>(
 
     // Execute the chosen branch's ops, accumulating per-op results.
     let mut op_buf_off = branch_start;
+    let mut sub_out = [0u8; 8192];
     let mut k = 0u16;
     while k < branch_count {
         let Some(op_byte) = read_u8(body, &mut op_buf_off) else {
@@ -6083,9 +5607,16 @@ fn apply_txn<M: Materializer>(
         let sub_body = &body[op_buf_off..bend];
         op_buf_off = bend;
 
-        // Cap per-op result body length so we can fit a u16 header.
-        let mut sub_out = [0u8; 8192];
         let (sub_result, sub_len) = apply_mat(store, op_byte, sub_body, &mut sub_out, now_ms);
+        // What an op found (a key absent, a witness stale) is its answer. One
+        // that could not be applied refuses the transaction whole: an INSERT
+        // that stored its row but not its index entry would leave an index
+        // that lies. So does a refused transaction within this one, whose
+        // earlier ops wrote.
+        let whole = matches!(op_byte, KV_OP_TXN | KV_OP_ETCD_TXN | KV_OP_IDEMPOTENT);
+        if refused(sub_result, sub_len) && (whole || !refused_for_state(sub_result)) {
+            return (sub_result, 0);
+        }
 
         if out_off + 1 + 2 + sub_len > out.len() {
             return (KV_RESULT_INTERNAL, 0);
@@ -6126,62 +5657,8 @@ fn etcd_span<'a>(
 }
 
 /// [`KV_OP_DELETE_META`]: gather the span's live keys (and, with prev_kv,
-/// values) into the answer, then delete them all and bump the revision
-/// once — one revision for the whole range, as etcd's DeleteRange.
-/// A KVS entry at `out[e..]` (`[klen:2][key][vlen:4][value][meta:32]`,
-/// then `[flags:1]` when `marked`): its key and where it ends.
-fn kvs_entry_at(out: &[u8], e: usize, marked: bool) -> Option<(&[u8], usize)> {
-    let kl = u16::from_le_bytes([*out.get(e)?, *out.get(e + 1)?]) as usize;
-    let key = out.get(e + 2..e + 2 + kl)?;
-    let vl = u32::from_le_bytes(out.get(e + 2 + kl..e + 6 + kl)?.try_into().ok()?) as usize;
-    let end = e + 6 + kl + vl + 32 + usize::from(marked);
-    out.get(..end)?;
-    Some((key, end))
-}
-
-/// Order the `n` KVS entries in `out[from..to]` by key, in place: each
-/// place takes the least of the entries after it, rotated into it.
-/// `false` when the entries are not the shape they claim.
-fn sort_kvs_entries(out: &mut [u8], from: usize, to: usize, n: usize, marked: bool) -> bool {
-    let mut p = from;
-    for _ in 0..n {
-        // The least entry from `p` on.
-        let (mut best, mut best_end) = (p, 0usize);
-        let mut e = p;
-        while e < to {
-            let Some((key, end)) = kvs_entry_at(out, e, marked) else {
-                return false;
-            };
-            let less =
-                best_end == 0 || kvs_entry_at(out, best, marked).is_some_and(|(bk, _)| key < bk);
-            if less {
-                best = e;
-                best_end = end;
-            }
-            e = end;
-        }
-        if best_end == 0 {
-            return false;
-        }
-        // Rotate it to the front of what is left (three reversals: no
-        // panic path, unlike `rotate_right`).
-        let k = best_end - best;
-        let Some(span) = out.get_mut(p..best_end) else {
-            return false;
-        };
-        span.reverse();
-        match span.split_at_mut_checked(k) {
-            Some((head, tail)) => {
-                head.reverse();
-                tail.reverse();
-            }
-            None => return false,
-        }
-        p += k;
-    }
-    p == to
-}
-
+/// values) into the answer, in key order, then delete them all at one
+/// revision, as etcd's DeleteRange.
 fn apply_delete_meta<M: Materializer>(
     store: &mut M,
     body: &[u8],
@@ -6234,11 +5711,6 @@ fn apply_delete_meta<M: Materializer>(
     if full || n > u64::from(u16::MAX) {
         return (KV_RESULT_QUOTA, 0);
     }
-    // In key order, as etcd answers (and so its watchers see the deletes),
-    // whatever order the provider walked in.
-    if !store.walk_sorted() && !sort_kvs_entries(out, 11, at, n as usize, manifests) {
-        return (KV_RESULT_INTERNAL, 0);
-    }
     // Delete what was gathered: the keys are read back from the answer.
     let mut p = 11usize;
     let mut deleted = 0u64;
@@ -6260,9 +5732,6 @@ fn apply_delete_meta<M: Materializer>(
             None => return (KV_RESULT_INTERNAL, 0),
         }
     }
-    if deleted > 0 {
-        store.bump_revision();
-    }
     out[0..8].copy_from_slice(&deleted.to_le_bytes());
     // The KVS `more` byte carries the prev_kv flag here: whether the
     // entries' values are the deleted values (the answer says what it is).
@@ -6270,6 +5739,11 @@ fn apply_delete_meta<M: Materializer>(
     out[9..11].copy_from_slice(&(n as u16).to_le_bytes());
     (KV_RESULT_KVS, at)
 }
+
+/// Keys one [`KV_OP_LEASE_REVOKE`] deletes; the caller asks again for the
+/// rest. Each is a tombstone and at most one released root, so the op fits
+/// the disk store's memtable.
+pub const REVOKE_KEYS_MAX: u64 = 240;
 
 /// [`KV_OP_LEASE_REVOKE`] (`delete`) / [`KV_OP_LEASE_KEYS`]: the live keys
 /// attached to a lease, gathered into the answer as far as it holds them
@@ -6301,7 +5775,7 @@ fn apply_lease_keys<M: Materializer>(
         if m.lease_id != lease {
             return true;
         }
-        if n < u64::from(u16::MAX) && range_meta_put(out, &mut at, k, v, m, true) {
+        if n < REVOKE_KEYS_MAX && range_meta_put(out, &mut at, k, v, m, true) {
             n += 1;
             true
         } else {
@@ -6326,9 +5800,6 @@ fn apply_lease_keys<M: Materializer>(
                 Some(false) => {}
                 None => return (KV_RESULT_INTERNAL, 0),
             }
-        }
-        if deleted > 0 {
-            store.bump_revision();
         }
     }
     out[0..8].copy_from_slice(&(if delete { deleted } else { n }).to_le_bytes());
@@ -6609,6 +6080,19 @@ pub fn hold_floor<M: Materializer>(store: &mut M, now_ms: u64) -> Option<u64> {
     (r == KV_RESULT_OK).then_some(low)
 }
 
+/// How far history may be reclaimed now, of a `requested` floor: never past
+/// a live retention hold (a backup is still reading there). The floor
+/// already in force when a hold lies below it; `None` when the device
+/// deferred or failed the read of the holds.
+pub fn reclaim_floor<S: RunStorage>(
+    mat: &mut DiskMaterializer<'_, S>,
+    requested: u64,
+    now_ms: u64,
+) -> Option<u64> {
+    let held = hold_floor(mat, now_ms)?;
+    Some(requested.min(held).max(mat.store.state.compaction_floor))
+}
+
 /// [`KV_OP_RETAIN`]: take, move, renew or release one hold (the rules
 /// are the op's docs).
 fn apply_retain<M: Materializer>(
@@ -6756,72 +6240,16 @@ fn lease_keys_page<M: Materializer>(
     let mut at = 11usize;
     let mut n = 0u64;
     let mut more = false;
-    let mut last = [0u8; MAX_KEY_LEN];
-    let mut last_len = after.len().min(MAX_KEY_LEN);
-    last[..last_len].copy_from_slice(&after[..last_len]);
-    let mut started = !after.is_empty();
-    let meta_of = |lease_id: u64| RecMeta {
-        create_revision: 0,
-        mod_revision: 0,
-        version: 0,
-        lease_id,
-        expiry_ms: 0,
-        commit_ts: 0,
-        flags: 0,
-    };
-    if store.walk_sorted() {
-        let r = store.walk_live_meta(&[], &[], 0, now_ms, |k, _v, m| {
-            if m.lease_id != lease || (started && k <= &last[..last_len]) {
-                return true;
-            }
-            if n < u64::from(u16::MAX)
-                && range_meta_put(out, &mut at, k, &[], &meta_of(lease), true)
-            {
-                n += 1;
-                true
-            } else {
-                more = true;
-                false
-            }
-        });
-        if r != KV_RESULT_OK {
-            return (r, 0);
+    let r = store.walk_live_meta(after, &[], 0, now_ms, |k, _v, m| {
+        if m.lease_id != lease || (!after.is_empty() && k == after) {
+            return true;
         }
-    } else {
-        loop {
-            let mut best = [0u8; MAX_KEY_LEN];
-            let mut best_len = 0usize;
-            let mut found = false;
-            let r = store.walk_live_meta(&[], &[], 0, now_ms, |k, _v, m| {
-                if m.lease_id != lease
-                    || k.len() > MAX_KEY_LEN
-                    || (started && k <= &last[..last_len])
-                    || (found && k >= &best[..best_len])
-                {
-                    return true;
-                }
-                best[..k.len()].copy_from_slice(k);
-                best_len = k.len();
-                found = true;
-                true
-            });
-            if r != KV_RESULT_OK {
-                return (r, 0);
-            }
-            if !found {
-                break;
-            }
-            if n >= u64::from(u16::MAX)
-                || !range_meta_put(out, &mut at, &best[..best_len], &[], &meta_of(lease), true)
-            {
-                more = true;
-                break;
-            }
-            n += 1;
-            last[..best_len].copy_from_slice(&best[..best_len]);
-            last_len = best_len;
-            started = true;
-        }
+        more = n >= u64::from(u16::MAX) || !range_meta_put(out, &mut at, k, &[], m, true);
+        n += u64::from(!more);
+        !more
+    });
+    if r != KV_RESULT_OK {
+        return (r, 0);
     }
     out[0..8].copy_from_slice(&n.to_le_bytes());
     out[8] = u8::from(more);
@@ -7133,27 +6561,32 @@ fn apply_delete<M: Materializer>(
     let Some(count) = read_u16(body, &mut off) else {
         return (KV_RESULT_INTERNAL, 0);
     };
-    let mut deleted: i64 = 0;
-    let mut i = 0;
-    while i < count {
-        let Some(key) = read_key(body, &mut off) else {
+    // Checked whole first: once it starts, nothing refuses it.
+    let mut end = off;
+    for _ in 0..count {
+        if read_key(body, &mut end).is_none() {
             return (KV_RESULT_INTERNAL, 0);
-        };
+        }
+    }
+    let Some(answer) = out.get_mut(..8) else {
+        return (KV_RESULT_INTERNAL, 0);
+    };
+    let mut deleted: i64 = 0;
+    while let Some(key) = (off < end).then(|| read_key(body, &mut off)).flatten() {
         match remove_noted(store, key, now_ms) {
             Some(true) => deleted += 1,
             Some(false) => {}
             None => return (KV_RESULT_INTERNAL, 0),
         }
-        i += 1;
     }
-    if deleted > 0 {
-        store.bump_revision();
-    }
-    if out.len() < 8 {
-        return (KV_RESULT_INTERNAL, 0);
-    }
-    out[..8].copy_from_slice(&deleted.to_le_bytes());
+    answer.copy_from_slice(&deleted.to_le_bytes());
     (KV_RESULT_INTEGER, 8)
+}
+
+/// Whether an INCR, DECR, APPEND or PREPEND body ends with
+/// [`types::MODIFY_FLAG_MEMCACHED`].
+fn memcached_rules(body: &[u8], off: &mut usize) -> bool {
+    read_u8(body, off).unwrap_or(0) & types::MODIFY_FLAG_MEMCACHED != 0
 }
 
 fn apply_incr_or_decr<M: Materializer>(
@@ -7167,41 +6600,51 @@ fn apply_incr_or_decr<M: Materializer>(
     let Some(key) = read_key(body, &mut off) else {
         return (KV_RESULT_INTERNAL, 0);
     };
-    let Some(delta_raw) = read_i64(body, &mut off) else {
+    let Some(delta) = read_i64(body, &mut off) else {
         return (KV_RESULT_INTERNAL, 0);
     };
-    let delta = if is_incr { delta_raw } else { -delta_raw };
-
-    let mut key_copy = [0u8; MAX_KEY_LEN];
-    let kn = key.len().min(MAX_KEY_LEN);
-    key_copy[..kn].copy_from_slice(&key[..kn]);
-    let key_slice = &key_copy[..kn];
-
+    let memcached = memcached_rules(body, &mut off);
     // The live lookup sees an expired record as absent, so INCR on an
     // expired key starts fresh from 0.
     let mut scratch = [0u8; MAX_VALUE_LEN];
-    let (exists, current): (bool, i64) = match store.get_live(key_slice, now_ms, &mut scratch) {
-        GetOutcome::Found { value_len, .. } => match parse_decimal_i64(&scratch[..value_len]) {
-            Some(n) => (true, n),
-            None => return (KV_RESULT_WRONG_TYPE, 0),
-        },
-        GetOutcome::Absent => (false, 0),
+    let old = match store.get_live(key, now_ms, &mut scratch) {
+        GetOutcome::Found { meta, .. } if meta.flags & RECORD_MANIFEST != 0 => {
+            return (KV_RESULT_WRONG_TYPE, 0);
+        }
+        GetOutcome::Found { value_len, meta } => Some((value_len, meta)),
+        GetOutcome::Absent if memcached => return (KV_RESULT_NOT_FOUND, 0),
+        GetOutcome::Absent => None,
         GetOutcome::TooBig | GetOutcome::Fault => return (KV_RESULT_INTERNAL, 0),
     };
-    let new_value = match current.checked_add(delta) {
-        Some(v) => v,
-        None => return (KV_RESULT_WRONG_TYPE, 0),
-    };
-
+    let current = old.map_or(&b"0"[..], |(n, _)| &scratch[..n]);
+    let old = old.map(|(_, m)| m);
     let mut buf = [0u8; 32];
-    let n = format_decimal_i64(new_value, &mut buf);
-    let formatted = &buf[..n];
-
-    if exists {
-        if !store.update_existing(key_slice, formatted) {
-            return (KV_RESULT_INTERNAL, 0);
-        }
-    } else if !store.insert_new(key_slice, formatted) {
+    // The new number, and its digits' length in `buf`.
+    let sum = if memcached {
+        parse_decimal_u64(current).map(|n| {
+            let by = delta as u64;
+            let sum = if is_incr {
+                n.wrapping_add(by)
+            } else {
+                n.saturating_sub(by)
+            };
+            (sum as i64, format_decimal_u64(sum, &mut buf))
+        })
+    } else {
+        parse_decimal_i64(current)
+            .and_then(|n| {
+                if is_incr {
+                    n.checked_add(delta)
+                } else {
+                    n.checked_sub(delta)
+                }
+            })
+            .map(|sum| (sum, format_decimal_i64(sum, &mut buf)))
+    };
+    let Some((new_value, n)) = sum else {
+        return (KV_RESULT_WRONG_TYPE, 0);
+    };
+    if !store.write(key, &buf[..n], old.as_ref(), Attrs::kept(old.as_ref())) {
         return (KV_RESULT_INTERNAL, 0);
     }
 
@@ -7231,8 +6674,9 @@ fn apply_prepend<M: Materializer>(
 }
 
 /// APPEND/PREPEND share everything except which side the new bytes
-/// join. Both preserve the record's TTL, bump the revision, and
-/// create-on-absent with just the new bytes.
+/// join. Both preserve the record's TTL, bump the revision, and create an
+/// absent key with just the new bytes, unless the op goes by memcached's
+/// rules.
 fn apply_concat<M: Materializer>(
     store: &mut M,
     body: &[u8],
@@ -7247,26 +6691,22 @@ fn apply_concat<M: Materializer>(
     let Some(add) = read_value(body, &mut off) else {
         return (KV_RESULT_INTERNAL, 0);
     };
-    let mut key_copy = [0u8; MAX_KEY_LEN];
-    let kn = key.len().min(MAX_KEY_LEN);
-    key_copy[..kn].copy_from_slice(&key[..kn]);
-    let key_slice = &key_copy[..kn];
-
+    let memcached = memcached_rules(body, &mut off);
     // The live lookup sees an expired record as absent, so
     // APPEND/PREPEND start fresh rather than extending a stale value.
     let mut scratch = [0u8; MAX_VALUE_LEN];
-    let new_len: usize = match store.get_live(key_slice, now_ms, &mut scratch) {
+    let new_len: usize = match store.get_live(key, now_ms, &mut scratch) {
         // A large value is not extended byte-wise in place.
         GetOutcome::Found { meta, .. } if meta.flags & RECORD_MANIFEST != 0 => {
             return (KV_RESULT_MANIFEST, 0);
         }
         GetOutcome::Found {
             value_len: existing_len,
-            ..
+            meta,
         } => {
             let combined_len = existing_len + add.len();
             if combined_len > MAX_VALUE_LEN {
-                return (KV_RESULT_INTERNAL, 0);
+                return (KV_RESULT_TOO_LARGE, 0);
             }
             // Stage the combined value so neither side is clobbered
             // mid-copy.
@@ -7278,13 +6718,19 @@ fn apply_concat<M: Materializer>(
                 tmp[..existing_len].copy_from_slice(&scratch[..existing_len]);
                 tmp[existing_len..combined_len].copy_from_slice(add);
             }
-            if !store.update_existing(key_slice, &tmp[..combined_len]) {
+            if !store.write(
+                key,
+                &tmp[..combined_len],
+                Some(&meta),
+                Attrs::kept(Some(&meta)),
+            ) {
                 return (KV_RESULT_INTERNAL, 0);
             }
             combined_len
         }
+        GetOutcome::Absent if memcached => return (KV_RESULT_NOT_FOUND, 0),
         GetOutcome::Absent => {
-            if !store.insert_new(key_slice, add) {
+            if !store.write(key, add, None, Attrs::NONE) {
                 return (KV_RESULT_INTERNAL, 0);
             }
             add.len()
@@ -7479,38 +6925,32 @@ fn apply_mset<M: Materializer>(
         } else {
             None
         };
-        let mut key_copy = [0u8; MAX_KEY_LEN];
-        let kn = key.len().min(MAX_KEY_LEN);
-        key_copy[..kn].copy_from_slice(&key[..kn]);
-        let key_slice = &key_copy[..kn];
-
-        let (exists, old_root) = match store.get_live(key_slice, now_ms, &mut scratch) {
+        let (old, old_root) = match store.get_live(key, now_ms, &mut scratch) {
             GetOutcome::Found { value_len, meta } => {
-                (true, manifest_root(&scratch[..value_len], &meta))
+                (Some(meta), manifest_root(&scratch[..value_len], &meta))
             }
-            GetOutcome::Absent => (false, None),
+            GetOutcome::Absent => (None, None),
             GetOutcome::TooBig | GetOutcome::Fault => return (KV_RESULT_INTERNAL, 0),
         };
-        // Each key its own revision, as before; a released manifest's
-        // bookkeeping in the key's.
-        let ok = batched(store, |s| {
-            let wrote = if exists {
-                s.update_existing(key_slice, value)
+        let attrs = Attrs {
+            // MSET clears TTL — Redis semantics.
+            expiry_ms: 0,
+            flags: if manifest.is_some() {
+                RECORD_MANIFEST
             } else {
-                s.insert_new(key_slice, value)
-            };
-            // A manifest holds its root; the one replaced releases its own.
-            wrote
-                && manifest.is_none_or(|m| {
-                    s.set_flags(key_slice, RECORD_MANIFEST) && incref_chunk(s, &m.root, now_ms)
-                })
+                0
+            },
+            ..Attrs::kept(old.as_ref())
+        };
+        // Each key its own revision; a released manifest's bookkeeping in
+        // the key's. A manifest holds its root; the one replaced releases
+        // its own.
+        let ok = batched(store, |s| {
+            s.write(key, value, old.as_ref(), attrs)
+                && manifest.is_none_or(|m| incref_chunk(s, &m.root, now_ms))
                 && old_root.is_none_or(|root| release_root(s, &root, now_ms))
         });
         if !ok {
-            return (KV_RESULT_INTERNAL, 0);
-        }
-        // MSET clears TTL — Redis semantics.
-        if !store.set_expiry(key_slice, 0) {
             return (KV_RESULT_INTERNAL, 0);
         }
         i += 1;
@@ -7852,10 +7292,7 @@ extern crate alloc;
 // the only authority on the outcome. Participants never decide; they
 // stage, and they resolve when told.
 
-/// Keyspace holding write intents, keyed by the user key they shadow.
-pub const KS_TXN_INTENT: u32 = 0x8009_0001;
-/// Keyspace holding home transaction records, keyed by transaction id.
-pub const KS_TXN_RECORD: u32 = 0x8009_0002;
+pub use internal_key::{is_txn_state, KS_TXN_INTENT, KS_TXN_RECORD};
 
 /// 4-byte big-endian keyspace prefix, matching `sql_exec::kv_key`.
 const KEYSPACE_PREFIX_LEN: usize = 4;
@@ -7878,6 +7315,186 @@ fn txn_record_key(out: &mut [u8; MAX_KEY_LEN], txn_id: u128) -> usize {
     out[0..KEYSPACE_PREFIX_LEN].copy_from_slice(&KS_TXN_RECORD.to_be_bytes());
     out[KEYSPACE_PREFIX_LEN..KEYSPACE_PREFIX_LEN + 16].copy_from_slice(&txn_id.to_le_bytes());
     KEYSPACE_PREFIX_LEN + 16
+}
+
+// ── What unresolved transactions hold back ────────────────────────────
+//
+// A staged write becomes a version when its transaction resolves, stamped
+// with the transaction's commit timestamp, and by then later writes of this
+// store have later timestamps. So a prepare fixes the lowest timestamp its
+// transaction may still commit at, its floor: the prepare's own, which is
+// above every one this store has given out. The coordinator commits at or
+// above the floors of all its participants. Until the last intent is gone
+// the store may not say that all is written at or below a timestamp the
+// floor is under ([`txn_floor`]).
+//
+// The floors are one small record, written by the commands that stage and
+// resolve: every replica, a replay and a snapshot hold the same, and the
+// lowest is found without a walk of the intents.
+
+/// The store's own keyspace for the floors, in no tenant.
+pub const KS_TXN_FLOOR: u32 = 0x800D_0006;
+const FLOOR_KEY: &[u8] = b"floors";
+/// Transactions with intents here at once. A prepare past it is refused
+/// `KV_RESULT_QUOTA`, and is asked again.
+const TXN_FLOORS_MAX: usize = 64;
+/// `[txn:16][floor:8][intents:4]`.
+const FLOOR_LEN: usize = 16 + 8 + 4;
+
+#[derive(Clone, Copy)]
+struct Floor {
+    txn: u128,
+    at: u64,
+    intents: u32,
+}
+
+struct Floors {
+    held: [Floor; TXN_FLOORS_MAX],
+    n: usize,
+}
+
+impl Floors {
+    fn live(&self) -> &[Floor] {
+        self.held.get(..self.n).unwrap_or(&[])
+    }
+
+    fn find(&mut self, txn: u128) -> Option<&mut Floor> {
+        self.held.iter_mut().take(self.n).find(|f| f.txn == txn)
+    }
+
+    fn lowest(&self) -> Option<&Floor> {
+        self.live().iter().min_by_key(|f| f.at)
+    }
+}
+
+/// Run `f` bound to `ks` of the store's own, in no tenant, then restore the
+/// command's identity: what it keeps there is for the whole store, whoever
+/// the command in flight is for.
+fn in_store_space<M: Materializer, R>(store: &mut M, ks: u32, f: impl FnOnce(&mut M) -> R) -> R {
+    let (t, d, k) = store.key_identity();
+    store.set_key_identity(0, 0, ks);
+    let r = f(store);
+    store.set_key_identity(t, d, k);
+    r
+}
+
+/// The floors held here. `None` on a fault.
+fn load_floors<M: Materializer>(store: &mut M) -> Option<Floors> {
+    let mut b = [0u8; TXN_FLOORS_MAX * FLOOR_LEN];
+    let n = in_store_space(store, KS_TXN_FLOOR, |s| {
+        match s.get_live(FLOOR_KEY, 0, &mut b) {
+            GetOutcome::Found { value_len, .. } => Some(value_len),
+            GetOutcome::Absent => Some(0),
+            GetOutcome::TooBig | GetOutcome::Fault => None,
+        }
+    })?;
+    let mut floors = Floors {
+        held: [Floor {
+            txn: 0,
+            at: 0,
+            intents: 0,
+        }; TXN_FLOORS_MAX],
+        n: n / FLOOR_LEN,
+    };
+    for (f, e) in floors
+        .held
+        .iter_mut()
+        .zip(b.get(..n)?.chunks_exact(FLOOR_LEN))
+    {
+        f.txn = u128::from_le_bytes(*e.first_chunk()?);
+        f.at = u64::from_le_bytes(*e.get(16..)?.first_chunk()?);
+        f.intents = u32::from_le_bytes(*e.get(24..)?.first_chunk()?);
+    }
+    Some(floors)
+}
+
+/// Keep the floors of transactions that still have intents here.
+fn store_floors<M: Materializer>(store: &mut M, floors: &Floors) -> Option<()> {
+    let mut b = [0u8; TXN_FLOORS_MAX * FLOOR_LEN];
+    let mut n = 0usize;
+    for (f, e) in floors
+        .live()
+        .iter()
+        .filter(|f| f.intents > 0)
+        .zip(b.chunks_exact_mut(FLOOR_LEN))
+    {
+        e.get_mut(..16)?.copy_from_slice(&f.txn.to_le_bytes());
+        e.get_mut(16..24)?.copy_from_slice(&f.at.to_le_bytes());
+        e.get_mut(24..)?.copy_from_slice(&f.intents.to_le_bytes());
+        n += FLOOR_LEN;
+    }
+    let b = b.get(..n)?;
+    in_store_space(store, KS_TXN_FLOOR, |s| s.put_meta(FLOOR_KEY, b)).then_some(())
+}
+
+/// The lowest timestamp an unresolved intent of this store may still be
+/// resolved at; `u64::MAX` with no intent. `None` on a fault.
+pub fn txn_floor<M: Materializer>(store: &mut M) -> Option<u64> {
+    let floors = load_floors(store)?;
+    Some(floors.lowest().map_or(u64::MAX, |f| f.at))
+}
+
+/// When a transaction that committed at `commit_ts` is written here: then,
+/// and never below the floor its intents held. An intent this store holds no
+/// floor for (from a backup, or staged before one was kept) held nothing
+/// back, and is written no earlier than the command that resolves it.
+fn written_at<M: Materializer>(store: &mut M, txn_id: u128, commit_ts: u64) -> Option<u64> {
+    let own = store.commit_ts();
+    let floor = load_floors(store)?.find(txn_id).map_or(own, |f| f.at);
+    Some(commit_ts.max(floor))
+}
+
+/// `gone` intents of the transaction are.
+fn release_floor<M: Materializer>(store: &mut M, txn_id: u128, gone: u32) -> Option<()> {
+    let mut floors = load_floors(store)?;
+    let Some(f) = floors.find(txn_id) else {
+        return Some(());
+    };
+    f.intents = f.intents.saturating_sub(gone);
+    store_floors(store, &floors)
+}
+
+/// An intent of the transaction that holds this store back the furthest, as
+/// the answer a read it blocks gives (its length): whoever gets it sees that
+/// transaction to its outcome, its coordinator having died or not. Found by
+/// a walk of the intents, so for one who has waited.
+fn oldest_intent<M: Materializer>(
+    store: &mut M,
+    out: &mut [u8],
+    now_ms: u64,
+) -> Option<Option<usize>> {
+    let floors = load_floors(store)?;
+    let Some(oldest) = floors.lowest() else {
+        return Some(None);
+    };
+    span_move::intent_in(store, &[], &[], Some(oldest.txn), out, now_ms)
+}
+
+/// An intent under the bound identity, as [`oldest_intent`] answers one.
+fn intent_here<M: Materializer>(
+    store: &mut M,
+    out: &mut [u8],
+    now_ms: u64,
+) -> Option<Option<usize>> {
+    if load_floors(store)?.live().is_empty() {
+        return Some(None);
+    }
+    let mut found = None;
+    let code = store.walk_live_meta(
+        &KS_TXN_INTENT.to_be_bytes(),
+        &(KS_TXN_INTENT + 1).to_be_bytes(),
+        0,
+        now_ms,
+        |key, value, _| {
+            let by = value
+                .get(..txn::INTENT_WIRE_LEN)
+                .and_then(txn::IntentRecord::decode);
+            let key = key.get(KEYSPACE_PREFIX_LEN..).unwrap_or(&[]);
+            found = by.map(|by| pending_body(out, &by, key).1);
+            false
+        },
+    );
+    (code == KV_RESULT_OK).then_some(found)
 }
 
 /// The single key a stageable op writes. `None` means "this op has no
@@ -7905,119 +7522,185 @@ fn txn_op_key<'a>(op: u8, body: &'a [u8]) -> Option<&'a [u8]> {
     }
 }
 
-/// Read the intent shadowing `key`, if any, into `buf`.
-fn read_intent<M: Materializer>(
+/// The transaction shadowing a key, as this store knows it.
+enum Shadow {
+    /// Not decided here: the record the intent names decides it.
+    Undecided(txn::IntentRecord),
+    /// Committed, its write not yet resolved: the staged op, at `staged` of
+    /// the buffer it was read into.
+    Committed {
+        by: txn::IntentRecord,
+        commit_ts: u64,
+        staged: core::ops::Range<usize>,
+    },
+    /// Aborted: the key holds what it held before.
+    Aborted(txn::IntentRecord),
+}
+
+/// Does `key` carry an unresolved intent, and is its transaction decided? A
+/// reader must never see a staged write as though it were committed, nor the
+/// value before it as though nothing were in flight.
+///
+/// When the home record lives in this partition — the common case for a
+/// reader that arrives after the coordinator died — the decision is a local
+/// lookup away. Nothing is written: a read is in no log. `None` inside the
+/// `Ok` is no intent; `Err`, a provider fault.
+fn shadow_on<M: Materializer>(
     store: &mut M,
     key: &[u8],
     now_ms: u64,
     buf: &mut [u8; MAX_VALUE_LEN],
-) -> Option<usize> {
+) -> Result<Option<Shadow>, ()> {
+    // The transaction keyspaces are never themselves shadowed.
+    if is_txn_state(key) {
+        return Ok(None);
+    }
     let mut ik = [0u8; MAX_KEY_LEN];
-    let ik_len = intent_key(&mut ik, key)?;
-    match store.get_live(&ik[..ik_len], now_ms, buf) {
-        GetOutcome::Found { value_len, .. } => Some(value_len),
+    let Some(ik_len) = intent_key(&mut ik, key) else {
+        return Ok(None);
+    };
+    let vlen = match store.get_live(&ik[..ik_len], now_ms, buf) {
+        GetOutcome::Found { value_len, .. } => value_len,
+        GetOutcome::Absent => return Ok(None),
+        GetOutcome::TooBig | GetOutcome::Fault => return Err(()),
+    };
+    let rec = buf
+        .get(..txn::INTENT_WIRE_LEN)
+        .and_then(txn::IntentRecord::decode)
+        .ok_or(())?;
+    let mut rk = [0u8; MAX_KEY_LEN];
+    let rk_len = txn_record_key(&mut rk, rec.transaction_id);
+    // Sized to the record, not to MAX_VALUE_LEN: this is on the point-read
+    // path, on a bounded stack.
+    let mut rbuf = [0u8; txn::TXN_RECORD_MAX_WIRE_LEN];
+    let decided = match store.get_live(&rk[..rk_len], now_ms, &mut rbuf) {
+        GetOutcome::Found { value_len, .. } => txn::TransactionRecord::decode(&rbuf[..value_len])
+            .map(|r| txn::resolve_intent(&rec, &r)),
+        GetOutcome::Fault => return Err(()),
+        _ => None,
+    };
+    Ok(Some(match decided {
+        Some(txn::IntentResolution::Commit(commit_ts)) => Shadow::Committed {
+            by: rec,
+            commit_ts,
+            staged: txn::INTENT_WIRE_LEN..vlen,
+        },
+        Some(txn::IntentResolution::Abort) => Shadow::Aborted(rec),
+        // Undecided, the wrong authority, or an abandoned epoch: not this
+        // store's to settle.
+        _ => Shadow::Undecided(rec),
+    }))
+}
+
+/// What a committed, unresolved write leaves its key holding, when the op
+/// alone says so: `Some(None)` for a delete. Any other (an increment, a
+/// conditional put) depends on what it is applied to: `None`.
+fn staged_value(staged: &[u8]) -> Option<Option<&[u8]>> {
+    let (&op, body) = staged.split_first()?;
+    match op {
+        KV_OP_DELETE => Some(None),
+        KV_OP_PUT => {
+            let mut off = 0usize;
+            read_key(body, &mut off)?;
+            let value = read_value(body, &mut off)?;
+            (read_u8(body, &mut off)? == 0).then_some(Some(value))
+        }
         _ => None,
     }
 }
 
-/// Does `key` carry an unresolved intent? Returns the deciding
-/// authority so the caller can name it in a `KV_RESULT_TXN_PENDING`.
-///
-/// Called on every point read. The cost is one extra lookup per GET,
-/// paid so that a reader can never see a staged write as though it were
-/// committed, nor see the pre-intent value as though nothing were in
-/// flight.
-fn intent_on<M: Materializer>(store: &mut M, key: &[u8], now_ms: u64) -> Option<(u128, [u8; 16])> {
-    // The transaction keyspaces are never themselves shadowed. A
-    // coordinator reads intents and records directly, and recursing
-    // would only ever miss — one wasted lookup per read of the very
-    // keys the resolution path reads most.
-    if key.len() >= KEYSPACE_PREFIX_LEN {
-        let ks = u32::from_be_bytes([key[0], key[1], key[2], key[3]]);
-        if ks == KS_TXN_INTENT || ks == KS_TXN_RECORD {
-            return None;
-        }
-    }
+/// Settle the intent on `key` for a command that is itself in the log: a
+/// decided one is resolved as `KV_OP_TXN_RESOLVE` would, at its own
+/// transaction's timestamp, and what the command writes next is above that.
+/// `Ok` with the transaction another command must wait for, if one is left.
+fn settle_intent<M: Materializer>(
+    store: &mut M,
+    key: &[u8],
+    now_ms: u64,
+) -> Result<Option<txn::IntentRecord>, u8> {
     let mut buf = [0u8; MAX_VALUE_LEN];
-    let vlen = read_intent(store, key, now_ms, &mut buf)?;
-    let rec = txn::IntentRecord::decode(buf.get(..txn::INTENT_WIRE_LEN)?)?;
+    let own = store.commit_ts();
+    let mut next = own;
+    let (by, staged) = match shadow_on(store, key, now_ms, &mut buf) {
+        Ok(None) => return Ok(None),
+        Ok(Some(Shadow::Undecided(by))) => return Ok(Some(by)),
+        Ok(Some(Shadow::Committed {
+            by,
+            commit_ts,
+            staged,
+        })) => {
+            let at = written_at(store, by.transaction_id, commit_ts).ok_or(KV_RESULT_INTERNAL)?;
+            store.set_commit_ts(at);
+            next = own.max(at + 1);
+            (by, buf.get(staged))
+        }
+        Ok(Some(Shadow::Aborted(by))) => (by, None),
+        Err(()) => return Err(KV_RESULT_INTERNAL),
+    };
+    resolve_one(store, key, staged, now_ms)?;
+    release_floor(store, by.transaction_id, 1).ok_or(KV_RESULT_INTERNAL)?;
+    store.set_commit_ts(next);
+    Ok(None)
+}
 
-    // HELPING. Before reporting the key undecided, try
-    // to decide it here. If the home record happens to live in this
-    // partition — which is every transaction whose home range is the
-    // one being read, and the common case for a reader that arrives
-    // after the coordinator died — the authority is a local lookup
-    // away, and `resolve_intent` turns it into an answer.
-    //
-    // This is helping in the narrow sense: the reader
-    // does not DECIDE anything. It reads the record that already
-    // decided, and applies it. A record that is still Pending or
-    // Staging, or that is not here at all, leaves the intent exactly
-    // as it was and the caller still gets TXN_PENDING. Nothing about
-    // this path can turn an undecided transaction into a value.
-    let mut rk = [0u8; MAX_KEY_LEN];
-    let rk_len = txn_record_key(&mut rk, rec.transaction_id);
-    // Sized to the record, not to MAX_VALUE_LEN. This sits on the
-    // point-read path inside a no_std module with a bounded stack, and
-    // a transaction record can never exceed its own maximum wire form.
-    let mut rbuf = [0u8; txn::TXN_RECORD_MAX_WIRE_LEN];
-    if let GetOutcome::Found { value_len, .. } = store.get_live(&rk[..rk_len], now_ms, &mut rbuf) {
-        if let Some(record) = txn::TransactionRecord::decode(&rbuf[..value_len]) {
-            match txn::resolve_intent(&rec, &record) {
-                txn::IntentResolution::Commit(_) => {
-                    // Publish the staged op, exactly as TXN_RESOLVE
-                    // would — same bytes, same apply path.
-                    let staged = buf.get(txn::INTENT_WIRE_LEN..vlen)?;
-                    let (&op_byte, sub) = staged.split_first()?;
-                    let mut sub_out = [0u8; 1024];
-                    let (r, _) = apply_mat(store, op_byte, sub, &mut sub_out, now_ms);
-                    if r == KV_RESULT_INTERNAL {
-                        // Could not publish. Leave the intent alone and
-                        // report undecided rather than half-resolve it.
-                        return Some((rec.transaction_id, rec.home_range_id));
-                    }
-                    clear_intent(store, key, now_ms);
-                    return None;
-                }
-                txn::IntentResolution::Abort => {
-                    clear_intent(store, key, now_ms);
-                    return None;
-                }
-                // Undecided, wrong authority, or an abandoned epoch:
-                // not this reader's to settle.
-                _ => {}
+/// End the intent on `key`: apply the op a committed transaction `staged`
+/// there (the same bytes, down the path a single-range write takes), and
+/// remove the intent, at one revision.
+fn resolve_one<M: Materializer>(
+    store: &mut M,
+    key: &[u8],
+    staged: Option<&[u8]>,
+    now_ms: u64,
+) -> Result<(), u8> {
+    let mut ik = [0u8; MAX_KEY_LEN];
+    let Some(ik_len) = intent_key(&mut ik, key) else {
+        return Err(KV_RESULT_INTERNAL);
+    };
+    batched(store, |s| {
+        if let Some(staged) = staged {
+            let (&op, body) = staged.split_first().ok_or(KV_RESULT_INTERNAL)?;
+            let mut out = [0u8; MAX_VALUE_LEN];
+            let (r, n) = apply_mat(s, op, body, &mut out, now_ms);
+            // The comparisons passed at prepare, and the coordinator has
+            // committed. A refusal for what the op found is its outcome; any
+            // other is this participant's, and the resolve is tried again.
+            if refused(r, n) && !refused_for_state(r) {
+                return Err(r);
             }
         }
-    }
-    Some((rec.transaction_id, rec.home_range_id))
+        match s.remove(&ik[..ik_len], now_ms) {
+            Some(_) => Ok(()),
+            None => Err(KV_RESULT_INTERNAL),
+        }
+    })
 }
 
-/// Drop a spent intent. A failure here is not fatal to the read: the
-/// value is already correct, and the stale intent will be cleared by
-/// the next resolve or the next helping reader.
-fn clear_intent<M: Materializer>(store: &mut M, key: &[u8], now_ms: u64) {
-    let mut ik = [0u8; MAX_KEY_LEN];
-    if let Some(n) = intent_key(&mut ik, key) {
-        let _ = store.remove(&ik[..n], now_ms);
-    }
-}
-
-/// Emit the `KV_RESULT_TXN_PENDING` body: who decides this key.
-fn pending_body(out: &mut [u8], txn_id: u128, home: [u8; 16]) -> (u8, usize) {
-    if out.len() < 32 {
+/// Answer `KV_RESULT_TXN_PENDING`: `key` waits for the transaction whose
+/// intent `by` is on it. The body says all it takes to settle that intent
+/// ([`types::KV_RESULT_TXN_PENDING`]).
+pub(crate) fn pending_body(out: &mut [u8], by: &txn::IntentRecord, key: &[u8]) -> (u8, usize) {
+    const HEAD: usize = 16 + 16 + 4 + 2;
+    let Some(out) = out.get_mut(..HEAD + key.len()) else {
         return (KV_RESULT_INTERNAL, 0);
-    }
-    out[0..16].copy_from_slice(&txn_id.to_le_bytes());
-    out[16..32].copy_from_slice(&home);
-    (KV_RESULT_TXN_PENDING, 32)
+    };
+    out[0..16].copy_from_slice(&by.transaction_id.to_le_bytes());
+    out[16..32].copy_from_slice(&by.home_range_id);
+    out[32..36].copy_from_slice(&by.epoch.to_le_bytes());
+    out[36..HEAD].copy_from_slice(&(key.len() as u16).to_le_bytes());
+    out[HEAD..].copy_from_slice(key);
+    (KV_RESULT_TXN_PENDING, out.len())
 }
 
 /// `KV_OP_TXN_PREPARE`: evaluate this participant's comparisons and
-/// stage its writes, or vote to abort having staged nothing.
+/// stage its writes, or vote to abort having staged nothing. A yes answers
+/// the floor: the lowest timestamp the transaction may commit at. A failed
+/// comparison is `KV_RESULT_CAS_FAILED` and nothing else is: another
+/// transaction's intent in the way is `KV_RESULT_TXN_PENDING`, and an op that
+/// can never be staged `KV_RESULT_UNSUPPORTED` or `KV_RESULT_TOO_LARGE`.
 fn apply_txn_prepare<M: Materializer>(
     store: &mut M,
     body: &[u8],
-    _out: &mut [u8],
+    out: &mut [u8],
     now_ms: u64,
 ) -> (u8, usize) {
     if body.len() < 16 + 16 + 8 + 4 {
@@ -8042,18 +7725,6 @@ fn apply_txn_prepare<M: Materializer>(
         return (KV_RESULT_INTERNAL, 0);
     }
 
-    let intent = txn::IntentRecord {
-        transaction_id: txn_id,
-        home_range_id: home,
-        provisional_timestamp: provisional_ts,
-        epoch,
-        kind: txn::IntentKind::Write,
-    };
-    let mut intent_hdr = [0u8; txn::INTENT_WIRE_LEN];
-    if intent.encode(&mut intent_hdr).is_none() {
-        return (KV_RESULT_INTERNAL, 0);
-    }
-
     // ── Comparisons, against live state ──────────────────────────────
     let mut coff = 0usize;
     let Some(cmp_count) = read_u16(txn_body, &mut coff) else {
@@ -8071,12 +7742,12 @@ fn apply_txn_prepare<M: Materializer>(
             return (KV_RESULT_INTERNAL, 0);
         };
         // A key under someone else's unresolved intent cannot be
-        // compared: its value is not yet decided. Vote abort rather
+        // compared: its value is not yet decided. Refuse, naming it, rather
         // than compare against a value that may be about to change.
-        if let Some((other, _)) = intent_on(store, key, now_ms) {
-            if other != txn_id {
-                return (KV_RESULT_CAS_FAILED, 0);
-            }
+        match settle_intent(store, key, now_ms) {
+            Ok(Some(by)) if by.transaction_id != txn_id => return pending_body(out, &by, key),
+            Ok(_) => {}
+            Err(r) => return (r, 0),
         }
         let mut scratch = [0u8; MAX_VALUE_LEN];
         let current_rev = match store.get_live(key, now_ms, &mut scratch) {
@@ -8112,7 +7783,28 @@ fn apply_txn_prepare<M: Materializer>(
     // participant — a partial stage leaves intents that the abort path
     // does not know the keys of.
     let scan_start = coff;
+    let mut floor = 0u64;
+    let mut intent_hdr = [0u8; txn::INTENT_WIRE_LEN];
+    let mut staged = 0u32;
     for pass in 0..2 {
+        if pass == 1 {
+            // Every other transaction met is settled, and what this command
+            // writes is above it. A transaction with intents here already
+            // is told a higher floor for these, whose span may have come
+            // from a store that closed more; the lower one holds this store
+            // back until all are gone.
+            floor = provisional_ts.max(store.commit_ts());
+            let intent = txn::IntentRecord {
+                transaction_id: txn_id,
+                home_range_id: home,
+                provisional_timestamp: floor,
+                epoch,
+                kind: txn::IntentKind::Write,
+            };
+            if intent.encode(&mut intent_hdr).is_none() {
+                return (KV_RESULT_INTERNAL, 0);
+            }
+        }
         let mut soff = scan_start;
         let mut k = 0u16;
         while k < then_count {
@@ -8127,25 +7819,26 @@ fn apply_txn_prepare<M: Materializer>(
             };
             soff += blen as usize;
             let Some(key) = txn_op_key(op_byte, sub) else {
-                return (KV_RESULT_CAS_FAILED, 0);
+                return (KV_RESULT_UNSUPPORTED, 0);
             };
             let mut ik = [0u8; MAX_KEY_LEN];
             let Some(ik_len) = intent_key(&mut ik, key) else {
-                return (KV_RESULT_CAS_FAILED, 0);
+                return (KV_RESULT_TOO_LARGE, 0);
             };
             if pass == 0 {
                 // Write-write conflict: someone else's intent already
-                // shadows this key. First writer wins; this
-                // participant votes abort.
-                if let Some((other, _)) = intent_on(store, key, now_ms) {
-                    if other != txn_id {
-                        return (KV_RESULT_CAS_FAILED, 0);
+                // shadows this key. First writer wins.
+                match settle_intent(store, key, now_ms) {
+                    Ok(Some(by)) if by.transaction_id != txn_id => {
+                        return pending_body(out, &by, key)
                     }
+                    Ok(_) => {}
+                    Err(r) => return (r, 0),
                 }
             } else {
                 let total = txn::INTENT_WIRE_LEN + 1 + sub.len();
                 if total > MAX_VALUE_LEN {
-                    return (KV_RESULT_CAS_FAILED, 0);
+                    return (KV_RESULT_TOO_LARGE, 0);
                 }
                 let mut val = [0u8; MAX_VALUE_LEN];
                 val[..txn::INTENT_WIRE_LEN].copy_from_slice(&intent_hdr);
@@ -8153,24 +7846,47 @@ fn apply_txn_prepare<M: Materializer>(
                 val[txn::INTENT_WIRE_LEN + 1..total].copy_from_slice(sub);
                 let ik = &ik[..ik_len];
                 let mut probe = [0u8; MAX_VALUE_LEN];
-                let existed = matches!(
-                    store.get_live(ik, now_ms, &mut probe),
-                    GetOutcome::Found { .. }
-                );
-                let wrote = if existed {
-                    store.update_existing(ik, &val[..total])
-                } else {
-                    store.insert_new(ik, &val[..total])
+                let old = match store.get_live(ik, now_ms, &mut probe) {
+                    GetOutcome::Found { meta, .. } => Some(meta),
+                    GetOutcome::Absent => None,
+                    GetOutcome::TooBig | GetOutcome::Fault => return (KV_RESULT_INTERNAL, 0),
                 };
+                let wrote = store.write(ik, &val[..total], old.as_ref(), Attrs::NONE);
                 if !wrote {
                     return (KV_RESULT_INTERNAL, 0);
                 }
+                staged += u32::from(old.is_none());
             }
             k += 1;
         }
     }
 
-    (KV_RESULT_OK, 0)
+    if staged > 0 {
+        let Some(mut floors) = load_floors(store) else {
+            return (KV_RESULT_INTERNAL, 0);
+        };
+        if let Some(f) = floors.find(txn_id) {
+            f.intents = f.intents.saturating_add(staged);
+        } else {
+            let Some(f) = floors.held.get_mut(floors.n) else {
+                return (KV_RESULT_QUOTA, 0);
+            };
+            *f = Floor {
+                txn: txn_id,
+                at: floor,
+                intents: staged,
+            };
+            floors.n += 1;
+        }
+        if store_floors(store, &floors).is_none() {
+            return (KV_RESULT_INTERNAL, 0);
+        }
+    }
+    let Some(b) = out.get_mut(..8) else {
+        return (KV_RESULT_INTERNAL, 0);
+    };
+    b.copy_from_slice(&floor.to_le_bytes());
+    (KV_RESULT_OK, 8)
 }
 
 /// `KV_OP_TXN_RESOLVE`: make staged intents real, or drop them.
@@ -8202,7 +7918,18 @@ fn apply_txn_resolve<M: Materializer>(
         return (KV_RESULT_INTERNAL, 0);
     };
 
-    let mut resolved: i64 = 0;
+    // Committed, the staged ops materialize under the TRANSACTION's commit
+    // timestamp, not the resolve command's own — the stamp that makes
+    // intents ordinary records with the right MVCC identity. Aborted, the
+    // intents are only removed.
+    if committed {
+        let Some(at) = written_at(store, txn_id, commit_ts) else {
+            return (KV_RESULT_INTERNAL, 0);
+        };
+        store.set_commit_ts(at);
+    }
+
+    let mut resolved: u32 = 0;
     let mut k = 0u16;
     while k < key_count {
         let Some(key) = read_key(body, &mut off) else {
@@ -8238,42 +7965,25 @@ fn apply_txn_resolve<M: Materializer>(
             k += 1;
             continue;
         }
-        if committed {
-            let staged = &val[txn::INTENT_WIRE_LEN..vlen];
-            let Some((&op_byte, sub)) = staged.split_first() else {
-                return (KV_RESULT_INTERNAL, 0);
-            };
-            let mut sub_out = [0u8; 1024];
-            // The staged op materializes under the TRANSACTION's commit
-            // timestamp, not the resolve command's own — this is the
-            // stamp that makes intents ordinary records with the right
-            // MVCC identity.
-            store.set_commit_ts(commit_ts);
-            let (r, _) = apply_mat(store, op_byte, sub, &mut sub_out, now_ms);
-            // The staged op already passed its comparisons at prepare
-            // time and the coordinator has committed. A failure here is
-            // a fault in this participant, not a transaction outcome.
-            if r == KV_RESULT_INTERNAL {
-                return (KV_RESULT_INTERNAL, 0);
-            }
-        }
-        // Whether committed or aborted, the intent is spent.
-        if store.remove(&ik[..ik_len], now_ms).is_none() {
-            return (KV_RESULT_INTERNAL, 0);
+        let staged = val.get(txn::INTENT_WIRE_LEN..vlen).filter(|_| committed);
+        if let Err(r) = resolve_one(store, key, staged, now_ms) {
+            return (r, 0);
         }
         resolved += 1;
         k += 1;
     }
 
-    if out.len() < 8 {
+    if out.len() < 8 || (resolved > 0 && release_floor(store, txn_id, resolved).is_none()) {
         return (KV_RESULT_INTERNAL, 0);
     }
-    out[0..8].copy_from_slice(&resolved.to_le_bytes());
+    out[0..8].copy_from_slice(&i64::from(resolved).to_le_bytes());
     (KV_RESULT_INTEGER, 8)
 }
 
-/// `KV_OP_TXN_RECORD`: write or advance the home transaction record,
-/// refusing any status move the status lattice forbids.
+/// `KV_OP_TXN_RECORD`: write or advance the home transaction record, as
+/// [`txn::admit_record`] rules. The answer, a refusal too, says what the
+/// record now is ([`types::KV_OP_TXN_RECORD`]); it is empty when there is
+/// none, except to an abort, which is told that is what the transaction is.
 fn apply_txn_record<M: Materializer>(
     store: &mut M,
     body: &[u8],
@@ -8289,9 +7999,9 @@ fn apply_txn_record<M: Materializer>(
 
     let mut cur = [0u8; MAX_VALUE_LEN];
     let existing = match store.get_live(rk, now_ms, &mut cur) {
-        GetOutcome::Found { value_len, .. } => {
+        GetOutcome::Found { value_len, meta } => {
             match txn::TransactionRecord::decode(&cur[..value_len]) {
-                Some(r) => Some(r),
+                Some(r) => Some((r, meta)),
                 None => return (KV_RESULT_INTERNAL, 0),
             }
         }
@@ -8299,36 +8009,61 @@ fn apply_txn_record<M: Materializer>(
         GetOutcome::TooBig | GetOutcome::Fault => return (KV_RESULT_INTERNAL, 0),
     };
 
-    if let Some(prev) = existing {
-        // This is where `Committed → Aborted` dies. A stale retry, an
-        // expiry sweep working from an old read, and a recovered
-        // participant replaying an abort all arrive here and all bounce.
-        if txn::validate_status_transition(prev.status, incoming.status).is_err() {
-            // Carry the EXISTING status back in the reply body. A refused
-            // reopening `Pending` write is how a restarted coordinator
-            // discovers a decision it made and then crashed mid-resolve;
-            // the status byte lets it RESUME resolution rather than
-            // conclude the outcome is unknown. A caller reading only the
-            // result code ignores the extra byte.
-            if let Some(slot) = out.first_mut() {
-                *slot = prev.status as u8;
-                return (KV_RESULT_CAS_FAILED, 1);
-            }
-            return (KV_RESULT_CAS_FAILED, 0);
+    let say = |out: &mut [u8], r: &txn::TransactionRecord| match out
+        .get_mut(..types::TXN_RECORD_ANSWER_LEN)
+    {
+        Some(b) => {
+            b[0] = r.status as u8;
+            b[1..9].copy_from_slice(&r.time_left(now_ms).to_le_bytes());
+            b[9..17].copy_from_slice(&r.provisional_commit_timestamp.to_le_bytes());
+            b[17..].copy_from_slice(&r.opened_at.to_le_bytes());
+            types::TXN_RECORD_ANSWER_LEN
         }
-        if !store.update_existing(rk, body) {
-            return (KV_RESULT_INTERNAL, 0);
+        None => 0,
+    };
+    // This is where `Committed → Aborted` dies, and `Aborted → Committed`:
+    // a stale retry, an abort for a transaction that decided in time and a
+    // coordinator overtaken by one all arrive here and all bounce. The
+    // answer is how a coordinator learns the decision it has to carry out.
+    let prev = existing.as_ref().map(|(r, _)| r);
+    let next = match txn::admit_record(prev, &incoming, now_ms, store.op_revision()) {
+        txn::Admitted::Hold(next) => next,
+        txn::Admitted::Refuse => {
+            return (KV_RESULT_CAS_FAILED, prev.map_or(0, |r| say(out, r)));
         }
-    } else if !store.insert_new(rk, body) {
+        txn::Admitted::Nothing => {
+            let aborted = incoming.status == txn::TxnStatus::Aborted;
+            let Some(b) = out.get_mut(..types::TXN_RECORD_ANSWER_LEN) else {
+                return (KV_RESULT_INTERNAL, 0);
+            };
+            b.fill(0);
+            b[0] = txn::TxnStatus::Aborted as u8;
+            return (KV_RESULT_OK, if aborted { b.len() } else { 0 });
+        }
+        txn::Admitted::Delete => {
+            // Not `remove_noted`: no client wrote this key, so none is told
+            // that it went.
+            return match store.remove(rk, now_ms) {
+                Some(_) => (KV_RESULT_OK, 0),
+                None => (KV_RESULT_INTERNAL, 0),
+            };
+        }
+    };
+    let mut enc = [0u8; txn::TXN_RECORD_MAX_WIRE_LEN];
+    let Some(n) = next.encode(&mut enc) else {
+        return (KV_RESULT_INTERNAL, 0);
+    };
+    let old = existing.map(|(_, m)| m);
+    if !store.write(rk, &enc[..n], old.as_ref(), Attrs::kept(old.as_ref())) {
         return (KV_RESULT_INTERNAL, 0);
     }
-    (KV_RESULT_OK, 0)
+    (KV_RESULT_OK, say(out, &next))
 }
 
 // ── Exactly-once execution under a caller identity ────────────────────
 
 /// Keyspace holding idempotency records, keyed by the caller's identity.
-pub const KS_IDEMPOTENCY: u32 = 0x800A_0001;
+pub const KS_IDEMPOTENCY: u32 = 0x800D_0003;
 
 /// Build `KS_IDEMPOTENCY || idempotency_key`.
 fn idempotency_key_bytes(out: &mut [u8; MAX_KEY_LEN], id: u64) -> usize {
@@ -8384,11 +8119,9 @@ fn apply_idempotent<M: Materializer>(
     }
 
     let (result, len) = apply_mat(store, inner_op, inner, out, now_ms);
-    // Record only what actually happened. Recording a failed op would
-    // make its retry replay the failure forever, and a retry after a
-    // transient fault is exactly the case that must be allowed to
-    // succeed.
-    if result == KV_RESULT_INTERNAL {
+    // Record only what happened. A refused op did nothing, and its retry
+    // is a first try: it may succeed, and takes effect once.
+    if refused(result, len) {
         return (result, len);
     }
     let rec = txn::IdempotencyRecord {
@@ -8397,7 +8130,7 @@ fn apply_idempotent<M: Materializer>(
         result,
     };
     let mut enc = [0u8; txn::IDEMPOTENCY_RECORD_WIRE_LEN];
-    if rec.encode(&mut enc).is_none() || !store.insert_new(&ik[..ik_len], &enc) {
+    if rec.encode(&mut enc).is_none() || !store.write(&ik[..ik_len], &enc, None, Attrs::NONE) {
         return (KV_RESULT_INTERNAL, 0);
     }
     (result, len)

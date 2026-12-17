@@ -35,23 +35,25 @@
 //!
 //! In the KV store itself, under `KS_BACKUP_ARTIFACT`, keyed by
 //! `[backup_id][sequence]`: the artifacts inherit the same durability,
-//! replication, and crash semantics as everything else. A page is a run
-//! of `KV_OP_RESTORE` records (`types.rs`) — key, value, and the
-//! metadata the key had at R. Backups held in an external object store
-//! are not provided.
+//! replication, and crash semantics as everything else. Joined, they are
+//! the snapshot's records in `KV_OP_RESTORE`'s form — key, value, and the
+//! metadata the key had at R — cut where an artifact is full, within a
+//! record or not, so that a record of any size the store holds is carried
+//! (`modules/common/backup_stream.rs`). Backups held in an external object
+//! store are not provided.
 //!
 //! ## Restore: exact, into a fresh store
 //!
 //! Reads the manifest (from the store the artifacts are in, the `kv`
-//! pair), verifies it is complete, then sends every artifact page as one
-//! `KV_OP_RESTORE` to the TARGET store (the `target` pair; unwired, the
-//! `kv` pair's own store, which having been written refuses it). Every
+//! pair), verifies it is complete, then sends the artifacts' records as
+//! `KV_OP_RESTORE` pages to the TARGET store (the `target` pair; unwired,
+//! the `kv` pair's own store, which having been written refuses it). Every
 //! key lands with the revision, version and lease it had, and the
 //! target's revision passes R, so a revision a client held before the
 //! backup — a resource version, the mod revision it compares — means the
 //! same after the restore or a migration. The target must be fresh
 //! (never written) or fenced by this same restore (a resumed one): the
-//! first page writes the manifest's fence into it, and a store fenced
+//! first page, an empty one, writes the manifest's fence into it, and a store fenced
 //! under another epoch, or written, refuses the restore whole. Last, the
 //! target's digest (`KV_OP_HASH_KV`) must be the manifest's, its revision
 //! at least R and its compaction floor at least R (history below R is not
@@ -85,6 +87,17 @@ pub mod types;
 #[path = "../../common/wire.rs"]
 pub mod wire;
 
+#[path = "../../common/kv_call.rs"]
+pub mod kv_call;
+use kv_call::{KvCall, Retry, BODY_AT};
+
+#[path = "../../common/span_wire.rs"]
+pub mod span_wire;
+
+#[path = "../../common/backup_stream.rs"]
+pub mod backup_stream;
+use backup_stream::{Next, RecordStream, ARTIFACT_MAX, COMMAND_MAX, USER_KEY_MAX};
+
 #[path = "../../common/db_ops.rs"]
 pub mod db_ops;
 
@@ -100,10 +113,11 @@ use db_ops::{
 };
 use types::{
     KV_OP_GET, KV_OP_HASH_KV, KV_OP_PUT, KV_OP_RANGE_META, KV_OP_RESTORE, KV_OP_RETAIN,
-    KV_RESULT_COMPACTED, KV_RESULT_EXISTS, KV_RESULT_KVS, KV_RESULT_MANIFEST, KV_RESULT_NOT_FOUND,
-    KV_RESULT_OK, PROTO_ETCD, RESTORE_META_LEN, RETAIN_ANSWER_LEN, RETAIN_AT_CURRENT,
+    KV_RESULT_COMPACTED, KV_RESULT_EXISTS, KV_RESULT_KVS, KV_RESULT_MANIFEST,
+    KV_RESULT_MISSING_CHUNK, KV_RESULT_NOT_FOUND, KV_RESULT_OK, PROTO_ETCD, RETAIN_ANSWER_LEN,
+    RETAIN_AT_CURRENT,
 };
-use wire::{MSG_KV_REQUEST, MSG_KV_RESPONSE};
+use wire::MSG_KV_RESPONSE;
 
 // ── Keyspaces (operations band, model-neutral) ───────────────────────
 
@@ -113,12 +127,16 @@ const KS_BACKUP_MANIFEST: u32 = 0x8008_0001;
 const KS_BACKUP_ARTIFACT: u32 = 0x8008_0002;
 
 const ENV_BUF: usize = 8192;
-const PAGE_BUF: usize = 3584;
 const KEY_MAX: usize = 128;
 /// Records per exported read.
 const PAGE_LIMIT: u16 = 24;
-/// A backed-up key, and its successor (the next read's start).
-const USER_KEY: usize = 512;
+/// The largest request: a `KV_OP_RANGE_META` from the longest key.
+const CALL_BUF: usize = BODY_AT + USER_KEY_MAX + 64;
+/// How often a request is sent before the job stops: some ten seconds of
+/// refusals that mean "not now", minutes of silence. Every request here may
+/// apply twice: the reads; a hold and an artifact, which say the same again;
+/// and a restore's page, which finds its own records held.
+const TRIES: Retry = Retry::Times(100);
 
 // ── Driver states ────────────────────────────────────────────────────
 
@@ -137,6 +155,7 @@ const S_FAULT: u8 = 11;
 const S_HOLD_TAKE: u8 = 12; // the retention hold, taken at the current revision
 const S_HOLD_RENEW: u8 = 13; // the hold renewed between pages
 const S_HOLD_RELEASE: u8 = 14; // the hold released, the backup durable
+const S_RESTORE_OPEN: u8 = 15; // the target being fenced
 
 /// How long the backup's retention hold lives past the store's clock
 /// unless renewed: a coordinator that dies mid-export stops holding the
@@ -187,7 +206,6 @@ struct CoordState {
     target_in: i32,
     target_inbox: Inbox,
     target_out: i32,
-    metrics_out: i32,
 
     mode: u8,
     backup_id_low: u32,
@@ -196,7 +214,9 @@ struct CoordState {
 
     state: u8,
     boot_ms: u64,
-    corr: u64,
+    /// The request in flight, and the pair it went on.
+    call: KvCall<CALL_BUF>,
+    pair: Pair,
 
     manifest: BackupManifest,
     /// The revision every export page reads at (R).
@@ -205,16 +225,16 @@ struct CoordState {
     /// or renewed.
     hold_floor: u64,
     hold_ms: u64,
-    /// Artifact pages written (backup) or read (restore).
+    /// Artifacts written (backup) or read (restore).
     sequence: u32,
-    /// Every page's bytes, chained (the manifest entry's digest), and
+    /// Every artifact's bytes, chained (the manifest entry's digest), and
     /// their count.
     page_hash: u64,
     page_bytes: u64,
-    /// Staged artifact page (built, or read back).
-    page: [u8; PAGE_BUF],
+    /// Bytes of the artifact being written.
     page_len: u16,
-    page_records: u16,
+    /// Records on their way into artifacts, or out of them.
+    stream: RecordStream,
     /// Export: the RANGE_META answer being consumed — its body, the next
     /// entry's offset, the entries left, and whether more lie past it.
     ans: [u8; ENV_BUF],
@@ -222,16 +242,14 @@ struct CoordState {
     ans_at: u16,
     ans_left: u16,
     ans_more: u8,
-    /// The last key exported; the next read starts at its successor.
-    last_key: [u8; USER_KEY + 1],
-    last_key_len: u16,
-    /// Restore: pages the target took.
-    restored_pages: u32,
+    /// Where the next read starts (empty: the first key; `at_end`: no key
+    /// can follow the last).
+    next_key: [u8; USER_KEY_MAX],
+    next_key_len: u16,
+    at_end: bool,
     /// Restore: records the target already held exactly (a resumed or
     /// repeated restore's pages).
     m_held: u64,
-
-    env: [u8; ENV_BUF],
 
     m_records: u64,
     m_pages: u64,
@@ -239,10 +257,10 @@ struct CoordState {
     m_errors: u64,
     step_ctr: u32,
     logged_fault: u8,
-    /// When the request in flight was sent, and the corr of the last one
-    /// reported as unanswered (each is reported once).
+    /// When the request in flight was first sent, and whether its silence
+    /// was reported.
     sent_ms: u64,
-    stall_logged: u64,
+    stall_logged: bool,
 }
 
 impl CoordState {
@@ -254,14 +272,14 @@ impl CoordState {
         self.target_in = -1;
         self.target_inbox = Inbox::new();
         self.target_out = -1;
-        self.metrics_out = -1;
         self.mode = 0;
         self.backup_id_low = 1;
         self.start_delay_ms = 3000;
         self.epoch = 1;
         self.state = S_IDLE;
         self.boot_ms = 0;
-        self.corr = 0;
+        self.call = KvCall::new(0);
+        self.pair = Pair::Source;
         self.manifest = BackupManifest::EMPTY;
         self.protected_revision = 0;
         self.hold_floor = 0;
@@ -269,19 +287,17 @@ impl CoordState {
         self.sequence = 0;
         self.page_hash = FNV_OFFSET;
         self.page_bytes = 0;
-        self.page = [0; PAGE_BUF];
         self.page_len = 0;
-        self.page_records = 0;
+        self.stream = RecordStream::new();
         self.ans = [0; ENV_BUF];
         self.ans_len = 0;
         self.ans_at = 0;
         self.ans_left = 0;
         self.ans_more = 0;
-        self.last_key = [0; USER_KEY + 1];
-        self.last_key_len = 0;
-        self.restored_pages = 0;
+        self.next_key = [0; USER_KEY_MAX];
+        self.next_key_len = 0;
+        self.at_end = false;
         self.m_held = 0;
-        self.env = [0; ENV_BUF];
         self.m_records = 0;
         self.m_pages = 0;
         self.m_restored = 0;
@@ -289,7 +305,7 @@ impl CoordState {
         self.step_ctr = 0;
         self.logged_fault = 0;
         self.sent_ms = 0;
-        self.stall_logged = 0;
+        self.stall_logged = false;
     }
 
     fn backup_id(&self) -> [u8; 16] {
@@ -304,9 +320,6 @@ impl CoordState {
 
 // ── KV plumbing ──────────────────────────────────────────────────────
 
-const REQ_HEAD: usize = 18;
-const BODY_AT: usize = wire::ENVELOPE_HDR + REQ_HEAD;
-
 /// The pair a request goes on: the store the artifacts are in, or the
 /// restore's target.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -315,55 +328,25 @@ enum Pair {
     Target,
 }
 
-/// Send the staged body (`body_len` bytes at `BODY_AT`) as `op` on
-/// `pair`, and move to `next`.
-fn kv_send(c: &mut CoordState, pair: Pair, op: u8, body_len: usize, next: u8) -> bool {
-    c.corr = c.corr.wrapping_add(1).max(1);
-    let at = wire::ENVELOPE_HDR;
-    if at + REQ_HEAD + body_len > c.env.len() {
-        return false;
+/// `parts` back to back as the body of `op`, in flight on `pair`.
+fn send(c: &mut CoordState, pair: Pair, op: u8, parts: &[&[u8]], next: u8) {
+    let now = now_ms(c);
+    let mut w = span_wire::Writer::new(c.call.body_mut());
+    let staged = parts.iter().try_for_each(|p| w.bytes(p)).map(|()| w.at);
+    // Positional pair #0 (the etcd_* port names): a backup composition has
+    // no etcd anchor, and the index-backfill worker already owns the job
+    // pair. The byte routes the reply.
+    if !staged.is_some_and(|n| c.call.start(PROTO_ETCD, 0, op, n, TRIES, now)) {
+        fault(c, b"[bkp] request refused: it does not fit");
+        return;
     }
-    c.env[at..at + 8].copy_from_slice(&c.corr.to_le_bytes());
-    // Positional pair #0 (the etcd_* port names): a backup
-    // composition has no etcd anchor, and the index-backfill worker
-    // already owns the job pair. The byte routes the reply.
-    c.env[at + 8] = PROTO_ETCD;
-    c.env[at + 9..at + 13].copy_from_slice(&0u32.to_le_bytes());
-    c.env[at + 13] = 0;
-    c.env[at + 14] = 0;
-    c.env[at + 15] = op;
-    c.env[at + 16..at + 18].copy_from_slice(&(body_len as u16).to_le_bytes());
-    let chan = match pair {
-        Pair::Target if c.target_out >= 0 => c.target_out,
-        _ => c.kv_out,
+    c.pair = match pair {
+        Pair::Target if c.target_out >= 0 => Pair::Target,
+        _ => Pair::Source,
     };
-    let sent = unsafe {
-        let sys = c.syscalls;
-        !sys.is_null()
-            && write_envelope(&*sys, chan, MSG_KV_REQUEST, REQ_HEAD + body_len, &mut c.env)
-    };
-    if sent {
-        c.state = next;
-        c.sent_ms = now_ms(c);
-    }
-    sent
-}
-
-/// Stage `parts` back to back as the request body: its length.
-fn stage(c: &mut CoordState, parts: &[&[u8]]) -> Option<usize> {
-    let mut n = 0usize;
-    for p in parts {
-        copy(c.env.get_mut(BODY_AT + n..BODY_AT + n + p.len())?, p);
-        n += p.len();
-    }
-    Some(n)
-}
-
-fn send(c: &mut CoordState, pair: Pair, op: u8, parts: &[&[u8]], next: u8, what: &[u8]) {
-    match stage(c, parts) {
-        Some(n) if kv_send(c, pair, op, n, next) => {}
-        _ => fault(c, what),
-    }
+    c.state = next;
+    c.sent_ms = now;
+    c.stall_logged = false;
 }
 
 /// `src` into the head of `dst`, byte by byte (a length the build cannot
@@ -413,7 +396,6 @@ fn send_hold(c: &mut CoordState, floor: u64, next: u8) {
             &name,
         ],
         next,
-        b"[bkp] hold send",
     );
 }
 
@@ -469,8 +451,7 @@ const LOG_ERROR: u8 = 1;
 const LOG_WARN: u8 = 2;
 const LOG_INFO: u8 = 3;
 
-/// How long a request may go unanswered before it is reported (once; the
-/// coordinator keeps waiting: the store answers every request it takes).
+/// How long a request may go without its answer before it is reported, once.
 const STALL_REPORT_MS: u64 = 10_000;
 
 /// The job stops here: logged once, as an error.
@@ -495,17 +476,14 @@ fn log_at(c: &CoordState, level: u8, msg: &[u8]) {
     }
 }
 
-/// A request in flight past [`STALL_REPORT_MS`]: which step waits, and on
-/// which corr.
+/// A request in flight past [`STALL_REPORT_MS`]: which step waits.
 fn report_stall(c: &mut CoordState, now: u64) {
-    let waiting = !matches!(c.state, S_IDLE | S_WAIT | S_DONE | S_FAULT);
-    if !waiting || c.stall_logged == c.corr || now.wrapping_sub(c.sent_ms) < STALL_REPORT_MS {
+    if c.call.idle() || c.stall_logged || now.wrapping_sub(c.sent_ms) < STALL_REPORT_MS {
         return;
     }
-    c.stall_logged = c.corr;
-    let mut msg = *b"[bkp] no answer within 10 s: state=00 corr=0000000000";
+    c.stall_logged = true;
+    let mut msg = *b"[bkp] no answer within 10 s: state=00";
     digits(&mut msg, 35, 2, u64::from(c.state));
-    digits(&mut msg, 43, 10, c.corr);
     log_at(c, LOG_WARN, &msg);
 }
 
@@ -524,8 +502,9 @@ fn begin_backup(c: &mut CoordState) {
     c.sequence = 0;
     c.page_hash = FNV_OFFSET;
     c.page_bytes = 0;
-    c.page_len = 0;
-    c.last_key_len = 0;
+    c.stream = RecordStream::new();
+    c.next_key_len = 0;
+    c.at_end = false;
     log_info(c, b"[bkp] export begins");
     // Hold the store's history first, at its current revision, THEN read
     // the revision the export reads at (at least the hold's): nothing the
@@ -543,7 +522,6 @@ fn send_snapshot_hash(c: &mut CoordState) {
         KV_OP_HASH_KV,
         &[&0u64.to_le_bytes()],
         S_EXPORT_HASH,
-        b"[bkp] hash send",
     );
 }
 
@@ -578,8 +556,8 @@ fn open_manifest(c: &mut CoordState, rev: u64, hash: u32, keys: u64, raft_index:
     send_export_range(c);
 }
 
-/// The next page of live keys at R: from the start, or from the key past
-/// the last exported (`\0` end: every key on).
+/// The next page of live keys at R, from where the last one ended (`\0`
+/// end: every key on).
 fn send_export_range(c: &mut CoordState) {
     if now_ms(c).saturating_sub(c.hold_ms) >= HOLD_RENEW_MS {
         // Renewed first; the page is read once it is.
@@ -587,22 +565,16 @@ fn send_export_range(c: &mut CoordState) {
         send_hold(c, floor, S_HOLD_RENEW);
         return;
     }
-    let mut start = [0u8; USER_KEY + 1];
-    let mut sl = c.last_key_len as usize;
-    copy(&mut start[..sl], &c.last_key[..sl]);
-    if sl > 0 {
-        // The successor: the key itself, then the least byte.
-        start[sl] = 0;
-        sl += 1;
-    }
+    let start = c.next_key;
+    let start = start.get(..usize::from(c.next_key_len)).unwrap_or(&[]);
     let rev = c.protected_revision;
     send(
         c,
         Pair::Source,
         KV_OP_RANGE_META,
         &[
-            &(sl as u16).to_le_bytes(),
-            &start[..sl],
+            &(start.len() as u16).to_le_bytes(),
+            start,
             &1u16.to_le_bytes(),
             &[0],
             &rev.to_le_bytes(),
@@ -613,96 +585,85 @@ fn send_export_range(c: &mut CoordState) {
             &[0u8; 32],
         ],
         S_EXPORT_RANGE,
-        b"[bkp] range send",
     );
 }
 
-/// Take the held answer's entries into the page; write the page when the
-/// next does not fit; read on when the answer is spent; finish when the
-/// store is.
-fn drain_export(c: &mut CoordState) {
-    while c.ans_left > 0 {
-        let at = c.ans_at as usize;
-        let len = c.ans_len as usize;
-        let a = &c.ans[..len];
-        let Some(kl) = a
-            .get(at..at + 2)
-            .map(|b| u16::from_le_bytes([b[0], b[1]]) as usize)
-        else {
-            fault(c, b"[bkp] range page corrupt");
-            return;
-        };
-        let voff = at + 2 + kl;
-        let Some(vl) = a
-            .get(voff..voff + 4)
-            .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]) as usize)
-        else {
-            fault(c, b"[bkp] range page corrupt");
-            return;
-        };
-        let moff = voff + 4 + vl;
-        let end = moff + 32;
-        if end > len || kl > USER_KEY {
-            fault(c, b"[bkp] range page corrupt");
-            return;
-        }
-        // The record: key, value, metadata, flags — `KV_OP_RESTORE`'s.
-        let need = 2 + kl + 4 + vl + RESTORE_META_LEN;
-        let w = c.page_len as usize;
-        if w + need > PAGE_BUF {
-            if w == 0 {
-                fault(c, b"[bkp] record larger than a page");
-            } else {
-                send_artifact_put(c);
-            }
-            return;
-        }
-        copy(&mut c.page[w..w + need - 1], &c.ans[at..end]);
-        c.page[w + need - 1] = 0;
-        c.page_len = (w + need) as u16;
-        c.page_records += 1;
-        copy(&mut c.last_key[..kl], &c.ans[at + 2..at + 2 + kl]);
-        c.last_key_len = kl as u16;
-        c.ans_at = end as u16;
-        c.ans_left -= 1;
-        c.m_records = c.m_records.wrapping_add(1);
+/// One entry of the held answer into the stream. `None`: the answer is not
+/// one.
+fn take_entry(c: &mut CoordState) -> Option<()> {
+    let ans = c.ans.get(usize::from(c.ans_at)..usize::from(c.ans_len))?;
+    let mut r = span_wire::Reader::new(ans);
+    let key = r.key()?;
+    let vlen = r.u32()?;
+    r.bytes(vlen as usize)?;
+    r.bytes(32)?;
+    let n = ans.len() - r.left.len();
+    if key.is_empty() || !c.stream.push_entry(ans.get(..n)?) {
+        return None;
     }
-    if c.ans_more != 0 {
-        send_export_range(c);
-    } else if c.page_len > 0 {
-        send_artifact_put(c);
-    } else {
-        finish_backup(c);
+    let next = backup_stream::successor(key, &mut c.next_key);
+    c.next_key_len = next as u16;
+    c.at_end = next == 0;
+    c.ans_at += n as u16;
+    c.ans_left -= 1;
+    c.m_records = c.m_records.wrapping_add(1);
+    Some(())
+}
+
+/// Write an artifact as soon as there is a full one, else take the held
+/// answer's next entry, else read on; finish when the store is spent.
+fn drain_export(c: &mut CoordState) {
+    loop {
+        let more = c.ans_left > 0 || (c.ans_more != 0 && !c.at_end);
+        if c.stream.artifact(!more).is_some() {
+            send_artifact_put(c, !more);
+            return;
+        }
+        if c.ans_left > 0 {
+            if take_entry(c).is_none() {
+                fault(c, b"[bkp] range page corrupt");
+                return;
+            }
+        } else if more {
+            send_export_range(c);
+            return;
+        } else {
+            finish_backup(c);
+            return;
+        }
     }
 }
 
-/// Write the staged page as one artifact record.
-fn send_artifact_put(c: &mut CoordState) {
-    let seq = c.sequence;
+/// Write the next artifact. It leaves the stream once it is written.
+fn send_artifact_put(c: &mut CoordState, last: bool) {
     let mut key = [0u8; KEY_MAX];
-    let Some(kn) = artifact_key(c, seq, &mut key) else {
+    let Some(kn) = artifact_key(c, c.sequence, &mut key) else {
         fault(c, b"[bkp] artifact key");
         return;
     };
-    let len = c.page_len as usize;
-    let mut page = [0u8; PAGE_BUF];
-    page[..len].copy_from_slice(&c.page[..len]);
-    c.page_hash = fnv(c.page_hash, &page[..len]);
+    let mut page = [0u8; ARTIFACT_MAX];
+    let Some(bytes) = c.stream.artifact(last) else {
+        return;
+    };
+    let len = bytes.len();
+    copy(&mut page, bytes);
+    let page = page.get(..len).unwrap_or(&[]);
+    c.page_hash = fnv(c.page_hash, page);
     c.page_bytes += len as u64;
+    c.page_len = len as u16;
     send(
         c,
         Pair::Source,
         KV_OP_PUT,
         &[
             &(kn as u16).to_le_bytes(),
-            &key[..kn],
+            key.get(..kn).unwrap_or(&[]),
             &(len as u32).to_le_bytes(),
-            &page[..len],
+            page,
             &[0],
             &0u64.to_le_bytes(),
         ],
         S_EXPORT_PUT,
-        b"[bkp] artifact send",
     );
 }
 
@@ -747,7 +708,6 @@ fn finish_backup(c: &mut CoordState) {
             &0u64.to_le_bytes(),
         ],
         S_MANIFEST_PUT,
-        b"[bkp] manifest send",
     );
 }
 
@@ -766,14 +726,27 @@ fn begin_restore(c: &mut CoordState) {
         KV_OP_GET,
         &[&(kn as u16).to_le_bytes(), &key[..kn]],
         S_RESTORE_GET,
-        b"[bkp] manifest send",
     );
 }
 
-/// The next artifact page, by sequence — until the manifest's bytes are
-/// read; then (an empty backup: once, with no records) the target's
-/// fence and revision, then its digest.
+/// The records in hand as the next command to the target, or the next
+/// artifact, by sequence, until the manifest's bytes are read; then the
+/// target's digest.
 fn next_restore_step(c: &mut CoordState) {
+    let (fence, rev) = (c.manifest.fence, c.manifest.protected_timestamp);
+    let mut body = [0u8; COMMAND_MAX];
+    match c.stream.command(fence, rev, &mut body) {
+        Next::Send { op, len } => {
+            let body = body.get(..len).unwrap_or(&[]);
+            send(c, Pair::Target, op, &[body], S_RESTORE_PAGE);
+            return;
+        }
+        Next::More => {}
+        Next::Corrupt => {
+            fault(c, b"[bkp] artifact corrupt");
+            return;
+        }
+    }
     let total = c.manifest.entries().first().map_or(0, |e| e.byte_size);
     if c.page_bytes < total {
         let mut key = [0u8; KEY_MAX];
@@ -787,7 +760,6 @@ fn next_restore_step(c: &mut CoordState) {
             KV_OP_GET,
             &[&(kn as u16).to_le_bytes(), &key[..kn]],
             S_RESTORE_ARTIFACT,
-            b"[bkp] artifact read send",
         );
         return;
     }
@@ -800,12 +772,8 @@ fn next_restore_step(c: &mut CoordState) {
         fault(c, b"[bkp] artifact digest disagrees with the manifest");
         return;
     }
-    if c.restored_pages == 0 {
-        // Nothing was backed up: the target is still fenced and carried
-        // past R.
-        c.page_len = 0;
-        c.page_records = 0;
-        send_restore_page(c);
+    if !c.stream.is_empty() {
+        fault(c, b"[bkp] artifacts end within a record");
         return;
     }
     send(
@@ -814,49 +782,15 @@ fn next_restore_step(c: &mut CoordState) {
         KV_OP_HASH_KV,
         &[&0u64.to_le_bytes()],
         S_RESTORE_VERIFY,
-        b"[bkp] verify send",
     );
 }
 
-/// The staged page as one `KV_OP_RESTORE` to the target.
-fn send_restore_page(c: &mut CoordState) {
-    let len = c.page_len as usize;
-    let mut page = [0u8; PAGE_BUF];
-    page[..len].copy_from_slice(&c.page[..len]);
-    let fence = c.manifest.fence;
-    let rev = c.manifest.protected_timestamp;
-    let n = c.page_records;
-    send(
-        c,
-        Pair::Target,
-        KV_OP_RESTORE,
-        &[
-            &fence.to_le_bytes(),
-            &rev.to_le_bytes(),
-            &n.to_le_bytes(),
-            &page[..len],
-        ],
-        S_RESTORE_PAGE,
-        b"[bkp] restore page send",
-    );
-}
-
-/// The records in an artifact page (each a `KV_OP_RESTORE` record), or
-/// `None` when the page does not walk whole.
-fn count_records(page: &[u8]) -> Option<u16> {
-    let mut at = 0usize;
-    let mut n = 0u16;
-    while at < page.len() {
-        let kl = u16::from_le_bytes([*page.get(at)?, *page.get(at + 1)?]) as usize;
-        let vo = at + 2 + kl;
-        let vl = u32::from_le_bytes(page.get(vo..vo + 4)?.try_into().ok()?) as usize;
-        at = vo + 4 + vl + RESTORE_META_LEN;
-        if at > page.len() {
-            return None;
-        }
-        n = n.checked_add(1)?;
-    }
-    Some(n)
+/// Fence the target, and carry it past R, before any record goes to it.
+fn open_target(c: &mut CoordState) {
+    let mut body = [0u8; COMMAND_MAX];
+    let len = backup_stream::opening(c.manifest.fence, c.manifest.protected_timestamp, &mut body);
+    let body = body.get(..len.unwrap_or(0)).unwrap_or(&[]);
+    send(c, Pair::Target, KV_OP_RESTORE, &[body], S_RESTORE_OPEN);
 }
 
 /// A KV answer's result code as three digits at `at`.
@@ -953,8 +887,7 @@ fn on_kv_response(c: &mut CoordState, result: u8, body: &[u8], applied_index: u6
             }
             c.m_pages = c.m_pages.wrapping_add(1);
             c.sequence += 1;
-            c.page_len = 0;
-            c.page_records = 0;
+            c.stream.drop_front(usize::from(c.page_len));
             drain_export(c);
         }
         S_MANIFEST_PUT => {
@@ -994,37 +927,38 @@ fn on_kv_response(c: &mut CoordState, result: u8, body: &[u8], applied_index: u6
             c.sequence = 0;
             c.page_hash = FNV_OFFSET;
             c.page_bytes = 0;
-            c.restored_pages = 0;
+            c.stream = RecordStream::new();
             c.m_held = 0;
             log_info(c, b"[bkp] restore begins");
-            next_restore_step(c);
+            open_target(c);
         }
         S_RESTORE_ARTIFACT => {
             if result == KV_RESULT_NOT_FOUND {
                 fault(c, b"[bkp] artifact missing");
                 return;
             }
-            if result != KV_RESULT_OK || body.len() > PAGE_BUF {
+            if result != KV_RESULT_OK || body.is_empty() || !c.stream.push(body) {
                 fault(c, b"[bkp] artifact read failed");
                 return;
             }
-            let Some(n) = count_records(body) else {
-                fault(c, b"[bkp] artifact page corrupt");
-                return;
-            };
-            c.page[..body.len()].copy_from_slice(body);
-            c.page_len = body.len() as u16;
-            c.page_records = n;
             c.page_hash = fnv(c.page_hash, body);
             c.page_bytes += body.len() as u64;
-            send_restore_page(c);
+            c.sequence += 1;
+            next_restore_step(c);
         }
-        S_RESTORE_PAGE => {
+        S_RESTORE_OPEN | S_RESTORE_PAGE => {
             if result == KV_RESULT_EXISTS {
                 fault(
                     c,
                     b"[bkp] restore refused: the target is not fresh, or fenced by another restore",
                 );
+                return;
+            }
+            if result == KV_RESULT_MISSING_CHUNK {
+                // The parts before this one are gone: this one was applied
+                // and its answer lost, or they were never kept.
+                c.stream.restart();
+                next_restore_step(c);
                 return;
             }
             if result != KV_RESULT_OK {
@@ -1033,17 +967,20 @@ fn on_kv_response(c: &mut CoordState, result: u8, body: &[u8], applied_index: u6
                 fault(c, &msg);
                 return;
             }
-            // `[written:u16][held:u16]`: a record the target already held
-            // with exactly this value and metadata is a page applied before
-            // (a resumed restore, or one repeated over its own result).
-            let held = match body {
-                [_, _, h0, h1, ..] => u16::from_le_bytes([*h0, *h1]),
-                _ => 0,
-            };
-            c.m_restored = c.m_restored.wrapping_add(u64::from(c.page_records));
-            c.m_held = c.m_held.wrapping_add(u64::from(held));
-            c.restored_pages += 1;
-            c.sequence += 1;
+            if c.state == S_RESTORE_PAGE {
+                // `[written:u16][held:u16]`: a record the target already held
+                // with exactly this value and metadata is a page applied
+                // before (a resumed restore, or one repeated over its own
+                // result).
+                if let Some(records) = c.stream.taken() {
+                    let held = match body {
+                        [_, _, h0, h1, ..] => u16::from_le_bytes([*h0, *h1]),
+                        _ => 0,
+                    };
+                    c.m_restored = c.m_restored.wrapping_add(u64::from(records));
+                    c.m_held = c.m_held.wrapping_add(u64::from(held));
+                }
+            }
             next_restore_step(c);
         }
         S_RESTORE_VERIFY => {
@@ -1116,7 +1053,6 @@ pub extern "C" fn module_new(
     c.kv_out = out_chan;
     unsafe {
         let sys = &*sys_ptr;
-        c.metrics_out = dev_channel_port(sys, 1, 1);
         c.target_in = dev_channel_port(sys, 0, 1);
         c.target_out = dev_channel_port(sys, 1, 2);
     }
@@ -1131,37 +1067,31 @@ pub extern "C" fn module_new(
     0
 }
 
-/// Read one KV answer from `chan` and apply it when it is the one in
-/// flight.
-unsafe fn take_answer(c: &mut CoordState, target: bool) {
+/// Read one answer off the pair the request in flight went on, and apply it
+/// when it is that request's. The other pair's are late ones: read and
+/// dropped.
+unsafe fn take_answer(c: &mut CoordState, pair: Pair, now: u64) {
     let sys = &*c.syscalls;
     let mut env = [0u8; ENVELOPE_HDR + ENV_BUF];
-    let got = if target {
-        read_envelope(&mut c.target_inbox, sys, c.target_in, &mut env)
-    } else {
-        read_envelope(&mut c.kv_inbox, sys, c.kv_in, &mut env)
+    let (inbox, chan) = match pair {
+        Pair::Source => (&mut c.kv_inbox, c.kv_in),
+        Pair::Target => (&mut c.target_inbox, c.target_in),
     };
-    let Some((msg, len)) = got else {
-        return;
-    };
-    let payload = &env[..len];
-    if msg != MSG_KV_RESPONSE || payload.len() < 20 {
+    if chan < 0 {
         return;
     }
-    let corr = u64::from_le_bytes(payload[0..8].try_into().unwrap_or([0; 8]));
-    let result = payload[9];
-    let blen = u16::from_le_bytes([payload[18], payload[19]]) as usize;
-    if corr != c.corr || payload.len() < 20 + blen {
+    let Some((MSG_KV_RESPONSE, len)) = read_envelope(inbox, sys, chan, &mut env) else {
+        return;
+    };
+    if pair != c.pair {
         return;
     }
-    // The fence tail's applied index: the consensus position the answer
-    // was produced at (0 where no log orders the store).
-    let applied_index = payload
-        .get(20 + blen..20 + blen + 8)
-        .map_or(0, |b| u64::from_le_bytes(b.try_into().unwrap_or([0; 8])));
-    let mut body = [0u8; ENV_BUF];
-    body[..blen].copy_from_slice(&payload[20..20 + blen]);
-    on_kv_response(c, result, &body[..blen], applied_index);
+    if let Some(a) = c.call.answer(env.get(..len).unwrap_or(&[]), now) {
+        // The consensus position the answer was produced at (0 where no log
+        // orders the store).
+        let applied_index = a.fence.map_or(0, |f| f.applied_index);
+        on_kv_response(c, a.result, a.body, applied_index);
+    }
 }
 
 #[no_mangle]
@@ -1180,10 +1110,16 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
         c.boot_ms = now.max(1);
     }
 
+    // SAFETY: the syscall table is the runtime's, checked non-null.
     unsafe {
-        take_answer(c, false);
-        if c.target_in >= 0 {
-            take_answer(c, true);
+        take_answer(c, Pair::Source, now);
+        take_answer(c, Pair::Target, now);
+        let out = match c.pair {
+            Pair::Source => c.kv_out,
+            Pair::Target => c.target_out,
+        };
+        if kv_call::pump(&mut c.call, &*sys_ptr, out, now) {
+            fault(c, b"[bkp] a request was never answered");
         }
     }
 
@@ -1202,27 +1138,9 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
         unsafe {
             telemetry::emit_counters(
                 &*sys_ptr,
-                c.metrics_out,
                 &[c.m_records, c.m_pages, c.m_restored, c.m_errors],
             );
         }
     }
     StepReturn::Continue
-}
-
-unsafe fn write_envelope(
-    sys: &SyscallTable,
-    chan: i32,
-    msg_type: u8,
-    payload_len: usize,
-    env: &mut [u8],
-) -> bool {
-    if chan < 0 || payload_len > u16::MAX as usize {
-        return false;
-    }
-    env[0] = msg_type;
-    env[1] = (payload_len & 0xFF) as u8;
-    env[2] = ((payload_len >> 8) & 0xFF) as u8;
-    let total = wire::ENVELOPE_HDR + payload_len;
-    (sys.channel_write)(chan, env.as_mut_ptr(), total) == total as i32
 }

@@ -3,8 +3,8 @@
 # durability in place of the worker's own command log.
 #
 # A write through the leader's fronts leaves the router as a proposal, commits
-# on a quorum's WAL (`wal/` in the working directory) and applies on every
-# replica through its apply bridge. A write through a follower's fronts is
+# on a quorum's WAL (`wal_dir`) and applies on every
+# replica in log order. A write through a follower's fronts is
 # the same: its gateway hands the proposal to consensus, which forwards it to
 # the leader of its term, and it applies here like any other; one the group
 # does not take is refused typed (no leader / outcome unknown when the leader
@@ -69,6 +69,16 @@ params:
     description: >-
       The disk store's directory (absolute, or relative to the working
       directory), created by the operator; up to 128 bytes.
+  wal_dir:
+    type: string
+    default: wal
+    description: >-
+      The replicated log's directory, whose last component it creates. It and
+      store_dir are one replica's state: keep, move and wipe them together.
+  meta_dir:
+    type: string
+    default: raft
+    description: The directory of this replica's term and vote.
   history_revisions:
     type: integer
     default: 65536
@@ -134,8 +144,6 @@ modules:
     params:
       lin_reads: ${param:lin_reads}
       replicated: 1
-  - name: apply
-    type: lattice_apply_bridge
   - name: sql
     type: relational_executor
   - name: backfill
@@ -167,6 +175,9 @@ modules:
       peer0: ${param:peer0}
       peer1: ${param:peer1}
       peer2: ${param:peer2}
+      # A peer is taken at its word: the link belongs on a network only the
+      # group is on (see above for TLS).
+      require_identity: open
   - name: gateway
     type: gateway
     params:
@@ -188,6 +199,7 @@ modules:
       # compaction). The fronts' tagged writes are forwarded from a
       # follower to the leader whatever this says.
       forward_proposals: 1
+      meta_dir: ${param:meta_dir}
   - name: durability
     type: durability
     params:
@@ -198,6 +210,7 @@ modules:
       group_window_ms: 0
       group_max_pending: 8
       segment_bytes: 4194304
+      wal_dir: ${param:wal_dir}
 
 wiring:
   # ── The fronts ───────────────────────────────────────────────────
@@ -235,6 +248,8 @@ wiring:
     to: gateway.proposal_assigned
   - from: consensus.leader_state
     to: gateway.leader_state
+  - from: consensus.leader_state
+    to: router.leader_state
   - from: admission.credits
     to: gateway.credit_supply
   - from: control.routing
@@ -242,9 +257,7 @@ wiring:
   - from: consensus.lag_signal
     to: admission.lag
   - from: consensus.committed_entries
-    to: apply.committed_in
-  - from: apply.kv_out
-    to: worker.commands
+    to: worker.committed
   - from: router.kv_out
     to: worker.commands
   - from: worker.responses
@@ -293,6 +306,8 @@ wiring:
     to: consensus.snapshot_rx
   - from: consensus.snapshot_import
     to: durability.import_chunks
+  - from: consensus.snapshot_request
+    to: durability.install_request
   - from: durability.manifest_auth
     to: peers.peer_tx
   - from: durability.app_snapshot_ctl
@@ -307,7 +322,7 @@ wiring:
   # ── The clock and chunk sweeps, through the group's log ──────────
   - from: clock.propose_out
     to: gateway.client_requests
-  - from: apply.records_out
+  - from: worker.records_out
     to: clock.tick_in
   - from: worker.expiry_out
     to: clock.kv_expiry

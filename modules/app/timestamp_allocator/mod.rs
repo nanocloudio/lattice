@@ -111,6 +111,12 @@ const SCRATCH: usize = 64;
 /// Metric emit cadence, in steps. Matches the other app modules.
 const EMIT_EVERY: u64 = 5000;
 
+/// How long an advance may go uncommitted before it is proposed again.
+/// Longer than a commit takes on a healthy cluster, so a copy is sent only
+/// when the first one is likely lost; a copy that was not needed commits
+/// and changes nothing.
+const ADVANCE_RESEND_MS: u64 = 2_000;
+
 /// Expiry stamped into granted leases.
 ///
 /// Deliberately zero in v1: the only clock this module could read is a
@@ -132,7 +138,6 @@ struct AllocState {
     grant_out: i32,
     committed_in: i32,
     propose_out: i32,
-    metrics_out: i32,
     /// Each input's envelope reading (`common/envelope.rs`).
     request_inbox: Inbox,
     committed_inbox: Inbox,
@@ -169,6 +174,10 @@ struct AllocState {
     m_rejects: u64,
     step_ctr: u64,
 
+    /// When the outstanding advance was last proposed, device-local
+    /// milliseconds. It only paces the resend and reaches no record.
+    proposed_ms: u64,
+
     // ── the reserve state machine ──
     reserve: ReserveState,
 
@@ -187,7 +196,6 @@ impl AllocState {
         self.grant_out = -1;
         self.committed_in = -1;
         self.propose_out = -1;
-        self.metrics_out = -1;
         self.request_inbox = Inbox::new();
         self.committed_inbox = Inbox::new();
         self.allocator_id = 1;
@@ -202,6 +210,7 @@ impl AllocState {
         self.m_holds = 0;
         self.m_rejects = 0;
         self.step_ctr = 0;
+        self.proposed_ms = 0;
         self.reserve.init(1);
         self.hold = [LeaseRequest {
             corr_id: 0,
@@ -324,7 +333,7 @@ unsafe fn send_reject(s: &mut AllocState, sys: &SyscallTable, corr_id: u64, reas
 /// wrapped for clustor's gateway as
 /// `MSG_CLIENT_PROPOSAL [conn_id:u16=0][LATTICE_RECORD_TAG][record_type]
 /// [record…]` so the committed entry body demuxes at
-/// `lattice_apply_bridge` (see `wire::LATTICE_RECORD_TAG`).
+/// the state worker (see `wire::LATTICE_RECORD_TAG`).
 unsafe fn write_record_proposal(
     s: &mut AllocState,
     sys: &SyscallTable,
@@ -334,21 +343,10 @@ unsafe fn write_record_proposal(
     if s.propose_wrap == 0 {
         return write_envelope(sys, s.propose_out, record_type, record);
     }
-    let payload_len = 4 + record.len();
-    let total = 3 + payload_len;
     let mut buf = [0u8; SCRATCH + 16];
-    if total > buf.len() {
+    let Some(total) = wire::write_record_proposal(&mut buf, record_type, record) else {
         return false;
-    }
-    buf[0] = wire::MSG_CLIENT_PROPOSAL;
-    buf[1] = (payload_len & 0xFF) as u8;
-    buf[2] = ((payload_len >> 8) & 0xFF) as u8;
-    // conn_id u16 = 0: allocator-originated, no client connection.
-    buf[3] = 0;
-    buf[4] = 0;
-    buf[5] = wire::LATTICE_RECORD_TAG;
-    buf[6] = record_type;
-    buf[7..7 + record.len()].copy_from_slice(record);
+    };
     (sys.channel_write)(s.propose_out, buf.as_mut_ptr(), total) == total as i32
 }
 
@@ -369,25 +367,44 @@ unsafe fn propose_advance(s: &mut AllocState, sys: &SyscallTable, min_size: u64)
         return false;
     }
     if write_record_proposal(s, sys, MSG_TS_LEASE, &body) {
+        s.proposed_ms = dev_millis(sys);
         s.m_proposals += 1;
         true
     } else {
         // The proposal never left. Roll the phase back so a later step
         // retries rather than waiting forever on a commit that can
         // never arrive.
-        s.reserve.phase = ReservePhase::Ready;
-        s.reserve.pending_end = 0;
+        s.reserve.cancel_advance();
         false
     }
+}
+
+/// Propose the outstanding advance again once its commit is overdue.
+/// Returns true when an envelope was written.
+unsafe fn resend_overdue_advance(s: &mut AllocState, sys: &SyscallTable) -> bool {
+    let Some(rec) = s.reserve.pending_advance() else {
+        return false;
+    };
+    let now = dev_millis(sys);
+    if now.saturating_sub(s.proposed_ms) < ADVANCE_RESEND_MS {
+        return false;
+    }
+    let mut body = [0u8; LEASE_WIRE_LEN];
+    if rec.encode(&mut body).is_none() || !write_record_proposal(s, sys, MSG_TS_LEASE, &body) {
+        return false;
+    }
+    s.proposed_ms = now;
+    s.m_proposals += 1;
+    true
 }
 
 /// The auto-grant / bootstrap cadence: while
 /// `Unestablished`, propose an establishment probe
 /// (`ReserveState::plan_bootstrap`); once established, cut a worker
 /// lease from the committed reserve and propose it as a replicated
-/// `MSG_TS_LEASE_GRANT` record `[corr_id=0][lease:40]` — the bridge
-/// forwards it in-band to the state worker, which assigns per-write
-/// commit timestamps from it in committed-log order. When the reserve
+/// `MSG_TS_LEASE_GRANT` record `[corr_id=0][lease:40]` — the state worker
+/// reads it from the committed log and assigns per-write commit timestamps
+/// from it in that order. When the reserve
 /// cannot cover a lease, propose an advance instead and grant on a
 /// later cadence tick.
 unsafe fn auto_grant_tick(s: &mut AllocState, sys: &SyscallTable) {
@@ -499,7 +516,6 @@ pub extern "C" fn module_new(
         s.grant_out = out_chan;
         s.committed_in = dev_channel_port(sys, 0, 1);
         s.propose_out = dev_channel_port(sys, 1, 1);
-        s.metrics_out = dev_channel_port(sys, 1, 2);
         parse_tlv(s, params, params_len);
         // The reserve carries the allocator identity into every record
         // it produces, so it is (re)seeded after params are applied.
@@ -529,10 +545,14 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
         //   2. otherwise fold in one committed record — this is what
         //      makes held work drainable, so it must never be starved
         //      by step 1, hence "acted" rather than an early return;
-        //   3. otherwise accept one new request.
+        //   3. otherwise propose an overdue advance again;
+        //   4. otherwise accept one new request.
         let mut acted = drain_one_held(s, sys);
         if !acted {
             acted = pump_committed(s, sys);
+        }
+        if !acted {
+            acted = resend_overdue_advance(s, sys);
         }
         if !acted {
             pump_request(s, sys);
@@ -552,7 +572,6 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
         if s.step_ctr.is_multiple_of(EMIT_EVERY) {
             telemetry::emit_counters(
                 sys,
-                s.metrics_out,
                 &[
                     s.m_grants,
                     s.m_proposals,
@@ -600,8 +619,8 @@ unsafe fn pump_committed(s: &mut AllocState, sys: &SyscallTable) -> bool {
         return false;
     };
     if mt == MSG_WAL_REPLAY_COMPLETE {
-        // Empty-log bootstrap. Safe ONLY because this port delivers the
-        // replayed committed records before this signal — see
+        // Empty-history bootstrap. Safe ONLY because this port delivers
+        // the newest committed record before this signal — see
         // `ReserveState::establish_empty_log` and the manifest's wiring
         // note. No-op on an allocator the records already established.
         s.reserve.establish_empty_log();

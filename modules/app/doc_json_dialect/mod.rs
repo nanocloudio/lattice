@@ -62,6 +62,10 @@ pub mod doc_schema;
 #[path = "../../common/doc_render.rs"]
 pub mod doc_render;
 
+#[path = "../../common/doc_upload.rs"]
+pub mod doc_upload;
+use doc_upload::{Head, Taken, Upload};
+
 #[path = "../../common/doc_buf.rs"]
 pub mod doc_buf;
 use doc_buf::DocBuf;
@@ -92,6 +96,12 @@ const JSON_MAX: usize = wire::FRAME_PAYLOAD_MAX;
 const MAX_DOCUMENT: usize = 1572864;
 #[cfg(feature = "big")]
 const JSON_MAX: usize = MAX_DOCUMENT + 65536;
+/// Where a request in parts is put together. The default build takes none
+/// past a frame, so it has nowhere to: each is refused as too large.
+#[cfg(not(feature = "big"))]
+const UPLOAD_BUF: usize = 0;
+#[cfg(feature = "big")]
+const UPLOAD_BUF: usize = JSON_MAX;
 /// A canonical tree of a JSON text in the request, or of the object
 /// answered: at most the executor's own message bound.
 const TREE_BUF: usize = JSON_MAX;
@@ -141,7 +151,7 @@ const BOOKMARK_MS: u64 = 60000;
 struct Session {
     live: bool,
     client_corr: u64,
-    client_conn: u8,
+    client_conn: u32,
     exec_corr: u64,
     last_rev: u64,
     bookmark_ms: u64,
@@ -219,7 +229,6 @@ struct DialectState {
     exec_in: i32,
     resp_out: i32,
     exec_out: i32,
-    metrics_out: i32,
     /// Each input's envelope reading (`common/envelope.rs`).
     req_inbox: Inbox,
     exec_inbox: Inbox,
@@ -240,13 +249,17 @@ struct DialectState {
 
     phase: u8,
     since_ms: u64,
-    /// The client's request (whole), and its parts as they arrive.
-    jreq: DocBuf<JSON_MAX>,
+    /// The client's request: one of a frame in `frame_req`, so that it
+    /// leaves alone what has arrived of another's in `upload_buf`; one in
+    /// parts where they were put together (`in_parts`).
+    frame_req: [u8; wire::FRAME_PAYLOAD_MAX],
+    upload_buf: DocBuf<UPLOAD_BUF>,
+    upload: Upload,
+    in_parts: bool,
     jreq_len: usize,
-    jreq_parts: wire::Reassembly,
     /// The request's `corr`, `conn` and view, kept for the answer.
     client_corr: u64,
-    client_conn: u8,
+    client_conn: u32,
     client_op: u8,
     /// The canonical request, with its envelope, and its parts going out.
     ereq: DocBuf<EXEC_BUF>,
@@ -387,6 +400,16 @@ fn why_no_watch() -> &'static [u8] {
 #[inline(never)]
 fn why_busy() -> &'static [u8] {
     b"as many watches are followed as this dialect holds"
+}
+
+#[inline(never)]
+fn why_uploading() -> &'static [u8] {
+    b"another large request is arriving; send this one again"
+}
+
+#[inline(never)]
+fn why_stalled() -> &'static [u8] {
+    b"the rest of the request did not arrive in time"
 }
 
 #[inline(never)]
@@ -581,14 +604,22 @@ fn describe(st: &mut DialectState, name: &[u8], depth: usize) -> Result<usize, R
     w.finish().map_err(|_| bad())
 }
 
+/// The client's request, readable while the rest of the state is written.
+fn request<'a>(st: &DialectState) -> &'a [u8] {
+    let b: &[u8] = if st.in_parts {
+        &st.upload_buf
+    } else {
+        &st.frame_req
+    };
+    // SAFETY: both live as long as the module, and neither is written
+    // until this request is answered: clients are read only while idle.
+    unsafe { core::slice::from_raw_parts(b.as_ptr(), st.jreq_len.min(b.len())) }
+}
+
 /// The canonical request for the client's, into `st.ereq`: its length.
 fn translate(st: &mut DialectState) -> Result<usize, Refusal> {
-    let jl = st.jreq_len;
-    let jb: &[u8] = &st.jreq;
-    // The request is read from `jreq` while `ereq`, `tree` and `desc`
-    // are written: a view of it that does not borrow the state.
-    // SAFETY: `jreq` is not written until this request is answered.
-    let jb: &[u8] = unsafe { core::slice::from_raw_parts(jb.as_ptr(), jl.min(jb.len())) };
+    let jb = request(st);
+    let jl = jb.len();
     let Some(r) = JsonRequest::decode_up_to(jb, JSON_MAX) else {
         return Err(refused(OUT_MALFORMED, why_malformed()));
     };
@@ -635,7 +666,7 @@ fn translate(st: &mut DialectState) -> Result<usize, Refusal> {
     } = st;
     let schema = schema.get(..schema_len).unwrap_or(&[]);
     let out = ereq.get_mut(wire::ENVELOPE_HDR..).unwrap_or(&mut []);
-    let mut w = FieldWriter::request(out, corr, r.dialect, r.tenant_id, 0, r.op, flags)
+    let mut w = FieldWriter::request(out, corr, r.dialect, r.tenant_id, r.conn_id, r.op, flags)
         .ok_or_else(large)?;
     w.field(FIELD_COLLECTION, &[name]).ok_or_else(large)?;
     if dn > 0 {
@@ -738,7 +769,7 @@ fn translate_cancel(st: &mut DialectState, r: &JsonRequest<'_>) -> Result<usize,
         st.exec_corr,
         r.dialect,
         r.tenant_id,
-        0,
+        r.conn_id,
         OP_WATCH,
         FLAG_FOLLOW | FLAG_CANCEL,
     )
@@ -812,7 +843,7 @@ struct Reading<'r> {
 /// The client's answer to the executor's, into `st.jresp`: its length.
 /// `req` is the client's request the answer is for (the one in flight, or
 /// a followed watch's), `corr`, `conn` and `op` its own.
-fn render(st: &mut DialectState, req: &[u8], corr: u64, conn: u8, op: u8) -> usize {
+fn render(st: &mut DialectState, req: &[u8], corr: u64, conn: u32, op: u8) -> usize {
     let el = st.eans_len;
     let eb: &[u8] = &st.eans;
     // SAFETY: `eans` is not written until the next request's answer.
@@ -1197,20 +1228,31 @@ fn answer_refusal(st: &mut DialectState, r: Refusal) -> usize {
     w.finish()
 }
 
+/// The client to answer is the one whose request starts with `head`.
+fn client_of(st: &mut DialectState, head: &[u8]) {
+    st.client_corr = head
+        .get(..8)
+        .and_then(|b| b.try_into().ok())
+        .map_or(0, u64::from_le_bytes);
+    st.client_conn = conn_at(head, REQUEST_CONN_AT).unwrap_or(0);
+}
+
+/// Answer an upload that is not served.
+fn refuse_upload(st: &mut DialectState, head: &Head, r: Refusal) {
+    client_of(st, head);
+    let n = answer_refusal(st, r);
+    to_client(st, n);
+}
+
 // ── The operation in flight ──────────────────────────────────────────
 
-/// A whole request is in `jreq`: translate it and send it on, or answer
+/// A whole request has arrived: translate it and send it on, or answer
 /// it here.
 fn begin(st: &mut DialectState) {
     st.m_requests = st.m_requests.wrapping_add(1);
     // The head's corr and conn, for an answer to a request that does not
     // decode.
-    st.client_corr = st
-        .jreq
-        .get(..8)
-        .and_then(|b| b.try_into().ok())
-        .map_or(0, u64::from_le_bytes);
-    st.client_conn = st.jreq.get(13).copied().unwrap_or(0);
+    client_of(st, request(st));
     if st.params_bad != 0 {
         let n = answer_refusal(st, refused(OUT_INVALID, why_schema()));
         to_client(st, n);
@@ -1256,10 +1298,10 @@ fn answered(st: &mut DialectState) {
         .get(..8)
         .and_then(|b| b.try_into().ok())
         .map_or(0, u64::from_le_bytes);
-    let flags = st.eans.get(10).copied().unwrap_or(0);
+    let flags = st.eans.get(RESPONSE_FLAGS_AT).copied().unwrap_or(0);
     let revision = st
         .eans
-        .get(11..19)
+        .get(RESPONSE_REVISION_AT..DOC_RESPONSE_HEAD)
         .and_then(|b| b.try_into().ok())
         .map_or(0, u64::from_le_bytes);
     if st.phase == PHASE_AWAIT && corr == st.exec_corr {
@@ -1269,10 +1311,7 @@ fn answered(st: &mut DialectState) {
             }
             st.cancel_of = 0;
         }
-        let jl = st.jreq_len;
-        let jb: &[u8] = &st.jreq;
-        // SAFETY: `jreq` is not written until this request is answered.
-        let jb: &[u8] = unsafe { core::slice::from_raw_parts(jb.as_ptr(), jl.min(jb.len())) };
+        let jb = request(st);
         let (cc, cn, op) = (st.client_corr, st.client_conn, st.client_op);
         let follow = JsonRequest::decode_up_to(jb, JSON_MAX)
             .is_some_and(|r| r.flags & J_FLAG_FOLLOW != 0 && r.flags & J_FLAG_CANCEL == 0);
@@ -1313,16 +1352,13 @@ fn follow_register(st: &mut DialectState, exec_corr: u64, revision: u64) {
         return;
     };
     let now = now_ms(st);
-    let jl = st.jreq_len.min(SESSION_REQ_MAX);
+    let req = request(st);
     let (cc, cn) = (st.client_corr, st.client_conn);
-    let DialectState { sessions, jreq, .. } = st;
-    let x = &mut sessions[i];
-    let mut k = 0;
-    while k < jl {
-        x.req[k] = jreq.get(k).copied().unwrap_or(0);
-        k += 1;
+    let x = &mut st.sessions[i];
+    for (d, b) in x.req.iter_mut().zip(req) {
+        *d = *b;
     }
-    x.req_len = jl as u16;
+    x.req_len = req.len().min(SESSION_REQ_MAX) as u16;
     x.client_corr = cc;
     x.client_conn = cn;
     x.exec_corr = exec_corr;
@@ -1430,70 +1466,70 @@ fn on_exec(st: &mut DialectState, msg: u8, n: usize) {
     }
 }
 
-/// What one envelope from the client makes of the request.
-enum Arrival {
-    Pending,
-    Whole,
-    TooLarge,
+/// Connection `conn` is gone: its watches are followed no more, here or —
+/// told so, under the same number — in the executor. What it was uploading
+/// is forgotten.
+fn on_session_end(st: &mut DialectState, conn: u32) {
+    st.upload.end(0, conn);
+    for x in st.sessions.iter_mut() {
+        x.live &= x.client_conn != conn;
+    }
+    let end = encode_session_end(conn);
+    let at = wire::ENVELOPE_HDR;
+    if let Some(d) = st.ereq.get_mut(at..at + end.len()) {
+        for (d, b) in d.iter_mut().zip(end) {
+            *d = b;
+        }
+        st.ereq_len = end.len();
+        st.client_op = OP_SESSION_END;
+        st.phase = PHASE_TO_EXEC;
+    }
 }
 
 /// One envelope from the client, its payload at `env[..n]` (read only
 /// while idle).
 fn on_client(st: &mut DialectState, msg: u8, n: usize) {
-    let arrival = {
-        let DialectState {
-            env,
-            jreq,
-            jreq_parts,
-            jreq_len,
-            ..
-        } = st;
-        let payload = env.get(..n).unwrap_or(&[]);
-        let n = payload.len();
-        match msg {
-            MSG_JSON_DOC_REQUEST => {
-                jreq_parts.reset();
-                match jreq.get_mut(..n) {
-                    Some(d) => {
-                        d.copy_from_slice(payload);
-                        *jreq_len = n;
-                        Arrival::Whole
-                    }
-                    None => Arrival::Pending,
+    let now = now_ms(st);
+    let DialectState {
+        env,
+        frame_req,
+        upload_buf,
+        upload,
+        ..
+    } = st;
+    let payload = env.get(..n).unwrap_or(&[]);
+    match msg {
+        MSG_JSON_DOC_REQUEST => {
+            if let Some(conn) = session_ended(payload) {
+                on_session_end(st, conn);
+                return;
+            }
+            for (d, b) in frame_req.iter_mut().zip(payload) {
+                *d = *b;
+            }
+            st.jreq_len = n;
+            st.in_parts = false;
+            begin(st);
+        }
+        wire::MSG_PART => {
+            match upload.take(0, MSG_JSON_DOC_REQUEST, payload, upload_buf, true, now) {
+                Taken::More => {}
+                Taken::Whole(total) => {
+                    st.jreq_len = total;
+                    st.in_parts = true;
+                    begin(st);
+                }
+                Taken::Refused(outcome, head) => {
+                    let why = match outcome {
+                        OUT_TOO_LARGE => why_large(),
+                        OUT_BUSY => why_uploading(),
+                        _ => why_malformed(),
+                    };
+                    refuse_upload(st, &head, refused(outcome, why));
                 }
             }
-            wire::MSG_PART => match jreq_parts.take(payload, jreq) {
-                Ok(Some((MSG_JSON_DOC_REQUEST, total))) => {
-                    *jreq_len = total;
-                    Arrival::Whole
-                }
-                Err(wire::PartError::TooLarge) => {
-                    // The first part carries the head: keep it to answer.
-                    let head = payload.get(wire::PART_HEAD..).unwrap_or(&[]);
-                    let k = head.len().min(DOC_REQUEST_HEAD);
-                    if let (Some(d), Some(h)) = (jreq.get_mut(..k), head.get(..k)) {
-                        d.copy_from_slice(h);
-                    }
-                    Arrival::TooLarge
-                }
-                _ => Arrival::Pending,
-            },
-            _ => Arrival::Pending,
         }
-    };
-    match arrival {
-        Arrival::Pending => {}
-        Arrival::Whole => begin(st),
-        Arrival::TooLarge => {
-            st.client_corr = st
-                .jreq
-                .get(..8)
-                .and_then(|b| b.try_into().ok())
-                .map_or(0, u64::from_le_bytes);
-            st.client_conn = st.jreq.get(13).copied().unwrap_or(0);
-            let n = answer_refusal(st, refused(OUT_TOO_LARGE, why_large()));
-            to_client(st, n);
-        }
+        _ => {}
     }
 }
 
@@ -1520,21 +1556,20 @@ pub extern "C" fn module_new(
     st.syscalls = syscalls.cast::<SyscallTable>();
     st.req_inbox = Inbox::new();
     st.exec_inbox = Inbox::new();
-    // inputs: req_in[0], exec_in[1]; outputs: resp_out[0], exec_out[1], metrics[2]
+    // inputs: req_in[0], exec_in[1]; outputs: resp_out[0], exec_out[1]
     st.req_in = in_chan;
     st.resp_out = out_chan;
     unsafe {
         let sys = &*st.syscalls;
         st.exec_in = dev_channel_port(sys, 0, 1);
         st.exec_out = dev_channel_port(sys, 1, 1);
-        st.metrics_out = dev_channel_port(sys, 1, 2);
         #[cfg(feature = "big")]
         {
             let Some(mut arena) = doc_buf::DocArena::take(sys, BUFFER_BYTES) else {
                 return -1;
             };
             let a = &mut arena;
-            if !(st.jreq.carve(a)
+            if !(st.upload_buf.carve(a)
                 && st.ereq.carve(a)
                 && st.tree.carve(a)
                 && st.eans.carve(a)
@@ -1616,7 +1651,12 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
                 env,
             )
         } {
-            st.phase = PHASE_AWAIT;
+            // Nothing answers the end of a connection.
+            st.phase = if st.client_op == OP_SESSION_END {
+                PHASE_IDLE
+            } else {
+                PHASE_AWAIT
+            };
         }
     }
     if st.phase == PHASE_TO_CLIENT {
@@ -1685,6 +1725,10 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
             unsafe { read_envelope(req_inbox, sys, *req_in, env) }
         };
         let Some((msg, n)) = got else {
+            // All that came has been taken, so a silence is the sender's.
+            if let Some((_, head)) = st.upload.stalled(now_ms(st)) {
+                refuse_upload(st, &head, refused(OUT_TIMEOUT, why_stalled()));
+            }
             break;
         };
         on_client(st, msg, n);
@@ -1694,7 +1738,6 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
         unsafe {
             telemetry::emit_counters(
                 sys,
-                st.metrics_out,
                 &[st.m_requests, st.m_answers, st.m_refused, st.m_timeouts],
             );
         }

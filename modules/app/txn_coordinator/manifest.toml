@@ -16,7 +16,16 @@ hardware_targets = ["bcm2712", "linux"]
 #
 # A stranded intent — a reader that gets KV_RESULT_TXN_PENDING — is
 # resolved by the router's help path (maybe_start_help), which reads the
-# home record and applies the decision it finds there.
+# home record and applies the decision it finds there, or has a transaction
+# out of time aborted through it.
+#
+# A finished transaction's record is deleted once its outcome is told and
+# every participant has resolved it. One whose coordinator died is finished by
+# the sweep every coordinator in modes 1 and 2 runs, over the records of all
+# ranges (modules/common/txn_sweep.rs), so a graph that stages transactions
+# needs `kv_in` and `kv_out` wired to a router that reaches every range. A
+# declared transaction's record stays: it is what stops its fixed id from
+# running again at the next start.
 
 # Replies from kv_request_router.internal_lifecycle_out.
 [[ports]]
@@ -32,6 +41,15 @@ name = "submit_in"
 direction = "input"
 content_type = "OctetStream"
 
+# The leases this coordinator asked for, from timestamp_allocator:
+# MSG_TS_LEASE_GRANT, or MSG_TS_LEASE_REJECT. A transaction begins at a
+# timestamp cut from one; modes 1 and 2 refuse to start without this edge and
+# `lease_request`.
+[[ports]]
+name = "lease_grant"
+direction = "input"
+content_type = "OctetStream"
+
 # MSG_KV_REQUEST to kv_request_router.internal_lifecycle_in — the only
 # ingress allowed to carry KV_OP_TARGETED.
 [[ports]]
@@ -40,15 +58,19 @@ direction = "output"
 content_type = "OctetStream"
 buffer_size = 16384
 
+# MSG_TS_LEASE_REQUEST to timestamp_allocator.lease_request.
 [[ports]]
-name = "metrics"
+name = "lease_request"
+index = 1
 direction = "output"
 content_type = "OctetStream"
+buffer_size = 4096
 
 # mode 2 (dynamic): MSG_TXN_SUBMIT_RESULT back to relational_executor.
 # Output index 2.
 [[ports]]
 name = "result_out"
+index = 2
 direction = "output"
 content_type = "OctetStream"
 buffer_size = 16384

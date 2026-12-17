@@ -40,7 +40,7 @@
 //! Strings escape `"`, `\` and the control characters; everything else is
 //! written as UTF-8.
 
-use super::doc_tree::{self, TreeError, Value, Writer};
+use super::doc_tree::{self, float_text, TreeError, Value, Writer};
 
 /// Why JSON text or a tree was refused, and the byte where (the source
 /// offset when parsing, the output offset when rendering).
@@ -615,52 +615,9 @@ fn escape_to(s: &[u8], o: &mut Out<'_>) -> Result<(), JsonError> {
 /// JavaScript spells a number: plain between 1e-6 and 1e21, else with an
 /// exponent.
 fn render_f64(f: f64, o: &mut Out<'_>) -> Result<(), JsonError> {
-    let mut d = [0u8; doc_tree::SHORTEST_DIGITS];
-    let (neg, k, n) =
-        doc_tree::shortest_f64(f, &mut d).ok_or(err(o.at, JsonReason::Unrepresentable))?;
-    if neg {
-        o.byte(b'-')?;
-    }
-    if k == 0 {
-        return o.byte(b'0');
-    }
-    let digit = |i: usize| b'0' + d[i];
-    if (k as i32) <= n && n <= 21 {
-        for i in 0..k {
-            o.byte(digit(i))?;
-        }
-        for _ in 0..(n - k as i32) {
-            o.byte(b'0')?;
-        }
-    } else if 0 < n && n <= 21 {
-        for i in 0..k {
-            if i as i32 == n {
-                o.byte(b'.')?;
-            }
-            o.byte(digit(i))?;
-        }
-    } else if -6 < n && n <= 0 {
-        o.put(b"0.")?;
-        for _ in 0..(-n) {
-            o.byte(b'0')?;
-        }
-        for i in 0..k {
-            o.byte(digit(i))?;
-        }
-    } else {
-        o.byte(digit(0))?;
-        if k > 1 {
-            o.byte(b'.')?;
-            for i in 1..k {
-                o.byte(digit(i))?;
-            }
-        }
-        o.byte(b'e')?;
-        let e = n - 1;
-        o.byte(if e < 0 { b'-' } else { b'+' })?;
-        o.unsigned(e.unsigned_abs() as u64, 1)?;
-    }
-    Ok(())
+    let mut b = [0u8; float_text::FLOAT_TEXT];
+    let n = float_text::f64_text(f, &mut b).ok_or(err(o.at, JsonReason::Unrepresentable))?;
+    o.put(&b[..n])
 }
 
 fn b64_char(n: u8) -> u8 {

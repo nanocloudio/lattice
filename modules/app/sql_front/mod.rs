@@ -94,6 +94,8 @@ const RESP_ENV_MAX: usize = ENVELOPE_HDR + 28672;
 /// slot indices `pg_edge_anchor` and `mysql_edge_anchor` use, so a
 /// transaction opened here is never another connector's.
 const FRONT_SESSION: u8 = 0xFE;
+/// The same session for as long as the module runs, so it is never ended.
+const FRONT_SESSION_SEQ: u32 = 1;
 /// Correlation ids carry this bit, disjoint from the small counters the
 /// edge anchors use, so a front sharing an executor with one is never
 /// answered with another's statement.
@@ -275,6 +277,7 @@ unsafe fn take_request(s: &mut FrontState, now: u64) {
                 sql_exec::DIALECT_POSTGRES,
                 0,
                 FRONT_SESSION,
+                FRONT_SESSION_SEQ,
                 r.body,
             )
         }

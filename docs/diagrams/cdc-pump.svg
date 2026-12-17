@@ -1,0 +1,121 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="920" height="330" viewBox="0 0 920 330"
+     role="img" aria-labelledby="t d"
+     font-family="-apple-system, BlinkMacSystemFont, Segoe UI, Helvetica, Arial, sans-serif">
+  <title id="t">The change feed, from the store to a sink</title>
+  <desc id="d">cdc_pump is an ordinary client of the request router. It reads committed change windows from the state worker through it, publishes each change to a sink as one exchange with at most 16 open, and the sink answers each. 200 is durably accepted, a 5xx is retried oldest first, and any other status is a refusal that is never skipped. The pump writes its checkpoint back through the router, only as far as everything before it was accepted, and holds a retention claim with compaction_coordinator so history it still needs is not collected. The sink delivers to a broker.</desc>
+  <style>
+    /* Diagram palette. Every diagram paints its own white background (.bg), so it reads the same
+       on any page and in any viewer. Text is one neutral ink; each box's border is a deeper shade
+       of its own fill; colour otherwise lives in fills, lines and marks. */
+
+    .bg    { fill: #ffffff; }
+
+    /* Text */
+    .band, .lab, .labr, .name, .corename, .head, .headl, .headr, .sub, .note, .cell,
+    .key, .keyr, .tag, .tagl, .chip, .btn, .btnl, .targets { fill: #1f2328; }
+    .band, .lab, .labr { font-size: 11px; letter-spacing: 2.2px; }
+    .band  { text-anchor: middle; }
+    .lab   { text-anchor: start; }
+    .labr  { text-anchor: end; }
+    .name, .corename { font-size: 14px; font-weight: 600; letter-spacing: .5px; text-anchor: middle; }
+    .head, .headl, .headr { font-size: 12.5px; font-weight: 600; }
+    .head  { text-anchor: middle; }
+    .headl { text-anchor: start; }
+    .headr { text-anchor: end; font-weight: 400; }
+    .sub   { font-size: 11.5px; text-anchor: middle; }
+    .note  { font-size: 12px; text-anchor: middle; }
+    .cell  { font-size: 12.5px; text-anchor: middle; }
+    .key, .keyr { font-size: 12px; }
+    .key   { text-anchor: start; }
+    .keyr  { text-anchor: end; }
+    .tag, .tagl { font-size: 11px; }
+    .tag   { text-anchor: middle; }
+    .tagl  { text-anchor: start; }
+    .chip  { font-size: 10.5px; font-weight: 600; letter-spacing: 1px; text-anchor: middle; }
+    .btn, .btnl { font-size: 12.5px; font-weight: 600; text-anchor: middle; }
+    .targets { font-size: 12px; text-anchor: middle; }
+    .mono, .targets { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+
+    /* Primary: neutrals and the accent */
+    .box   { fill: #ffffff; stroke: #8c959f; }
+    .core  { fill: #eaf5ff; stroke: #54aeff; }
+    .frame { fill: none; stroke: #1f2328; stroke-width: 1.4; }
+    .plat  { fill: none; stroke: #1f2328; stroke-dasharray: 4 3; }
+    .wire  { fill: none; stroke: #6e7781; stroke-width: 1.4; }
+    .live  { fill: none; stroke: #0969da; stroke-width: 1.4; stroke-dasharray: 5 4; }
+    .fail  { fill: none; stroke: #6e7781; stroke-width: 1.4; stroke-dasharray: 5 4; }
+    .rule  { fill: none; stroke: #d1d9e0; }
+    .lead  { fill: none; stroke: #afb8c1; }
+    .gut   { fill: #8c959f; }
+    .add   { fill: #eaeef2; }
+    .dot   { fill: #8c959f; }
+    .dotl  { fill: #0969da; }
+    .ring  { fill: none; stroke: #6e7781; stroke-width: 1.2; }
+    .arrow { fill: #6e7781; }
+    .arrowl { fill: #0969da; }
+
+    /* Secondary: hues for colour-coding categories. -box is a tinted fill with a matching edge;
+       -soft is a paler box that nests inside its -box; -line is a stroke, combined with .wire,
+       .live or .frame; -mark fills dots, gutters and arrowheads. */
+    .teal-box   { fill: #d3f0e9; stroke: #4ac2ae; } .teal-soft   { fill: #f3fbf9; stroke: #4ac2ae; } .teal-line   { stroke: #13897b; } .teal-mark   { fill: #13897b; }
+    .green-box  { fill: #d7f2de; stroke: #4ac26b; } .green-soft  { fill: #f4fbf6; stroke: #4ac26b; } .green-line  { stroke: #1a7f37; } .green-mark  { fill: #1a7f37; }
+    .amber-box  { fill: #fbefc0; stroke: #d4a72c; } .amber-soft  { fill: #fefbec; stroke: #d4a72c; } .amber-line  { stroke: #9a6700; } .amber-mark  { fill: #9a6700; }
+    .orange-box { fill: #fbe4d2; stroke: #fb8f44; } .orange-soft { fill: #fef8f2; stroke: #fb8f44; } .orange-line { stroke: #bc4c00; } .orange-mark { fill: #bc4c00; }
+    .red-box    { fill: #fbdcda; stroke: #ff8182; } .red-soft    { fill: #fef6f5; stroke: #ff8182; } .red-line    { stroke: #cf222e; } .red-mark    { fill: #cf222e; }
+    .pink-box   { fill: #f9dcec; stroke: #ff80c8; } .pink-soft   { fill: #fef6fa; stroke: #ff80c8; } .pink-line   { stroke: #bf3989; } .pink-mark   { fill: #bf3989; }
+    .purple-box { fill: #e9e0fb; stroke: #c297ff; } .purple-soft { fill: #f9f6fe; stroke: #c297ff; } .purple-line { stroke: #8250df; } .purple-mark { fill: #8250df; }
+
+    /* High contrast: darker ink, edges and lines; fills unchanged. */
+    @media (prefers-contrast: more) {
+      .band, .lab, .labr, .name, .corename, .head, .headl, .headr, .sub, .note, .cell,
+      .key, .keyr, .tag, .tagl, .chip, .btn, .btnl, .targets { fill: #000000; }
+      .box, .core, .frame, .plat, .wire, .fail, .ring, .lead,
+      .teal-box, .green-box, .amber-box, .orange-box, .red-box, .pink-box, .purple-box,
+      .teal-soft, .green-soft, .amber-soft, .orange-soft, .red-soft, .pink-soft, .purple-soft { stroke: #24292f; }
+      .live  { stroke: #023b95; }
+      .rule  { stroke: #59636e; }
+      .gut, .dot, .arrow { fill: #24292f; }
+      .dotl, .arrowl { fill: #023b95; }
+    }
+  </style>
+  <rect class="bg" width="100%" height="100%"/>
+  <defs>
+    <marker id="a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path class="arrow" d="M0 1 L9 5 L0 9 z"/></marker>
+    <marker id="al" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path class="arrowl" d="M0 1 L9 5 L0 9 z"/></marker>
+    <marker id="as" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="arrow" d="M0 1 L9 5 L0 9 z"/></marker>
+  </defs>
+  <rect class="box" x="40" y="90" width="150" height="72" rx="6"/>
+  <text class="name" x="115" y="122.5">STATE WORKER</text>
+  <text class="sub" x="115" y="140.5">every version</text>
+  <rect class="box" x="258" y="90" width="130" height="72" rx="6"/>
+  <text class="name" x="323" y="122.5">ROUTER</text>
+  <text class="sub" x="323" y="140.5">a client pair</text>
+  <rect class="core" x="470" y="90" width="160" height="72" rx="6"/>
+  <text class="corename" x="550" y="114.5">CDC_PUMP</text>
+  <text class="sub" x="550" y="132.5">one feed</text>
+  <text class="sub" x="550" y="147.5">at most 16 open</text>
+  <rect class="box" x="730" y="90" width="150" height="72" rx="6"/>
+  <text class="name" x="805" y="114.5">SINK</text>
+  <text class="sub" x="805" y="132.5">answers each, in</text>
+  <text class="sub" x="805" y="147.5">order, once durable</text>
+  <path class="wire" d="M190 126 L258 126" marker-end="url(#a)" marker-start="url(#as)"/>
+  <path class="wire" d="M388 112 L470 112" marker-end="url(#a)"/>
+  <text class="tag" x="429" y="104">windows</text>
+  <path class="wire" d="M630 112 L730 112" marker-end="url(#a)"/>
+  <text class="tag" x="680" y="104">PUBLISH</text>
+  <path class="live" d="M730 142 L630 142" marker-end="url(#al)"/>
+  <text class="tag" x="680" y="158">200 · 5xx</text>
+  <path class="live" d="M550 90 L550 56 L323 56 L323 90" marker-end="url(#al)"/>
+  <text class="tag" x="436" y="48">checkpoint: the accepted prefix</text>
+  <rect class="box" x="440" y="226" width="220" height="60" rx="6"/>
+  <text class="name" x="550" y="252.5">COMPACTION</text>
+  <text class="sub" x="550" y="270.5">keeps what a feed still needs</text>
+  <path class="wire" d="M550 162 L550 226" marker-end="url(#a)"/>
+  <text class="key" x="558" y="200">retention claim</text>
+  <rect class="plat" x="730" y="226" width="150" height="60" rx="6"/>
+  <text class="name" x="805" y="252">BROKER</text>
+  <text class="sub" x="805" y="270">MQTT · Kafka · AMQP</text>
+  <path class="wire" d="M805 162 L805 226" marker-end="url(#a)"/>
+  <text class="note" x="215" y="250">A sink outage stalls the feed and loses nothing.</text>
+  <text class="note" x="215" y="270">Delivery is at least once.</text>
+</svg>

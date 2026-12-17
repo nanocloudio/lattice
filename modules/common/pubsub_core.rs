@@ -1,10 +1,10 @@
 //! pubsub_core — the subscription table for Lattice's pub/sub worker.
 //!
 //! Redis pub/sub has no cursor: a message published while a subscriber
-//! is disconnected is gone, and the subscriber cannot detect the gap. Keeping the subscription state in a
-//! *worker* — not in the anchor's per-connection slot — is what lets a
-//! subscriber's session survive a worker move, so a maintenance window
-//! is not silent data loss.
+//! is disconnected is gone, and the subscriber cannot detect the gap.
+//! Keeping the subscription state in a *worker* — not in the anchor's
+//! per-connection slot — is what lets a subscriber's session survive a
+//! worker move, so a maintenance window is not silent data loss.
 //!
 //! This core owns the exact-channel and glob-pattern matching and the
 //! per-session subscription list. It is the application record a pub/sub
@@ -12,10 +12,28 @@
 //! lifecycle around it. Dual-target: host-tested here, compiled into the
 //! `pubsub_worker` module.
 
+#[path = "glob.rs"]
+mod glob;
+pub use glob::glob_match;
+
 /// Subscriptions per session (exact + pattern combined).
 pub const MAX_SUBS_PER_SESSION: usize = 16;
-/// Bytes per channel or pattern name.
+/// Bytes per channel or pattern name a session subscribes to.
 pub const SUB_NAME_MAX: usize = 64;
+/// The largest envelope payload between the anchor and a worker, either
+/// way.
+pub const FRAME_MAX: usize = 4096;
+/// What a delivery adds to the channel and message it carries: the session
+/// header (20), kind and count (5), three lengths (6) and the pattern that
+/// matched.
+pub const DELIVERY_OVERHEAD: usize = 20 + 5 + 6 + SUB_NAME_MAX;
+/// Channel and message bytes one PUBLISH carries together: what its
+/// delivery, the larger of its two envelopes, has room for. The anchor
+/// refuses a longer one, so neither side ever cuts one short.
+pub const PUBLISH_MAX: usize = FRAME_MAX - DELIVERY_OVERHEAD;
+/// The count an acknowledgement carries when the worker did not add the
+/// subscription (the session holds [`MAX_SUBS_PER_SESSION`]).
+pub const SUB_REFUSED: u32 = u32::MAX;
 
 /// One subscription: an exact channel or a glob pattern.
 #[repr(C)]
@@ -190,98 +208,4 @@ impl SubTable {
         }
         Some(t)
     }
-}
-
-/// Redis-style glob match: `*` (any run), `?` (one byte), `[…]` class
-/// (with `^` negation and `a-z` ranges), `\` escape. Byte-oriented,
-/// zero-alloc, matching redis `stringmatchlen`.
-pub fn glob_match(pattern: &[u8], s: &[u8]) -> bool {
-    glob_at(pattern, 0, s, 0)
-}
-
-fn glob_at(p: &[u8], mut pi: usize, s: &[u8], mut si: usize) -> bool {
-    while pi < p.len() {
-        match p[pi] {
-            b'*' => {
-                // Collapse consecutive stars.
-                while pi + 1 < p.len() && p[pi + 1] == b'*' {
-                    pi += 1;
-                }
-                if pi + 1 == p.len() {
-                    return true; // trailing star matches the rest
-                }
-                let mut k = si;
-                while k <= s.len() {
-                    if glob_at(p, pi + 1, s, k) {
-                        return true;
-                    }
-                    k += 1;
-                }
-                return false;
-            }
-            b'?' => {
-                if si >= s.len() {
-                    return false;
-                }
-                si += 1;
-                pi += 1;
-            }
-            b'[' => {
-                if si >= s.len() {
-                    return false;
-                }
-                pi += 1;
-                let mut negate = false;
-                if pi < p.len() && p[pi] == b'^' {
-                    negate = true;
-                    pi += 1;
-                }
-                let mut matched = false;
-                while pi < p.len() && p[pi] != b']' {
-                    if p[pi] == b'\\' && pi + 1 < p.len() {
-                        pi += 1;
-                        if p[pi] == s[si] {
-                            matched = true;
-                        }
-                        pi += 1;
-                    } else if pi + 2 < p.len() && p[pi + 1] == b'-' && p[pi + 2] != b']' {
-                        let (lo, hi) = (p[pi], p[pi + 2]);
-                        let (lo, hi) = if lo <= hi { (lo, hi) } else { (hi, lo) };
-                        if s[si] >= lo && s[si] <= hi {
-                            matched = true;
-                        }
-                        pi += 3;
-                    } else {
-                        if p[pi] == s[si] {
-                            matched = true;
-                        }
-                        pi += 1;
-                    }
-                }
-                if pi < p.len() {
-                    pi += 1; // consume ']'
-                }
-                if matched == negate {
-                    return false;
-                }
-                si += 1;
-            }
-            b'\\' if pi + 1 < p.len() => {
-                pi += 1;
-                if si >= s.len() || p[pi] != s[si] {
-                    return false;
-                }
-                si += 1;
-                pi += 1;
-            }
-            c => {
-                if si >= s.len() || c != s[si] {
-                    return false;
-                }
-                si += 1;
-                pi += 1;
-            }
-        }
-    }
-    si == s.len()
 }

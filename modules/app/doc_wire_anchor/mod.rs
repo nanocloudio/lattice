@@ -10,9 +10,11 @@
 //! The anchor frames and forwards; it validates nothing a request says
 //! (the executor refuses a malformed one) beyond the frame. Requests are
 //! forwarded as they arrive — the executor queues and answers busy — and
-//! the request's `conn` byte is the anchor's (the session's slot), which
-//! routes the answer back; a client correlates by `corr`. An answer for a
-//! session that has closed is dropped.
+//! the request's `conn` is the anchor's: the number of the session, which
+//! routes the answer back; a client correlates by `corr`. No two sessions
+//! share a number, so an answer for one that has closed is dropped rather
+//! than sent to the next client. A session that followed a watch is
+//! reported ended, or the executor would follow it for ever.
 //!
 //! With `message = 1` the frames carry the JSON document wire
 //! (`MSG_JSON_DOC_REQUEST` / `MSG_JSON_DOC_RESPONSE`, `doc_json.rs`) to
@@ -46,16 +48,23 @@ pub mod doc_exec;
 #[path = "../../common/telemetry.rs"]
 pub mod telemetry;
 
+#[path = "../../common/conn_close.rs"]
+pub mod conn_close;
+use conn_close::{peer_finished, send_close, OwedClose};
 #[path = "../../common/envelope.rs"]
 pub mod envelope;
 use envelope::{read_envelope, Inbox, ENVELOPE_HDR};
 
 use abi::contracts::net::net_proto::{
-    conn_id, CMD_BIND as NET_CMD_BIND, CMD_CLOSE as NET_CMD_CLOSE, CMD_SEND as NET_CMD_SEND,
-    CONN_ID_LEN, MSG_ACCEPTED as NET_MSG_ACCEPTED, MSG_BOUND as NET_MSG_BOUND,
-    MSG_CLOSED as NET_MSG_CLOSED, MSG_DATA as NET_MSG_DATA, MSG_ERROR as NET_MSG_ERROR,
+    conn_id, CMD_BIND as NET_CMD_BIND, CMD_SEND as NET_CMD_SEND, CONN_ID_LEN,
+    MSG_ACCEPTED as NET_MSG_ACCEPTED, MSG_BOUND as NET_MSG_BOUND, MSG_CLOSED as NET_MSG_CLOSED,
+    MSG_DATA as NET_MSG_DATA, MSG_ERROR as NET_MSG_ERROR,
 };
-use doc_exec::{DOC_REQUEST_HEAD, DOC_REQUEST_MAX, DOC_RESPONSE_HEAD, DOC_RESPONSE_MAX};
+use doc_exec::{
+    conn_at, encode_session_end, DOC_REQUEST_HEAD, DOC_REQUEST_MAX, DOC_RESPONSE_HEAD,
+    DOC_RESPONSE_MAX, OP_SESSION_END, REQUEST_CONN_AT, REQUEST_FLAGS_AT, REQUEST_OP_AT,
+    RESPONSE_CONN_AT,
+};
 use wire::{MSG_DOC_REQUEST, MSG_DOC_RESPONSE, MSG_JSON_DOC_REQUEST, MSG_JSON_DOC_RESPONSE};
 
 /// Sessions.
@@ -84,10 +93,30 @@ const PHASE_LISTENING: u8 = 2;
 #[repr(C)]
 struct Slot {
     conn_id: u16,
+    /// The session's number on the document wire.
+    session: u32,
+    /// A session of this slot that ended following a watch or part-way
+    /// through a large request, still to be reported (0: none). The slot takes no client until it has been.
+    ended: u32,
     closing: bool,
+    /// The peer has finished sending. What it asked for is answered, then
+    /// the connection is closed.
+    peer_done: bool,
+    /// Requests forwarded and not answered. Nothing says when a followed
+    /// watch has been answered, so one counts for nothing: its session is
+    /// closed when its peer finishes.
+    owing: u32,
+    follows: bool,
     /// Streaming a large request: its bytes still to come (the frame's
     /// length prefix already consumed).
     up_left: usize,
+    /// Its length, its stream (`wire::MSG_PART`) and its `corr`.
+    up_total: usize,
+    up_stream: u32,
+    up_corr: u64,
+    /// What is still to come of a large request that was answered before
+    /// it had all arrived (refused, or given up): dropped as it comes.
+    skip: usize,
     recv_len: usize,
     recv: [u8; RECV_BUF],
     send_len: usize,
@@ -110,27 +139,27 @@ struct AnchorState {
     net_out: i32,
     exec_in: i32,
     exec_out: i32,
-    metrics_out: i32,
     /// Each input's envelope reading (`common/envelope.rs`).
     net_inbox: Inbox,
+    /// A connection's close the network channel had no room for; nothing
+    /// more is read from the network until it has gone.
+    owed: OwedClose,
     exec_inbox: Inbox,
     listen_port: u16,
     /// Frames carry the JSON document wire rather than the canonical one.
     json: bool,
     phase: u8,
     slots: [Slot; MAX_CONNS],
+    /// The last session number given.
+    session_seq: u32,
     env: [u8; wire::ENVELOPE_HDR + DOC_RESPONSE_MAX],
     net: [u8; NET_FRAME_HDR + CONN_ID_LEN + NET_CHUNK],
-    /// The session streaming a large request to the executor (one at a
-    /// time: parts on one channel must not interleave), and the stream.
-    up_slot: usize,
-    up_total: usize,
-    up_off: usize,
-    up_stream: u32,
+    /// The last stream number given to a large request.
+    up_seq: u32,
     /// The large answer streaming to a session, and one part the session
     /// had no room for (nothing more is read from the executor until it
     /// goes).
-    down_slot: usize,
+    down_session: u32,
     down_stream: u32,
     down_active: bool,
     down_hold: [u8; wire::FRAME_PAYLOAD_MAX],
@@ -198,9 +227,14 @@ fn flush(a: &mut AnchorState, i: usize) {
 /// Forward every whole request frame a session has received.
 fn drain(a: &mut AnchorState, i: usize) {
     loop {
-        let s = &a.slots[i];
-        if s.recv_len < 4 {
-            return;
+        let s = &mut a.slots[i];
+        if s.skip > 0 {
+            let n = s.skip.min(s.recv_len);
+            s.skip -= n;
+            shift(s, n);
+            if s.skip > 0 {
+                return;
+            }
         }
         if s.up_left > 0 {
             if !stream_up(a, i) {
@@ -208,17 +242,18 @@ fn drain(a: &mut AnchorState, i: usize) {
             }
             continue;
         }
+        if s.recv_len < 4 {
+            return;
+        }
         let len = u32::from_le_bytes([s.recv[0], s.recv[1], s.recv[2], s.recv[3]]) as usize;
         if len > DOC_REQUEST_MAX && (DOC_REQUEST_HEAD..=WIRE_FRAME_MAX).contains(&len) {
-            // A large request: streamed, once no other session streams.
-            if a.up_slot != usize::MAX && a.up_slot != i {
-                return;
-            }
-            a.up_slot = i;
-            a.up_total = len;
-            a.up_off = 0;
-            a.up_stream = a.up_stream.wrapping_add(1);
+            // A large request: streamed as it arrives. Several sessions may
+            // at once; the receiver refuses what it has no room for.
+            a.up_seq = a.up_seq.wrapping_add(1);
+            let stream = a.up_seq;
             let s = &mut a.slots[i];
+            s.up_stream = stream;
+            s.up_total = len;
             s.up_left = len;
             shift(s, 4);
             continue;
@@ -234,8 +269,15 @@ fn drain(a: &mut AnchorState, i: usize) {
         }
         let at = wire::ENVELOPE_HDR;
         a.env[at..at + len].copy_from_slice(&a.slots[i].recv[4..4 + len]);
-        // The conn byte is the anchor's: it routes the answer back.
-        a.env[at + 13] = i as u8;
+        if a.env[at + REQUEST_OP_AT] == OP_SESSION_END {
+            // The anchor's to say, not a client's.
+            a.slots[i].closing = true;
+            a.m_refused = a.m_refused.wrapping_add(1);
+            return;
+        }
+        // `conn` is the anchor's: it routes the answer back.
+        let session = a.slots[i].session.to_le_bytes();
+        a.env[at + REQUEST_CONN_AT..at + REQUEST_OP_AT].copy_from_slice(&session);
         a.env[0] = request_type(a);
         a.env[1] = (len & 0xFF) as u8;
         a.env[2] = (len >> 8) as u8;
@@ -250,7 +292,7 @@ fn drain(a: &mut AnchorState, i: usize) {
             // later step.
             return;
         }
-        a.m_requests = a.m_requests.wrapping_add(1);
+        forwarded(a, i, a.env[at + REQUEST_FLAGS_AT]);
         let s = &mut a.slots[i];
         let rest = s.recv_len - 4 - len;
         let mut k = 0;
@@ -301,18 +343,23 @@ fn stream_up(a: &mut AnchorState, i: usize) -> bool {
     let payload = wire::PART_HEAD + n;
     let at = wire::ENVELOPE_HDR;
     let rt = request_type(a);
+    let (total, stream) = (a.slots[i].up_total, a.slots[i].up_stream);
+    let off = total - a.slots[i].up_left;
     let e = &mut a.env;
     e[0] = wire::MSG_PART;
     e[1..3].copy_from_slice(&(payload as u16).to_le_bytes());
-    e[at..at + 4].copy_from_slice(&a.up_stream.to_le_bytes());
-    e[at + 4..at + 8].copy_from_slice(&(a.up_off as u32).to_le_bytes());
-    e[at + 8..at + 12].copy_from_slice(&(a.up_total as u32).to_le_bytes());
+    e[at..at + 4].copy_from_slice(&stream.to_le_bytes());
+    e[at + 4..at + 8].copy_from_slice(&(off as u32).to_le_bytes());
+    e[at + 8..at + 12].copy_from_slice(&(total as u32).to_le_bytes());
     e[at + 12] = rt;
     let b = at + wire::PART_HEAD;
     e[b..b + n].copy_from_slice(&a.slots[i].recv[..n]);
-    // The conn byte is the anchor's: it routes the answer back.
-    if a.up_off <= 13 && a.up_off + n > 13 {
-        e[b + 13 - a.up_off] = i as u8;
+    // `conn` is the anchor's: it routes the answer back. The first part is
+    // a whole one, so it holds the head.
+    if off == 0 {
+        let s = &mut a.slots[i];
+        e[b + REQUEST_CONN_AT..b + REQUEST_OP_AT].copy_from_slice(&s.session.to_le_bytes());
+        s.up_corr = s.recv[..8].try_into().map_or(0, u64::from_le_bytes);
     }
     let total = at + payload;
     let sent = unsafe {
@@ -323,13 +370,12 @@ fn stream_up(a: &mut AnchorState, i: usize) -> bool {
     if !sent {
         return false;
     }
-    a.up_off += n;
     let s = &mut a.slots[i];
     s.up_left -= n;
     shift(s, n);
     if s.up_left == 0 {
-        a.up_slot = usize::MAX;
-        a.m_requests = a.m_requests.wrapping_add(1);
+        // A request that follows is never this large (`FOLLOW_REQ_MAX`).
+        forwarded(a, i, 0);
     }
     true
 }
@@ -348,20 +394,20 @@ fn on_answer_part(a: &mut AnchorState, p: &[u8]) -> bool {
         return true;
     };
     if off == 0 {
-        let Some(&conn) = bytes.get(8) else {
+        let Some(session) = conn_at(bytes, RESPONSE_CONN_AT) else {
             return true;
         };
-        a.down_slot = conn as usize;
+        a.down_session = session;
         a.down_stream = stream;
         a.down_active = true;
     } else if !a.down_active || stream != a.down_stream {
         return true;
     }
-    let i = a.down_slot;
-    if i >= MAX_CONNS || a.slots[i].conn_id == SLOT_FREE {
+    // Found for every part: the session can end between two of them.
+    let Some(i) = session_slot(a, a.down_session) else {
         a.down_active = off + bytes.len() < total;
         return true;
-    }
+    };
     let prefix = if off == 0 { 4 } else { 0 };
     let s = &mut a.slots[i];
     if s.send_len + prefix + bytes.len() > SEND_BUF {
@@ -375,20 +421,34 @@ fn on_answer_part(a: &mut AnchorState, p: &[u8]) -> bool {
     s.send_len += prefix + bytes.len();
     if off + bytes.len() >= total {
         a.down_active = false;
-        a.m_answers = a.m_answers.wrapping_add(1);
+        answer_queued(a, i);
     }
     flush(a, i);
     true
 }
 
-/// An answer from the executor: to the session its conn byte names.
+/// The slot of the open session numbered `session`.
+fn session_slot(a: &AnchorState, session: u32) -> Option<usize> {
+    a.slots
+        .iter()
+        .position(|s| s.conn_id != SLOT_FREE && s.session == session)
+}
+
+/// An answer from the executor: to the session its `conn` names.
 fn on_answer(a: &mut AnchorState, payload: &[u8]) {
     if payload.len() < DOC_RESPONSE_HEAD {
         return;
     }
-    let i = payload[8] as usize;
-    if i >= MAX_CONNS || a.slots[i].conn_id == SLOT_FREE {
+    let Some(i) = conn_at(payload, RESPONSE_CONN_AT).and_then(|n| session_slot(a, n)) else {
         return;
+    };
+    let s = &mut a.slots[i];
+    if s.up_left > 0 && payload[..8] == s.up_corr.to_le_bytes() {
+        // The large request still going up is answered already: nothing
+        // waits for the rest of it.
+        s.skip = s.up_left;
+        s.up_left = 0;
+        forwarded(a, i, 0);
     }
     let s = &mut a.slots[i];
     if s.send_len + 4 + payload.len() > SEND_BUF {
@@ -401,8 +461,76 @@ fn on_answer(a: &mut AnchorState, payload: &[u8]) {
     s.send[at..at + 4].copy_from_slice(&(payload.len() as u32).to_le_bytes());
     s.send[at + 4..at + 4 + payload.len()].copy_from_slice(payload);
     s.send_len += 4 + payload.len();
-    a.m_answers = a.m_answers.wrapping_add(1);
+    answer_queued(a, i);
     flush(a, i);
+}
+
+/// Give connection `id` back to the transport.
+unsafe fn release(a: &mut AnchorState, id: u16) {
+    if let Some(sys) = a.syscalls.as_ref() {
+        a.owed.close(sys, a.net_out, id);
+    }
+}
+
+fn free_slot(a: &mut AnchorState, i: usize) {
+    let s = &mut a.slots[i];
+    s.conn_id = SLOT_FREE;
+    if s.follows || s.up_left > 0 {
+        s.ended = s.session;
+    }
+}
+
+/// Report the sessions that ended following a watch or uploading; what the executor's
+/// channel refuses waits for the next step.
+unsafe fn report_ended(a: &mut AnchorState) {
+    let Some(sys) = a.syscalls.as_ref() else {
+        return;
+    };
+    let msg = request_type(a);
+    for i in 0..MAX_CONNS {
+        if a.slots[i].ended == 0 {
+            continue;
+        }
+        let end = encode_session_end(a.slots[i].ended);
+        let total = wire::ENVELOPE_HDR + end.len();
+        wire::write_envelope_hdr(&mut a.env, msg, end.len());
+        a.env[wire::ENVELOPE_HDR..total].copy_from_slice(&end);
+        if (sys.channel_write)(a.exec_out, a.env.as_mut_ptr(), total) != total as i32 {
+            return;
+        }
+        a.slots[i].ended = 0;
+    }
+}
+
+/// Whether a session whose peer has finished sending has had its answers.
+/// What is left of its input is then not a whole frame, or the rest of one
+/// that will not come.
+fn answered(a: &AnchorState, i: usize) -> bool {
+    let s = &a.slots[i];
+    let waiting = if s.up_left > 0 {
+        s.recv_len >= s.up_left.min(wire::PART_BYTES_MAX)
+    } else {
+        s.recv_len >= 4 && {
+            let len = u32::from_le_bytes([s.recv[0], s.recv[1], s.recv[2], s.recv[3]]) as usize;
+            s.recv_len >= 4 + len
+        }
+    };
+    (s.owing == 0 || s.follows) && !waiting && s.send_len == 0
+}
+
+/// A request of session `i` went to the executor; `flags` are its own.
+fn forwarded(a: &mut AnchorState, i: usize, flags: u8) {
+    a.m_requests = a.m_requests.wrapping_add(1);
+    let s = &mut a.slots[i];
+    s.owing = s.owing.saturating_add(1);
+    s.follows |= flags & doc_exec::FLAG_FOLLOW != 0;
+}
+
+/// An answer to session `i` is queued whole.
+fn answer_queued(a: &mut AnchorState, i: usize) {
+    a.m_answers = a.m_answers.wrapping_add(1);
+    let s = &mut a.slots[i];
+    s.owing = s.owing.saturating_sub(1);
 }
 
 unsafe fn on_net(a: &mut AnchorState, msg: u8, p: &[u8]) {
@@ -422,23 +550,28 @@ unsafe fn on_net(a: &mut AnchorState, msg: u8, p: &[u8]) {
                 return;
             }
             let id = conn_id(p);
-            match a.slots.iter().position(|s| s.conn_id == SLOT_FREE) {
+            // A slot just left is free once its end is reported.
+            report_ended(a);
+            let free = |s: &Slot| s.conn_id == SLOT_FREE && s.ended == 0;
+            match a.slots.iter().position(free) {
                 Some(i) => {
+                    // 0 is a requester with no connections.
+                    a.session_seq = a.session_seq.wrapping_add(1).max(1);
                     let s = &mut a.slots[i];
                     s.conn_id = id;
+                    s.session = a.session_seq;
                     s.closing = false;
+                    s.peer_done = false;
+                    s.owing = 0;
+                    s.follows = false;
                     s.recv_len = 0;
                     s.send_len = 0;
                     s.up_left = 0;
+                    s.skip = 0;
                     a.m_sessions = a.m_sessions.wrapping_add(1);
                 }
                 None => {
-                    let _ = net_send(
-                        a,
-                        NET_CMD_CLOSE,
-                        id,
-                        &[abi::contracts::net::net_proto::CLOSE_ORDERLY],
-                    );
+                    release(a, id);
                 }
             }
         }
@@ -452,6 +585,9 @@ unsafe fn on_net(a: &mut AnchorState, msg: u8, p: &[u8]) {
                 return;
             };
             let s = &mut a.slots[i];
+            if s.closing {
+                return;
+            }
             if s.recv_len + data.len() > RECV_BUF {
                 s.closing = true;
                 return;
@@ -464,10 +600,12 @@ unsafe fn on_net(a: &mut AnchorState, msg: u8, p: &[u8]) {
             if p.len() >= CONN_ID_LEN {
                 let id = conn_id(p);
                 if let Some(i) = a.slots.iter().position(|s| s.conn_id == id) {
-                    a.slots[i].conn_id = SLOT_FREE;
-                    if a.up_slot == i {
-                        a.up_slot = usize::MAX;
+                    if msg == NET_MSG_CLOSED && peer_finished(p) {
+                        a.slots[i].peer_done = true;
+                        return;
                     }
+                    free_slot(a, i);
+                    release(a, id);
                 }
             }
         }
@@ -499,30 +637,36 @@ pub extern "C" fn module_new(
     let a = unsafe { &mut *state.cast::<AnchorState>() };
     a.syscalls = sys_ptr;
     a.net_inbox = Inbox::new();
+    a.owed = OwedClose::new();
     a.exec_inbox = Inbox::new();
     a.listen_port = DEFAULT_LISTEN_PORT;
     a.phase = PHASE_INIT;
     for s in a.slots.iter_mut() {
         s.conn_id = SLOT_FREE;
+        s.session = 0;
+        s.ended = 0;
         s.closing = false;
+        s.peer_done = false;
+        s.owing = 0;
+        s.follows = false;
         s.recv_len = 0;
         s.send_len = 0;
         s.up_left = 0;
+        s.skip = 0;
     }
-    a.up_slot = usize::MAX;
+    a.session_seq = 0;
     a.down_active = false;
     a.down_hold_len = 0;
     if !params.is_null() && params_len >= 4 {
         unsafe { parse_tlv(a, params, params_len) };
     }
-    // inputs: net_in[0], exec_in[1]; outputs: net_out[0], exec_out[1], metrics[2]
+    // inputs: net_in[0], exec_in[1]; outputs: net_out[0], exec_out[1]
     a.net_in = in_chan;
     a.net_out = out_chan;
     unsafe {
         let sys = &*sys_ptr;
         a.exec_in = dev_channel_port(sys, 0, 1);
         a.exec_out = dev_channel_port(sys, 1, 1);
-        a.metrics_out = dev_channel_port(sys, 1, 2);
     }
     if a.exec_in < 0 || a.exec_out < 0 {
         return -1;
@@ -550,7 +694,8 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
             // A session that cannot take one more net frame holds the
             // transport: the bytes wait in the socket, and TCP windows the
             // peer down, rather than arriving where there is no room.
-            if !net_room(a) {
+            // A close the channel has not taken holds it too.
+            if !net_room(a) || !a.owed.settled(sys, a.net_out) {
                 break;
             }
             let mut buf = [0u8; ENVELOPE_HDR + RECV_BUF];
@@ -591,31 +736,24 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
         if a.slots[i].conn_id == SLOT_FREE {
             continue;
         }
-        if a.slots[i].closing {
-            let conn = a.slots[i].conn_id;
-            let _ = unsafe {
-                net_send(
-                    a,
-                    NET_CMD_CLOSE,
-                    conn,
-                    &[abi::contracts::net::net_proto::CLOSE_ORDERLY],
-                )
-            };
-            a.slots[i].conn_id = SLOT_FREE;
-            if a.up_slot == i {
-                a.up_slot = usize::MAX;
-            }
-            continue;
+        if !a.slots[i].closing {
+            flush(a, i);
+            drain(a, i);
         }
-        flush(a, i);
-        drain(a, i);
+        let s = &a.slots[i];
+        if s.closing || (s.peer_done && answered(a, i)) {
+            // The slot remembers the close until it is sent.
+            if unsafe { send_close(&*sys_ptr, a.net_out, s.conn_id) } {
+                free_slot(a, i);
+            }
+        }
     }
+    unsafe { report_ended(a) };
     a.step_ctr = a.step_ctr.wrapping_add(1);
     if a.step_ctr.is_multiple_of(5000) {
         unsafe {
             telemetry::emit_counters(
                 &*sys_ptr,
-                a.metrics_out,
                 &[a.m_sessions, a.m_requests, a.m_answers, a.m_refused],
             );
         }

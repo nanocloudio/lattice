@@ -40,10 +40,5 @@ direction = "output"
 content_type = "OctetStream"
 buffer_size = 16384
 
-[[ports]]
-name = "metrics"
-direction = "output"
-content_type = "OctetStream"
-
 [observability]
 metrics = ["requests", "answers", "refused", "timeouts"]
