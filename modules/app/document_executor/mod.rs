@@ -107,7 +107,7 @@ use doc_txn::{add_entry, index_entry_key, kv_key, txn_indexes, StageError, Txn};
 
 #[path = "../../common/doc_upload.rs"]
 pub mod doc_upload;
-use doc_upload::{Taken, Upload};
+use doc_upload::{Taken, Uploads};
 
 #[path = "../../common/telemetry.rs"]
 pub mod telemetry;
@@ -185,12 +185,19 @@ const ENV_BUF: usize = wire::ENVELOPE_HDR + 18 + MAX_RECORD + 4096;
 const RESP_BUF: usize = wire::ENVELOPE_HDR + RESPONSE_MAX;
 /// The request in flight.
 const REQ_BUF: usize = REQUEST_MAX;
+/// Each request arriving in parts. One that fits a frame never does, so the
+/// default build has room for none: each is refused as too large.
+#[cfg(not(feature = "big"))]
+const UPLOAD_BUF: usize = 0;
+#[cfg(feature = "big")]
+const UPLOAD_BUF: usize = REQ_BUF;
 
 /// The big build's buffers: every `DocBuf` in the state, taken as one
 /// allocation. (Sums the fields' sizes; a field added without its share
 /// here fails `module_new`, never corrupts.)
 #[cfg(feature = "big")]
-const BUFFER_BYTES: usize = 2 * REQ_BUF
+const BUFFER_BYTES: usize = REQ_BUF
+    + Uploads::<UPLOAD_BUF>::BYTES
     + 9 * DOC_BUF
     + 3 * MAX_RECORD
     + CODEC_SCRATCH
@@ -478,12 +485,11 @@ struct ExecState {
     hold_patch: DocBuf<DOC_BUF>,
 
     // ── Messages past one frame (`wire::MSG_PART`) ──
-    /// A request arriving in parts — one at a time, from either dialect —
-    /// and a whole one waiting to become the job (0: none).
-    inbox: DocBuf<REQ_BUF>,
-    upload: Upload,
-    inbox_src: u8,
-    inbox_ready: usize,
+    /// The requests arriving in parts, from either dialect, and the whole
+    /// ones waiting to become the job.
+    uploads: Uploads<UPLOAD_BUF>,
+    /// The last job was one of them, so a queued request goes next.
+    ran_upload: bool,
     /// The answer to a request that never became the job, until its channel
     /// takes it: requests are not read meanwhile, so one is enough.
     refusal: [u8; wire::ENVELOPE_HDR + DOC_RESPONSE_HEAD],
@@ -780,17 +786,11 @@ fn flush_answer(exec: &mut ExecState) {
     }
 }
 
-/// One `MSG_PART` from dialect `src`: into the inbox, which holds one
-/// request at a time (`doc_upload.rs`).
+/// One `MSG_PART` from dialect `src` (`doc_upload.rs`). A request it makes
+/// whole waits for [`start_queued`].
 fn on_part(exec: &mut ExecState, src: u8, payload: &[u8], now: u64) {
-    let free = exec.inbox_ready == 0;
-    let ExecState { upload, inbox, .. } = &mut *exec;
-    match upload.take(src, MSG_DOC_REQUEST, payload, inbox, free, now) {
-        Taken::More => {}
-        Taken::Whole(n) => {
-            exec.inbox_ready = n;
-            exec.inbox_src = src;
-        }
+    match exec.uploads.take(src, MSG_DOC_REQUEST, payload, now) {
+        Taken::More | Taken::Whole(_) => {}
         Taken::Refused(outcome, head) => {
             if outcome == OUT_BUSY {
                 exec.m_queue_rejects = exec.m_queue_rejects.wrapping_add(1);
@@ -956,7 +956,7 @@ fn follow_cancel(exec: &mut ExecState, src: u8, corr: u64, conn: u32) {
 /// any more, nor will be from a watch of its own still queued or in
 /// flight. What else it asked for runs; its answers find no one.
 fn on_session_end(exec: &mut ExecState, src: u8, conn: u32) {
-    exec.upload.end(src, conn);
+    exec.uploads.end(src, conn);
     for f in exec.follows.iter_mut() {
         f.live &= f.src != src || f.conn != conn;
     }
@@ -1055,7 +1055,8 @@ unsafe fn follow_step(exec: &mut ExecState, sys: &SyscallTable) {
             f.dirty |= f.live;
         }
     }
-    if exec.busy() || exec.out_active || exec.queue_len > 0 || exec.inbox_ready != 0 {
+    let waiting = exec.queue_len > 0 || exec.uploads.next().is_some();
+    if exec.busy() || exec.out_active || waiting {
         return;
     }
     for k in 0..MAX_FOLLOWS {
@@ -1102,13 +1103,16 @@ fn start_queued(exec: &mut ExecState) {
     if exec.busy() || exec.out_active || exec.refusal_owed {
         return;
     }
-    if exec.inbox_ready != 0 {
-        let n = exec.inbox_ready;
-        exec.inbox_ready = 0;
-        // The inbox is written only by parts, which this call does not read.
-        let req = view(&exec.inbox, n);
-        let src = exec.inbox_src;
+    // Uploads and queued requests take turns while both wait.
+    let upload = exec.uploads.next();
+    let upload = upload.filter(|_| exec.queue_len == 0 || !exec.ran_upload);
+    exec.ran_upload = upload.is_some();
+    if let Some((slot, src)) = upload {
+        // Its buffer is written only by parts, which this call does not read.
+        let req = exec.uploads.request(slot);
+        let req = view(req, req.len());
         begin_job(exec, src, req);
+        exec.uploads.release(slot);
         return;
     }
     if exec.queue_len == 0 {
@@ -1563,7 +1567,7 @@ fn on_request(exec: &mut ExecState, src: u8, payload: &[u8]) {
         on_session_end(exec, src, conn);
         return;
     }
-    if exec.busy() || exec.out_active || exec.inbox_ready != 0 {
+    if exec.busy() || exec.out_active || exec.uploads.next().is_some() {
         if exec.queue_len >= QUEUE_DEPTH || payload.len() > DOC_REQUEST_MAX {
             exec.m_queue_rejects = exec.m_queue_rejects.wrapping_add(1);
             reject_now(exec, src, payload, OUT_BUSY);
@@ -5575,7 +5579,7 @@ pub extern "C" fn module_new(
             e.hold_doc.carve(a),
             e.hold_commit.carve(a),
             e.hold_patch.carve(a),
-            e.inbox.carve(a),
+            e.uploads.carve(a),
             e.page.carve(a),
         ];
         if all.iter().any(|ok| !ok) {
@@ -5640,7 +5644,7 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
             start_queued(exec);
         }
         if !exec.refusal_owed {
-            if let Some((src, head)) = exec.upload.stalled(dev_millis(sys)) {
+            if let Some((src, head)) = exec.uploads.stalled(dev_millis(sys)) {
                 exec.m_timeouts = exec.m_timeouts.wrapping_add(1);
                 reject_now(exec, src, &head, OUT_TIMEOUT);
             }

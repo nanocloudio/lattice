@@ -194,7 +194,6 @@ modules:
       peer_count: 3
       heartbeat_interval_ms: 150
       election_timeout_ms: 4000
-      proposal_batch_timeout_ms: 1
       # The untagged relay (the worker's own proposals, e.g. history
       # compaction). The fronts' tagged writes are forwarded from a
       # follower to the leader whatever this says.

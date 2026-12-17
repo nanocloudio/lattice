@@ -417,7 +417,9 @@ all carry tenant identity. The protocol anchors (Redis, Memcached,
 etcd, SQL) stamp tenant 0, so their traffic shares one tenant, and
 whole-store operations
 (`FLUSHALL`, memcached `flush_all`) affect the one shared keyspace
-across all anchors in the graph. `AUTH` authenticates a connection
+across all anchors in the graph. A router given a `tenant_rate` holds
+each tenant to it ([tuning.md](../guides/tuning.md#tenant-rates)).
+`AUTH` authenticates a connection
 (constant-time `requirepass` comparison on the Redis surface); it
 does not select a tenant. The data surface (`lattice_data_anchor`) carries each
 request's tenant, database and keyspace into the key layout and
@@ -457,10 +459,6 @@ observable behaviour.
   and PKI. The `control_plane` substrate module emits a synthetic
   proof on a fixed schedule, and the router's control-plane input
   ports are not consumed.
-- **Quota enforcement on live traffic** — the per-tenant token
-  bucket (`modules/common/quota_bucket.rs`) and its
-  throttle/disconnect envelopes exist, but no producer drives the
-  refill tick in a shipped graph.
 - **Per-request read consistency on the Redis wire** — a Redis-side
   linearizable read opt-in mapped to the fence path per request (etcd's
   `serializable` flag is honoured).
@@ -475,5 +473,8 @@ observable behaviour.
   span ranges; reads, UPDATE and DELETE inside a transaction are
   refused, and no other surface offers a cross-partition
   transaction. A client that drives the protocol itself over the
-  `lattice.data` surface also finishes it: the coordinator's sweep of
-  abandoned transaction records covers its own, not another tenant's.
+  `lattice.data` surface opens its record with every key the
+  transaction writes (one without is refused as unsupported). What it
+  leaves unfinished, the sweep of any `txn_coordinator` in the graph
+  settles by those keys, whichever tenant's it is; a graph without one
+  leaves that to the client.

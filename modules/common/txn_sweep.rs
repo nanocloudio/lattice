@@ -2,7 +2,8 @@
 //!
 //! A pure machine, as `txn_coordinator.rs` is: it says what to send next and
 //! is told the answer; `modules/app/txn_coordinator` moves the bytes. One pass
-//! walks the transaction records of every range. For each that names its keys:
+//! walks the transaction records of every range and every identity, and is for
+//! each, under the identity it is stored with ([`Sweeper::identity`]):
 //!
 //! ```text
 //!   Ask      an expired abort, to the record's home: is its time up, and
@@ -28,8 +29,8 @@
 use super::coord::txn::internal_key::KS_TXN_RECORD;
 use super::coord::{TransactionRecord, TxnStatus};
 use super::types::{
-    KV_OP_RANGE_SCAN, KV_OP_TXN_RECORD, KV_OP_TXN_RESOLVE, KV_RESULT_CAS_FAILED, KV_RESULT_INTEGER,
-    KV_RESULT_OK, KV_RESULT_RANGE,
+    KV_OP_TXN_RECORD, KV_OP_TXN_RECORDS, KV_OP_TXN_RESOLVE, KV_RESULT_CAS_FAILED,
+    KV_RESULT_INTEGER, KV_RESULT_OK, KV_RESULT_RANGE,
 };
 
 /// Records one page of the walk asks for. Deleting some shifts where the
@@ -65,6 +66,8 @@ pub struct Sweeper {
     left: u16,
     /// The record being finished, as the walk read it, and then its decision.
     record: TransactionRecord,
+    /// The tenant, database and keyspace it is stored under.
+    identity: [u32; 3],
     deleted: bool,
 }
 
@@ -78,6 +81,7 @@ impl Sweeper {
             page_at: 0,
             left: 0,
             record: TransactionRecord::EMPTY,
+            identity: [0; 3],
             deleted: false,
         }
     }
@@ -88,6 +92,7 @@ impl Sweeper {
         self.cursor = 0;
         self.left = 0;
         self.record = TransactionRecord::EMPTY;
+        self.identity = [0; 3];
         self.deleted = false;
     }
 
@@ -110,6 +115,12 @@ impl Sweeper {
         self.deleted
     }
 
+    /// The tenant, database and keyspace to send [`Self::request`] under. The
+    /// walk answers for every one of them, whatever it is sent under.
+    pub fn identity(&self) -> [u32; 3] {
+        self.identity
+    }
+
     /// The request to send now, its body written to `out`: its op and length.
     /// The same one until it is answered or given up. `None` at rest, or if
     /// `out` is too small for it.
@@ -123,7 +134,7 @@ impl Sweeper {
                 w.key(&(KS_TXN_RECORD + 1).to_be_bytes())?;
                 w.bytes(&self.cursor.to_le_bytes())?;
                 w.bytes(&PAGE_RECORDS.to_le_bytes())?;
-                KV_OP_RANGE_SCAN
+                KV_OP_TXN_RECORDS
             }
             At::Ask | At::Settle => {
                 let (id, home) = (r.transaction_id, r.home_range_id);
@@ -197,7 +208,7 @@ impl Sweeper {
     }
 
     /// `KV_RESULT_RANGE`: `[next_cursor:u64][count:u16]` and then
-    /// `[klen:u16][key][vlen:u32][value]` each.
+    /// `[klen:u16][key][vlen:u32][identity:12][record]` each.
     fn on_page(&mut self, result: u8, body: &[u8]) {
         let head = body
             .first_chunk::<8>()
@@ -226,9 +237,9 @@ impl Sweeper {
             let Some(record) = self.take() else {
                 break;
             };
-            // One that names no key is its coordinator's to finish, or kept
-            // with nothing left to do.
-            if let Some(r) = record.filter(|r| r.key_at(0).is_some()) {
+            // One that names no key is kept with nothing left to do.
+            if let Some((identity, r)) = record.filter(|(_, r)| r.key_at(0).is_some()) {
+                self.identity = identity;
                 self.record = r;
                 self.at = At::Ask;
                 return;
@@ -238,16 +249,21 @@ impl Sweeper {
         self.at = if self.cursor == 0 { At::Rest } else { At::Walk };
     }
 
-    /// The page's next entry: its record, if that is what it is. `None` at
-    /// the page's end.
-    fn take(&mut self) -> Option<Option<TransactionRecord>> {
+    /// The page's next entry: its identity and record, if that is what it is.
+    /// `None` at the page's end.
+    fn take(&mut self) -> Option<Option<([u32; 3], TransactionRecord)>> {
         let page = self.page.get(..self.page_len)?;
         let klen = u16::from_le_bytes(*page.get(self.page_at..)?.first_chunk()?);
         let vlen_at = self.page_at + 2 + usize::from(klen);
         let vlen = u32::from_le_bytes(*page.get(vlen_at..)?.first_chunk()?);
         let value = page.get(vlen_at + 4..)?.get(..vlen as usize)?;
         self.page_at = vlen_at + 4 + value.len();
-        Some(TransactionRecord::decode(value))
+        let Some((id, record)) = value.split_first_chunk::<12>() else {
+            return Some(None);
+        };
+        let [a, b, c, d, e, f, g, h, i, j, k, l] = *id;
+        let identity = [[a, b, c, d], [e, f, g, h], [i, j, k, l]].map(u32::from_be_bytes);
+        Some(TransactionRecord::decode(record).map(|r| (identity, r)))
     }
 }
 

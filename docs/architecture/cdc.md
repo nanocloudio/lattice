@@ -176,6 +176,15 @@ Once a window that reaches to now is whole, the client has every change
 through it, and not before. A window given an end in the past is whole at
 that end, and the frontier then covers changes the client has yet to ask for.
 
+A value too large for a page has one of its own and is sent as it is read
+from its chunks, whole, however large it is. If it cannot be read to its
+end, or stops arriving for ten seconds, the connection is closed, because
+the reply has begun: the client reads the same cursor again.
+
+A transaction that has been aborted can leave a staged write that holds the
+frontier back. Opening a window asks the store to settle any in its way, so
+a client that polls is not held up by one for longer than it takes to ask.
+
 ## Lifecycle and retention
 
 The feed reports its state on a gauge: created, backfill, streaming,

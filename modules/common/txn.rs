@@ -1155,6 +1155,10 @@ pub fn admit_record(
                 heartbeat_unix_ms: prev.heartbeat_unix_ms,
                 expiry_unix_ms: prev.expiry_unix_ms,
                 opened_at: prev.opened_at,
+                // The keys are the opening's to name: the sweep finishes the
+                // transaction by them.
+                keys_len: prev.keys_len,
+                keys: prev.keys,
                 ..*incoming
             })
         }

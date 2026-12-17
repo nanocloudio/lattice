@@ -1967,6 +1967,7 @@ fn dispatch<M: Materializer>(
         KV_OP_TXN_PREPARE => apply_txn_prepare(store, body, out_body, now_ms),
         KV_OP_TXN_RESOLVE => apply_txn_resolve(store, body, out_body, now_ms),
         KV_OP_TXN_RECORD => apply_txn_record(store, body, out_body, now_ms),
+        types::KV_OP_TXN_RECORDS => span_move::apply_txn_records(store, body, out_body, now_ms),
         KV_OP_IDEMPOTENT => apply_idempotent(store, body, out_body, now_ms),
         KV_OP_IDEMPOTENT_LOOKUP => apply_idempotent_lookup(store, body, out_body, now_ms),
         KV_OP_FLUSH => {
@@ -2033,6 +2034,7 @@ pub const fn implements(op: u8) -> bool {
             | KV_OP_TXN_PREPARE
             | KV_OP_TXN_RESOLVE
             | KV_OP_TXN_RECORD
+            | types::KV_OP_TXN_RECORDS
             | KV_OP_IDEMPOTENT
             | KV_OP_IDEMPOTENT_LOOKUP
             | KV_OP_FLUSH
@@ -4136,7 +4138,7 @@ fn parse_snapshot_versions_body(body: &[u8]) -> Option<(u64, RangeQuery<'_>)> {
 /// A malformed body is `None` rather than a defaulted span: guessing
 /// the bounds of a range scan would silently widen it, and a scan that
 /// returns more than it was asked for is worse than one that refuses.
-fn parse_range_scan_body(body: &[u8]) -> Option<RangeQuery<'_>> {
+pub(crate) fn parse_range_scan_body(body: &[u8]) -> Option<RangeQuery<'_>> {
     let mut off = 0usize;
     let start = read_key(body, &mut off)?;
     let end = read_key(body, &mut off)?;
@@ -4154,11 +4156,11 @@ fn parse_range_scan_body(body: &[u8]) -> Option<RangeQuery<'_>> {
 /// to resume. Bundled rather than passed positionally because the four
 /// fields travel together through every layer of the walk, and splitting
 /// them across an argument list is where a start/end transposition hides.
-struct RangeQuery<'a> {
-    start: &'a [u8],
-    end: &'a [u8],
-    cursor: u64,
-    limit: u16,
+pub(crate) struct RangeQuery<'a> {
+    pub(crate) start: &'a [u8],
+    pub(crate) end: &'a [u8],
+    pub(crate) cursor: u64,
+    pub(crate) limit: u16,
 }
 
 /// Parse a [`KV_OP_SCAN_VERSIONS`] body into
@@ -4529,7 +4531,7 @@ fn apply_get<M: Materializer>(
     let mut scratch = [0u8; MAX_VALUE_LEN];
     match shadow_on(store, key, now_ms, &mut scratch) {
         Ok(None | Some(Shadow::Aborted(_))) => {}
-        Ok(Some(Shadow::Undecided(by))) => return pending_body(out, &by, key),
+        Ok(Some(Shadow::Undecided(by))) => return pending_here(store, out, &by, key),
         Ok(Some(Shadow::Committed { by, staged, .. })) => {
             return match staged_value(&scratch[staged]) {
                 Some(Some(v)) if v.len() <= out.len() => {
@@ -4538,7 +4540,7 @@ fn apply_get<M: Materializer>(
                 }
                 Some(Some(_)) => (KV_RESULT_INTERNAL, 0),
                 Some(None) => (KV_RESULT_NOT_FOUND, 0),
-                None => pending_body(out, &by, key),
+                None => pending_here(store, out, &by, key),
             };
         }
         Err(()) => return (KV_RESULT_INTERNAL, 0),
@@ -7479,6 +7481,7 @@ fn intent_here<M: Materializer>(
     if load_floors(store)?.live().is_empty() {
         return Some(None);
     }
+    let ident = store.key_identity();
     let mut found = None;
     let code = store.walk_live_meta(
         &KS_TXN_INTENT.to_be_bytes(),
@@ -7490,7 +7493,7 @@ fn intent_here<M: Materializer>(
                 .get(..txn::INTENT_WIRE_LEN)
                 .and_then(txn::IntentRecord::decode);
             let key = key.get(KEYSPACE_PREFIX_LEN..).unwrap_or(&[]);
-            found = by.map(|by| pending_body(out, &by, key).1);
+            found = by.map(|by| pending_body(out, &by, ident, key).1);
             false
         },
     );
@@ -7676,19 +7679,37 @@ fn resolve_one<M: Materializer>(
 }
 
 /// Answer `KV_RESULT_TXN_PENDING`: `key` waits for the transaction whose
-/// intent `by` is on it. The body says all it takes to settle that intent
-/// ([`types::KV_RESULT_TXN_PENDING`]).
-pub(crate) fn pending_body(out: &mut [u8], by: &txn::IntentRecord, key: &[u8]) -> (u8, usize) {
-    const HEAD: usize = 16 + 16 + 4 + 2;
+/// intent `by` is on it under `ident`. The body says all it takes to settle
+/// that intent ([`types::KV_RESULT_TXN_PENDING`]).
+pub(crate) fn pending_body(
+    out: &mut [u8],
+    by: &txn::IntentRecord,
+    ident: (u32, u32, u32),
+    key: &[u8],
+) -> (u8, usize) {
+    const HEAD: usize = types::TXN_PENDING_HEAD;
     let Some(out) = out.get_mut(..HEAD + key.len()) else {
         return (KV_RESULT_INTERNAL, 0);
     };
     out[0..16].copy_from_slice(&by.transaction_id.to_le_bytes());
     out[16..32].copy_from_slice(&by.home_range_id);
     out[32..36].copy_from_slice(&by.epoch.to_le_bytes());
-    out[36..HEAD].copy_from_slice(&(key.len() as u16).to_le_bytes());
+    out[36..40].copy_from_slice(&ident.0.to_le_bytes());
+    out[40..44].copy_from_slice(&ident.1.to_le_bytes());
+    out[44..48].copy_from_slice(&ident.2.to_le_bytes());
+    out[48..HEAD].copy_from_slice(&(key.len() as u16).to_le_bytes());
     out[HEAD..].copy_from_slice(key);
     (KV_RESULT_TXN_PENDING, out.len())
+}
+
+/// [`pending_body`] under the bound identity.
+fn pending_here<M: Materializer>(
+    store: &M,
+    out: &mut [u8],
+    by: &txn::IntentRecord,
+    key: &[u8],
+) -> (u8, usize) {
+    pending_body(out, by, store.key_identity(), key)
 }
 
 /// `KV_OP_TXN_PREPARE`: evaluate this participant's comparisons and
@@ -7745,7 +7766,9 @@ fn apply_txn_prepare<M: Materializer>(
         // compared: its value is not yet decided. Refuse, naming it, rather
         // than compare against a value that may be about to change.
         match settle_intent(store, key, now_ms) {
-            Ok(Some(by)) if by.transaction_id != txn_id => return pending_body(out, &by, key),
+            Ok(Some(by)) if by.transaction_id != txn_id => {
+                return pending_here(store, out, &by, key)
+            }
             Ok(_) => {}
             Err(r) => return (r, 0),
         }
@@ -7830,7 +7853,7 @@ fn apply_txn_prepare<M: Materializer>(
                 // shadows this key. First writer wins.
                 match settle_intent(store, key, now_ms) {
                     Ok(Some(by)) if by.transaction_id != txn_id => {
-                        return pending_body(out, &by, key)
+                        return pending_here(store, out, &by, key)
                     }
                     Ok(_) => {}
                     Err(r) => return (r, 0),
@@ -7993,6 +8016,10 @@ fn apply_txn_record<M: Materializer>(
     let Some(incoming) = txn::TransactionRecord::decode(body) else {
         return (KV_RESULT_INTERNAL, 0);
     };
+    // Nobody could finish such a transaction for a coordinator that died.
+    if incoming.status == txn::TxnStatus::Pending && incoming.key_at(0).is_none() {
+        return (KV_RESULT_UNSUPPORTED, 0);
+    }
     let mut rk = [0u8; MAX_KEY_LEN];
     let rk_len = txn_record_key(&mut rk, incoming.transaction_id);
     let rk = &rk[..rk_len];

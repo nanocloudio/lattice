@@ -59,6 +59,11 @@
 //!   change once. Within a window they come in key order, so only a
 //!   window read whole says what had happened by its end: the answer's
 //!   last field is 1 on that page, and 0 while more of it is to come.
+//!   A value too large to be stored inline has a page to itself, which is
+//!   sent as its chunks are read ([`D_FEED_VALUE`]): no buffer here holds
+//!   one, and none bounds it. If one cannot be read to its end the
+//!   connection is closed, the reply having begun; the client asks again
+//!   with the cursor it had.
 //!   Built on `KV_OP_SCAN_VERSIONS`, so a window whose lower bound has
 //!   been reclaimed answers COMPACTED and the feed REFUSES rather than
 //!   serving the surviving tail — a partial history is
@@ -105,6 +110,9 @@ pub mod telemetry;
 
 #[path = "../../common/hex_core.rs"]
 pub mod hex_core;
+
+#[path = "../../common/kv_chunks.rs"]
+pub mod kv_chunks;
 
 #[path = "../../common/conn_close.rs"]
 pub mod conn_close;
@@ -184,6 +192,13 @@ const D_LLEN: u8 = 21; // LLEN: read the head/tail hint → reply length
 const D_ZADD_READ: u8 = 22; // ZADD: read a member's prior score
 const D_ZADD_WRITE: u8 = 23; // ZADD: (re)index the member by score
 const D_ROLLUP_WRITE: u8 = 24; // TS.ROLLUP: persist the downsampled buckets
+const D_FEED_VALUE: u8 = 25; // FEED.READ: a large value, sent as it is read
+
+/// How long a client may take none of a large value before its connection is
+/// closed: the anchor runs one command at a time, and it holds up the rest.
+const FEED_STALL_MS: u64 = 10_000;
+/// Room for what ends a page behind its value: `\r\n$1\r\n1\r\n`.
+const FEED_TAIL: usize = 16;
 
 const PHASE_INIT: u8 = 0;
 const PHASE_WAIT_BOUND: u8 = 1;
@@ -288,6 +303,19 @@ struct AnchorState {
     feed_at: FeedCursor,
     /// Whether the request under way came with a cursor.
     feed_resumed: bool,
+    /// Whether the scan under way asks for what holds the frontier back to
+    /// be settled (`types::VERSIONS_FLAG_SETTLE`).
+    feed_settles: bool,
+    /// The large value being sent, and whether a chunk of it has been asked
+    /// for. `feed` holds the reply as far as the value until its first bytes
+    /// are there.
+    value: kv_chunks::Reader,
+    value_asked: bool,
+    /// Whether its page ends the window.
+    value_whole: bool,
+    /// When a chunk was last asked for, or the value begun (0: at the next
+    /// step).
+    value_moved_ms: u64,
     /// The revision the newest store answer speaks for, and the closed
     /// timestamp in its fence tail.
     last_revision: u64,
@@ -465,6 +493,11 @@ impl AnchorState {
         self.feed_count = 0;
         self.feed_at = FeedCursor::opening(0, 0);
         self.feed_resumed = false;
+        self.feed_settles = false;
+        // `value` is set before every use (`Reader::start`).
+        self.value_asked = false;
+        self.value_whole = false;
+        self.value_moved_ms = 0;
         self.last_revision = 0;
         self.last_frontier = 0;
         self.del_index = 0;
@@ -1862,7 +1895,9 @@ fn begin_command(anchor: &mut AnchorState, idx: usize, recv: &[u8], argv: &Argv)
         anchor.scan_start_len = sn as u16;
         anchor.scan_end[..en].copy_from_slice(&end[..en]);
         anchor.scan_end_len = en as u16;
-        if !send_feed_scan(anchor) {
+        // The frontier is read as a window opens: that page alone asks for
+        // what holds it back to be settled.
+        if !send_feed_scan(anchor, at.read == 0) {
             reply_error_str(anchor, b"ERR internal");
         }
         return;
@@ -3202,8 +3237,10 @@ impl FeedCursor {
     }
 }
 
-/// One `KV_OP_SCAN_VERSIONS` page over the staged span and window.
-fn send_feed_scan(anchor: &mut AnchorState) -> bool {
+/// One `KV_OP_SCAN_VERSIONS` page over the staged span and window, settling
+/// first what holds the frontier back, if `settles`.
+fn send_feed_scan(anchor: &mut AnchorState, settles: bool) -> bool {
+    anchor.feed_settles = settles;
     let sn = anchor.scan_start_len as usize;
     let en = anchor.scan_end_len as usize;
     let FeedCursor {
@@ -3212,8 +3249,8 @@ fn send_feed_scan(anchor: &mut AnchorState) -> bool {
         read: cursor,
         ..
     } = anchor.feed_at;
-    // [start][end][from:u64][to:u64][cursor:u64][limit:u16]
-    let need = 2 + sn + 2 + en + 8 + 8 + 8 + 2;
+    // [start][end][from:u64][to:u64][cursor:u64][limit:u16][flags:u8]
+    let need = 2 + sn + 2 + en + 8 + 8 + 8 + 2 + 1;
     if BODY_AT + need > anchor.env.len() {
         return false;
     }
@@ -3237,7 +3274,91 @@ fn send_feed_scan(anchor: &mut AnchorState) -> bool {
     anchor.env[p..p + 8].copy_from_slice(&cursor.to_le_bytes());
     p += 8;
     anchor.env[p..p + 2].copy_from_slice(&32u16.to_le_bytes());
+    p += 2;
+    anchor.env[p] = types::VERSIONS_FLAG_MANIFESTS
+        | if settles {
+            types::VERSIONS_FLAG_SETTLE
+        } else {
+            0
+        };
     kv_send(anchor, types::KV_OP_SCAN_VERSIONS, need, D_FEED)
+}
+
+/// Ask for the next chunk of the large value being sent, once the client has
+/// room for it.
+fn pump_feed_value(anchor: &mut AnchorState, now: u64) {
+    if anchor.d_phase != D_FEED_VALUE || anchor.value_asked {
+        return;
+    }
+    let Some(hash) = anchor.value.want() else {
+        return abandon_feed_value(anchor);
+    };
+    if anchor.value_moved_ms == 0 {
+        anchor.value_moved_ms = now;
+    }
+    let held = anchor.slots[anchor.d_slot as usize].send_len;
+    if held + anchor.feed_len as usize + kv_chunks::CHUNK_MAX + FEED_TAIL > SEND_BUF {
+        if now.saturating_sub(anchor.value_moved_ms) >= FEED_STALL_MS {
+            abandon_feed_value(anchor);
+        }
+        return;
+    }
+    anchor.env[BODY_AT..BODY_AT + hash.len()].copy_from_slice(&hash);
+    // With no room on the channel it goes with a later step.
+    if kv_send(anchor, types::KV_OP_GET_CHUNK, hash.len(), D_FEED_VALUE) {
+        anchor.value_asked = true;
+        anchor.value_moved_ms = now;
+    }
+}
+
+/// The large value's next chunk, or that it cannot be had.
+fn on_feed_chunk(anchor: &mut AnchorState, result: u8, chunk: &[u8]) {
+    anchor.value_asked = false;
+    let taken = if result == KV_RESULT_OK {
+        anchor.value.take(chunk)
+    } else {
+        None
+    };
+    let idx = anchor.d_slot as usize;
+    match taken {
+        Some(kv_chunks::Step::Node) => {}
+        Some(kv_chunks::Step::Data(data)) => {
+            let head = anchor.feed;
+            let n = core::mem::take(&mut anchor.feed_len) as usize;
+            send_to_slot(anchor, idx, &head[..n]);
+            send_to_slot(anchor, idx, data);
+            if anchor.value.complete() {
+                let mut tail = [0u8; FEED_TAIL];
+                tail[..2].copy_from_slice(b"\r\n");
+                let mut n = 2;
+                let _ = enc_bulk(&mut tail, &mut n, feed_whole(anchor.value_whole));
+                reply_raw(anchor, &tail[..n]);
+            }
+        }
+        // Nothing of the reply has been sent yet.
+        None if anchor.feed_len > 0 => {
+            reply_error_str(anchor, b"ERR a change's value could not be read: retry");
+        }
+        None => abandon_feed_value(anchor),
+    }
+}
+
+/// Give up a reply that has begun: the connection can only be closed.
+fn abandon_feed_value(anchor: &mut AnchorState) {
+    anchor.m_errors = anchor.m_errors.wrapping_add(1);
+    anchor.d_phase = D_IDLE;
+    let slot = &mut anchor.slots[anchor.d_slot as usize];
+    slot.send_len = 0;
+    slot.state = S_CLOSING;
+}
+
+/// A page's last field.
+const fn feed_whole(whole: bool) -> &'static [u8] {
+    if whole {
+        b"1"
+    } else {
+        b"0"
+    }
 }
 
 fn on_kv_response(anchor: &mut AnchorState, result: u8, body: &[u8]) {
@@ -3696,11 +3817,12 @@ fn on_kv_response(anchor: &mut AnchorState, result: u8, body: &[u8]) {
                 );
                 return;
             }
-            if result == types::KV_RESULT_MANIFEST {
-                reply_error_str(
-                    anchor,
-                    b"ERR the window holds a value too large for this feed",
-                );
+            if result == types::KV_RESULT_TXN_PENDING && anchor.feed_settles {
+                // The router is seeing to what holds the frontier back. The
+                // window is read as it stands meanwhile.
+                if !send_feed_scan(anchor, false) {
+                    reply_error_str(anchor, b"ERR internal");
+                }
                 return;
             }
             if result != types::KV_RESULT_VERSIONS || body.len() < 10 {
@@ -3741,10 +3863,13 @@ fn on_kv_response(anchor: &mut AnchorState, result: u8, body: &[u8]) {
             // (87) + frontier bulk (~34) + entries header + whole bulk (7).
             const REPLY_OVERHEAD: usize = 160;
             let mut fit = 0usize;
+            // The page's first entry, if its value is a large one: the page is
+            // that entry's, and one further on begins the next page.
+            let mut large = None;
             let mut budget = SEND_BUF - REPLY_OVERHEAD;
             let mut at = 10usize;
             for _ in 0..count {
-                if at + 23 > body.len() {
+                if at + 24 > body.len() {
                     break;
                 }
                 let klen = u16::from_le_bytes([body[at + 17], body[at + 18]]) as usize;
@@ -3754,7 +3879,15 @@ fn on_kv_response(anchor: &mut AnchorState, result: u8, body: &[u8]) {
                 }
                 let vlen =
                     u32::from_le_bytes(body[voff..voff + 4].try_into().unwrap_or([0; 4])) as usize;
-                if voff + 4 + vlen > body.len() {
+                // Behind the value: the entry's flags.
+                let Some(&flags) = body.get(voff + 4 + vlen) else {
+                    break;
+                };
+                if flags & types::RECORD_FLAG_MANIFEST != 0 {
+                    if fit == 0 {
+                        large = kv_chunks::Manifest::parse(&body[voff + 4..voff + 4 + vlen]);
+                        fit = usize::from(large.is_some());
+                    }
                     break;
                 }
                 let cost = 4 + 34 + 34 + 12 + klen + 40 + vlen + 40;
@@ -3763,7 +3896,7 @@ fn on_kv_response(anchor: &mut AnchorState, result: u8, body: &[u8]) {
                 }
                 budget -= cost;
                 fit += 1;
-                at = voff + 4 + vlen;
+                at = voff + 4 + vlen + 1;
             }
 
             if fit == 0 && count > 0 {
@@ -3827,14 +3960,33 @@ fn on_kv_response(anchor: &mut AnchorState, result: u8, body: &[u8]) {
                 };
                 let _ = enc_bulk(&mut out, &mut n, kname);
                 let _ = enc_bulk(&mut out, &mut n, &body[koff..koff + klen]);
+                if let Some(m) = large {
+                    // `$<length>`, and then the value from its chunks.
+                    let mut lb = [0u8; 24];
+                    let ln = fmt_u64(m.total, &mut lb);
+                    let head = [&b"$"[..], &lb[..ln], b"\r\n"];
+                    for part in head {
+                        out[n..n + part.len()].copy_from_slice(part);
+                        n += part.len();
+                    }
+                    anchor.feed[..n].copy_from_slice(&out[..n]);
+                    anchor.feed_len = n as u16;
+                    anchor.value.start(m);
+                    anchor.value_whole = whole;
+                    anchor.value_asked = false;
+                    anchor.value_moved_ms = 0;
+                    anchor.d_phase = D_FEED_VALUE;
+                    return;
+                }
                 let _ = enc_bulk(&mut out, &mut n, &body[voff + 4..voff + 4 + vlen]);
-                at = voff + 4 + vlen;
+                at = voff + 4 + vlen + 1;
             }
-            let _ = enc_bulk(&mut out, &mut n, if whole { b"1" } else { b"0" });
+            let _ = enc_bulk(&mut out, &mut n, feed_whole(whole));
             let mut f = [0u8; SEND_BUF];
             f[..n].copy_from_slice(&out[..n]);
             reply_raw(anchor, &f[..n]);
         }
+        D_FEED_VALUE => on_feed_chunk(anchor, result, body),
         D_VSIM => {
             if result != KV_RESULT_RANGE || body.len() < 10 {
                 reply_error_str(anchor, b"ERR store unavailable");
@@ -4727,6 +4879,10 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
             }
         }
     }
+
+    // SAFETY: sys_ptr non-null, checked above.
+    let now = unsafe { dev_millis(&*sys_ptr) };
+    pump_feed_value(anchor, now);
 
     for idx in 0..MAX_CONNS {
         let conn = anchor.slots[idx].conn_id;

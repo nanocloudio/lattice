@@ -1,122 +1,77 @@
-//! Pure-logic per-tenant token bucket for `quota_manager`.
+//! Per-tenant admission: a token bucket each, counted by what is spent.
 //!
-//! Dual-target: PIC `quota_manager` mounts this; host tests under
-//! `tests/integration_phase6b.rs` exercise the bucket arithmetic.
+//! A tenant may make `rate` requests a second, and `burst` at once. What it
+//! has spent drains away at its rate, so a bucket nothing is spent of says
+//! nothing, and is another tenant's to take: the table holds the tenants
+//! that are spending, not every tenant there is.
+//!
+//! Mounted by `kv_request_router`, which asks for each request it takes.
+//! Plain data: all zero is no limit and nothing spent.
 
+/// Tenants spending at once. One more is refused until another's spending
+/// has drained.
 pub const MAX_TENANTS: usize = 64;
-pub const DEFAULT_BURST: i32 = 1000;
-pub const DEFAULT_RATE: i32 = 100;
-pub const DEFAULT_DISCONNECT_STRIKES: u8 = 5;
 
-#[repr(C)]
+/// One request, in the unit spending is counted in: a thousandth, so that a
+/// rate per second drains exactly by the millisecond.
+const REQUEST: u64 = 1000;
+
 #[derive(Clone, Copy)]
-pub struct TenantBucket {
-    pub tenant_id: u32,
-    pub tokens: i32,
-    pub rate: i32,
-    pub burst: i32,
-    pub strikes: u8,
-    pub _pad: [u8; 3],
+struct Bucket {
+    tenant: u32,
+    /// Spent and not drained, as of `at_ms`.
+    spent: u64,
+    at_ms: u64,
 }
 
-impl TenantBucket {
-    pub const fn empty() -> Self {
-        Self {
-            tenant_id: 0,
-            tokens: 0,
-            rate: 0,
-            burst: 0,
-            strikes: 0,
-            _pad: [0; 3],
+impl Bucket {
+    fn spent_at(&self, now_ms: u64, rate: u64) -> u64 {
+        let drained = now_ms.saturating_sub(self.at_ms).saturating_mul(rate);
+        self.spent.saturating_sub(drained)
+    }
+}
+
+pub struct Quota {
+    /// Requests a second each tenant may make (0: no limit).
+    pub rate: u32,
+    /// Requests it may make at once (0: as many as in a second).
+    pub burst: u32,
+    buckets: [Bucket; MAX_TENANTS],
+}
+
+impl Quota {
+    /// Whether `tenant` may make a request now, which is then spent.
+    pub fn admit(&mut self, tenant: u32, now_ms: u64) -> bool {
+        if self.rate == 0 {
+            return true;
         }
-    }
-}
-
-#[repr(C)]
-pub struct QuotaTable {
-    pub buckets: [TenantBucket; MAX_TENANTS],
-    pub len: u16,
-    pub disconnect_strikes: u8,
-    pub _pad: u8,
-}
-
-impl QuotaTable {
-    pub fn init(&mut self) {
-        let mut i = 0;
-        while i < MAX_TENANTS {
-            self.buckets[i] = TenantBucket::empty();
-            i += 1;
+        let rate = u64::from(self.rate);
+        let most = if self.burst == 0 {
+            rate
+        } else {
+            u64::from(self.burst)
+        } * REQUEST;
+        let (mut own, mut idle) = (None, None);
+        for b in &mut self.buckets {
+            if b.spent_at(now_ms, rate) == 0 {
+                idle = idle.or(Some(b));
+            } else if b.tenant == tenant {
+                own = Some(b);
+                break;
+            }
         }
-        self.len = 0;
-        self.disconnect_strikes = DEFAULT_DISCONNECT_STRIKES;
-    }
-}
-
-pub fn find_mut(t: &mut QuotaTable, tenant_id: u32) -> Option<&mut TenantBucket> {
-    let len = t.len as usize;
-    let mut i = 0;
-    while i < len {
-        if t.buckets[i].tenant_id == tenant_id {
-            return Some(&mut t.buckets[i]);
+        let Some(b) = own.or(idle) else {
+            return false;
+        };
+        let spent = b.spent_at(now_ms, rate) + REQUEST;
+        if spent > most {
+            return false;
         }
-        i += 1;
-    }
-    None
-}
-
-pub fn upsert_tenant(t: &mut QuotaTable, tenant_id: u32, rate: i32, burst: i32) -> bool {
-    if let Some(b) = find_mut(t, tenant_id) {
-        b.rate = rate;
-        b.burst = burst;
-        if b.tokens > burst {
-            b.tokens = burst;
-        }
-        return true;
-    }
-    if (t.len as usize) >= MAX_TENANTS {
-        return false;
-    }
-    let idx = t.len as usize;
-    t.buckets[idx] = TenantBucket {
-        tenant_id,
-        tokens: burst,
-        rate,
-        burst,
-        strikes: 0,
-        _pad: [0; 3],
-    };
-    t.len += 1;
-    true
-}
-
-/// `(allowed, disconnect)`. Disconnect fires when the strike counter
-/// hits `disconnect_strikes`; a successful consume resets it.
-pub fn consume(t: &mut QuotaTable, tenant_id: u32, cost: u16) -> (bool, bool) {
-    if find_mut(t, tenant_id).is_none() {
-        let _ = upsert_tenant(t, tenant_id, DEFAULT_RATE, DEFAULT_BURST);
-    }
-    let disc_thresh = t.disconnect_strikes;
-    let Some(b) = find_mut(t, tenant_id) else {
-        return (false, false);
-    };
-    if b.tokens >= i32::from(cost) {
-        b.tokens -= i32::from(cost);
-        b.strikes = 0;
-        (true, false)
-    } else {
-        b.strikes = b.strikes.saturating_add(1);
-        let disc = b.strikes >= disc_thresh;
-        (false, disc)
-    }
-}
-
-pub fn refill_all(t: &mut QuotaTable) {
-    let len = t.len as usize;
-    let mut i = 0;
-    while i < len {
-        let b = &mut t.buckets[i];
-        let next = b.tokens.saturating_add(b.rate);
-        b.tokens = if next > b.burst { b.burst } else { next };
-        i += 1;
+        *b = Bucket {
+            tenant,
+            spent,
+            at_ms: now_ms,
+        };
+        true
     }
 }

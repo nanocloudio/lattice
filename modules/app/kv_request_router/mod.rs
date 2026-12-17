@@ -4,8 +4,9 @@
 //!
 //! - Drain MSG_KV_REQUEST envelopes from every adapter ingress port
 //!   (etcd_in, redis_in, memcached_in, memcached_udp_in).
-//! - Validate routing inputs (single KPG; no quota/auth/CP
-//!   freshness gating until their producer modules become real).
+//! - Hold each tenant to its request rate, if one is set
+//!   (`quota_bucket.rs`): a request past it is answered
+//!   `KV_RESULT_QUOTA` before it has any effect.
 //! - Translate to MSG_KV_COMMAND and emit on `kv_out`. Remember
 //!   `corr_id → protocol` in a small inflight table so the response
 //!   path knows which adapter output to send the eventual reply on.
@@ -14,8 +15,8 @@
 //!
 //! ## Baseline scope
 //!
-//! Single KPG (kpg_id = 0). No route-plan resolution, no quota
-//! gating, no CP freshness check. The router is the only baseline
+//! Single KPG (kpg_id = 0). No route-plan resolution, no CP freshness
+//! check. The router is the only baseline
 //! module that needs to track per-corr_id state (the protocol →
 //! output mapping); other modules either preserve corr_id verbatim
 //! (worker) or extract conn_id directly from the envelope (anchor).
@@ -50,6 +51,9 @@ pub mod collections;
 
 #[path = "../../common/telemetry.rs"]
 pub mod telemetry;
+
+#[path = "../../common/quota_bucket.rs"]
+pub mod quota_bucket;
 
 #[path = "../../common/partition_map.rs"]
 pub mod partition_map;
@@ -797,7 +801,7 @@ fn route_ordered(
         return reject_internal;
     }
 
-    if op == KV_OP_RANGE_SCAN {
+    if op == KV_OP_RANGE_SCAN || op == types::KV_OP_TXN_RECORDS {
         let Some((start, end, rest)) = parse_span(body) else {
             return reject_internal;
         };
@@ -1231,6 +1235,14 @@ fluxor_rt::define_params! {
     6, local_cluster_domain, u32, 0
         => |s, d, len| { s.local_cluster_domain = p_u32(d, len, 0, 0); };
 
+    // Requests a second each tenant may make of this router, and at once
+    // (`quota_bucket.rs`). 0 requests: no limit; 0 at once: a second's.
+    // Every node's router counts for itself.
+    8, tenant_rate, u32, 0
+        => |s, d, len| { s.quota.rate = p_u32(d, len, 0, 0); };
+    9, tenant_burst, u32, 0
+        => |s, d, len| { s.quota.burst = p_u32(d, len, 0, 0); };
+
     4, range_map, str_chunked, 0
         => |s, d, len| {
             let at = s.range_map_param_len as usize;
@@ -1250,7 +1262,7 @@ struct RouterState {
     syscalls: *const SyscallTable,
 
     // Inputs (manifest order: etcd_in, redis_in, memcached_in,
-    // memcached_udp_in, route_plan, leader_state, quota_decision, kv_in)
+    // memcached_udp_in, route_plan, leader_state, kv_in)
     etcd_in: i32,
     redis_in: i32,
     memcached_in: i32,
@@ -1259,7 +1271,6 @@ struct RouterState {
     /// `consensus.leader_state`: each hosted group's durability mode. -1
     /// when unwired, and then no reply claims `ReplicatedDurable`.
     leader_state_in: i32,
-    quota_decision_in: i32,
     kv_in: i32,
     /// Internal callers (watch_fanout backfill, relational executor).
     /// -1 when the graph has no such module wired.
@@ -1289,6 +1300,9 @@ struct RouterState {
     /// -1 when unwired (the static single-partition default map stands).
     map_update_in: i32,
 
+    /// Params `tenant_rate` and `tenant_burst`, and what each tenant has
+    /// spent.
+    quota: quota_bucket::Quota,
     /// Param `lin_reads`: 1 = classify ALL reads linearizable (bench
     /// A/B lever); 0 = honor only the envelope's REQ_LINEARIZABLE.
     lin_reads: u8,
@@ -1480,6 +1494,8 @@ struct RouterState {
     /// forward whose leader failed before saying), plus those past
     /// their own deadline unanswered.
     m_outcome_unknown: u64,
+    /// Requests refused because their tenant was past its rate.
+    m_quota_rejects: u64,
     /// The sequence under every corr this router makes ([`take_seq`]),
     /// started at random so a restarted router, or another node's, does not
     /// repeat one whose reply is still on its way.
@@ -1528,7 +1544,8 @@ impl RouterState {
         self.memcached_udp_in = -1;
         self.route_plan_in = -1;
         self.leader_state_in = -1;
-        self.quota_decision_in = -1;
+        self.quota.rate = 0;
+        self.quota.burst = 0;
         self.kv_in = -1;
         self.kv_out = -1;
         self.etcd_out = -1;
@@ -1619,6 +1636,7 @@ impl RouterState {
         self.m_inflight_timeouts = 0;
         self.m_not_leader_rejects = 0;
         self.m_outcome_unknown = 0;
+        self.m_quota_rejects = 0;
         self.op_seq = 0;
         self.m_stale_rejects = 0;
         self.m_map_update_drops = 0;
@@ -1708,6 +1726,7 @@ unsafe fn readable(sys: &SyscallTable, chan: i32) -> bool {
 /// `MSG_KV_REQUEST`'s fixed head:
 /// `[corr:8][proto:1][tenant:4][conn:1][consistency:1][op:1][body_len:2]`.
 const REQ_HEAD: usize = 18;
+const REQ_TENANT: usize = 9;
 const REQ_CONN: usize = 13;
 const REQ_CONSISTENCY: usize = 14;
 const REQ_OP: usize = 15;
@@ -1758,10 +1777,36 @@ unsafe fn drain_ingress(
         return true;
     }
     let req = &in_buf[ENVELOPE_HDR..ENVELOPE_HDR + payload_len];
+    // Counted once, as it is taken: a held one is not again as it is replayed.
+    if is_tenants(protocol) && router.quota.rate != 0 {
+        let word = |at: usize| req.get(at..).and_then(|b| b.first_chunk::<4>());
+        let tenant = word(REQ_TENANT).map_or(0, |b| u32::from_le_bytes(*b));
+        if !router.quota.admit(tenant, dev_millis(sys)) {
+            router.m_quota_rejects = router.m_quota_rejects.wrapping_add(1);
+            let corr = req.first_chunk::<8>().map_or(0, |b| u64::from_le_bytes(*b));
+            emit_reject(
+                router,
+                protocol,
+                corr,
+                req[REQ_CONN],
+                types::KV_RESULT_QUOTA,
+            );
+            return true;
+        }
+    }
     if behind_held || dispatch_parsed(router, protocol, req) == DISPATCH_BLOCKED {
         hold_request(router, protocol, req);
     }
     true
+}
+
+/// Whether a request on this ingress is a tenant's, and counts against its
+/// rate: not the graph's own work, which a refusal would only put off.
+const fn is_tenants(protocol: u8) -> bool {
+    !matches!(
+        protocol,
+        PROTO_INTERNAL_WATCH | types::PROTO_INTERNAL_LIFECYCLE | types::PROTO_INTERNAL_JOB
+    )
 }
 
 /// Whether a read with this consistency takes the ReadIndex fence. Where the
@@ -1926,16 +1971,16 @@ unsafe fn dispatch_parsed(router: &mut RouterState, protocol: u8, req: &[u8]) ->
     let restore_piece = op == types::KV_OP_PART
         && req.get(body_off + 18) == Some(&types::KV_OP_RESTORE)
         && body_len > 18;
-    if forced_partition.is_none()
-        && !restore_piece
-        && matches!(
-            op,
-            types::KV_OP_SPAN_GATE
-                | types::KV_OP_SPAN_READ
-                | types::KV_OP_SPAN_WRITE
-                | types::KV_OP_PART
-        )
-    {
+    let reserved = match op {
+        types::KV_OP_SPAN_GATE
+        | types::KV_OP_SPAN_READ
+        | types::KV_OP_SPAN_WRITE
+        | types::KV_OP_PART => forced_partition.is_none() && !restore_piece,
+        // It reads every tenant's.
+        types::KV_OP_TXN_RECORDS => protocol != types::PROTO_INTERNAL_LIFECYCLE,
+        _ => false,
+    };
+    if reserved {
         emit_reject(
             router,
             protocol,
@@ -2273,8 +2318,8 @@ fn build_command(router: &mut RouterState, head: wire::KvCommandHead, body: &[u8
 /// `MSG_CLIENT_PROPOSAL [conn_id:u16][LATTICE_ENTRY_TAG][command]`. The
 /// gateway strips `conn_id` and echoes it in a reject, so it is the op's
 /// ticket; the entry body that commits is the tag and the command. Without
-/// the tag, a command's first bytes can read as one of clustor's own entry
-/// markers (`wire::LATTICE_ENTRY_TAG`).
+/// the tag, a command whose first byte is clustor's `0xFF` is refused
+/// (`wire::LATTICE_ENTRY_TAG`).
 unsafe fn propose_command(
     router: &mut RouterState,
     port: i32,
@@ -2559,9 +2604,8 @@ struct Help {
     /// When the help gives up on an answer and frees its slot, or, parked,
     /// goes on.
     deadline_ms: u64,
-    /// Canonical identity inherited from the read that triggered
-    /// the help; every courier command carries it so the record GET and
-    /// the resolve write stay in the requester's tenant.
+    /// The identity the intent is stored under, and so its record: every
+    /// command of the help carries it.
     id_tenant: u32,
     id_database: u32,
     id_keyspace: u32,
@@ -2585,32 +2629,40 @@ struct Help {
 /// The caller is still answered TXN_PENDING: helps run beside the reply
 /// path, not in it, so a full help table or a still-pending home costs
 /// nobody anything. The caller's RETRY is what the help pays off.
+///
+/// The help runs under the identity the intent is stored with, which need not
+/// be the caller's: an intent of any tenant holds back a store's change feed
+/// and a move's fence. True if it is another's, and not the caller's to see.
 unsafe fn maybe_start_help(
     router: &mut RouterState,
     pending_body: &[u8],
     stuck_partition: u16,
     meta: &InflightMeta,
-) {
-    const HEAD: usize = 16 + 16 + 4 + 2;
+) -> bool {
+    const HEAD: usize = types::TXN_PENDING_HEAD;
     let Some(head) = pending_body.first_chunk::<HEAD>() else {
-        return;
+        return false;
     };
     let (mut id, mut home) = ([0u8; 16], [0u8; 16]);
     id.copy_from_slice(&head[..16]);
     home.copy_from_slice(&head[16..32]);
     let epoch = u32::from_le_bytes([head[32], head[33], head[34], head[35]]);
-    let key_len = u16::from_le_bytes([head[36], head[37]]);
+    let word = |at: usize| u32::from_le_bytes([head[at], head[at + 1], head[at + 2], head[at + 3]]);
+    let (id_tenant, id_database, id_keyspace) = (word(36), word(40), word(44));
+    let foreign = (id_tenant, id_database, id_keyspace)
+        != (meta.id_tenant, meta.id_database, meta.id_keyspace);
+    let key_len = u16::from_le_bytes([head[48], head[49]]);
     let Some(key) = pending_body
         .get(HEAD..HEAD + key_len as usize)
         .filter(|k| k.len() <= HELP_KEY_MAX)
     else {
-        return;
+        return foreign;
     };
     let txn_id = u128::from_le_bytes(id);
 
     // One help per transaction: many readers hit the same intent.
     if router.helps.iter().any(|h| h.in_use && h.txn_id == txn_id) {
-        return;
+        return foreign;
     }
     // A full table gives up the one parked longest from now: its next
     // reader starts it again.
@@ -2620,7 +2672,7 @@ unsafe fn maybe_start_help(
             .max_by_key(|&i| router.helps[i].deadline_ms)
     });
     let Some(slot) = free else {
-        return;
+        return foreign;
     };
     let h = &mut router.helps[slot];
     *h = Help {
@@ -2635,13 +2687,14 @@ unsafe fn maybe_start_help(
         key_len,
         corr: 0,
         deadline_ms: 0,
-        id_tenant: meta.id_tenant,
-        id_database: meta.id_database,
-        id_keyspace: meta.id_keyspace,
+        id_tenant,
+        id_database,
+        id_keyspace,
     };
     h.key[..key.len()].copy_from_slice(key);
     router.m_helps_started = router.m_helps_started.wrapping_add(1);
     help_read_home(router, slot);
+    foreign
 }
 
 /// The partition that holds `txn_id`'s record: its key routed like any
@@ -3749,8 +3802,8 @@ unsafe fn on_applied(router: &mut RouterState, app: &mut [u8]) {
     let Some(meta) = router.inflight.remove(slot) else {
         return;
     };
-    if ah.result == types::KV_RESULT_TXN_PENDING {
-        maybe_start_help(router, body, kpg_id, &meta);
+    if ah.result == types::KV_RESULT_TXN_PENDING && maybe_start_help(router, body, kpg_id, &meta) {
+        body_len = 0;
     }
     let mut result = ah.result;
 
@@ -3933,13 +3986,12 @@ pub extern "C" fn module_new(
         let sys = &*sys_ptr;
         // inputs:  etcd_in[0], redis_in[1], memcached_in[2],
         //          memcached_udp_in[3], route_plan[4], leader_state[5],
-        //          quota_decision[6], kv_in[7]
+        //          kv_in[7]
         router.redis_in = dev_channel_port(sys, 0, 1);
         router.memcached_in = dev_channel_port(sys, 0, 2);
         router.memcached_udp_in = dev_channel_port(sys, 0, 3);
         router.route_plan_in = dev_channel_port(sys, 0, 4);
         router.leader_state_in = dev_channel_port(sys, 0, 5);
-        router.quota_decision_in = dev_channel_port(sys, 0, 6);
         router.kv_in = dev_channel_port(sys, 0, 7);
 
         // outputs: kv_out[0], etcd_out[3],
@@ -4196,6 +4248,7 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
                     router.m_unsupported,
                     // Replicated writes whose outcome is not known.
                     router.m_outcome_unknown,
+                    router.m_quota_rejects,
                 ],
             );
         }

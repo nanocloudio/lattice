@@ -139,8 +139,6 @@ const RESP_HEAD: usize = 20;
 /// Holds the longest response whole: its body, and the metadata the router
 /// appends to some.
 const RX_BUF: usize = ENVELOPE_HDR + RESP_HEAD + sweep::PAGE_MAX + 64;
-/// Bytes of a response body this module reads, the sweep's walk apart.
-const ANSWER_MAX: usize = types::TXN_RECORD_ANSWER_LEN;
 /// Where a `KV_OP_TXN_RECORD` answer has the commit timestamp, and
 /// `opened_at`.
 const COMMIT_TS_AT: usize = 9;
@@ -600,20 +598,31 @@ fn kv_send_targeted(s: &mut CoordState, partition: u16, inner_op: u8, inner_len:
 fn kv_send_plain(s: &mut CoordState, inner_op: u8, inner_len: usize) -> bool {
     let corr = next_corr(s);
     s.corr = corr;
-    kv_send_as(s, corr, inner_op, inner_len)
+    kv_send_as(s, corr, [0; 3], inner_op, inner_len)
 }
 
-/// [`kv_send_plain`] under `corr`.
-fn kv_send_as(s: &mut CoordState, corr: u64, inner_op: u8, inner_len: usize) -> bool {
+/// [`kv_send_plain`] under `corr`, in this tenant, database and keyspace.
+fn kv_send_as(
+    s: &mut CoordState,
+    corr: u64,
+    [tenant, database, keyspace]: [u32; 3],
+    inner_op: u8,
+    inner_len: usize,
+) -> bool {
     const REQ_HEAD: usize = 18;
+    /// `[database:u32][keyspace:u32]` behind the body.
+    const TAIL: usize = 8;
     let at = wire::ENVELOPE_HDR;
-    if at + REQ_HEAD + inner_len > s.env.len() {
+    let tail = BODY_AT + inner_len;
+    if tail + TAIL > s.env.len() {
         return false;
     }
     s.env.copy_within(INNER_AT..INNER_AT + inner_len, BODY_AT);
+    s.env[tail..tail + 4].copy_from_slice(&database.to_le_bytes());
+    s.env[tail + 4..tail + TAIL].copy_from_slice(&keyspace.to_le_bytes());
     s.env[at..at + 8].copy_from_slice(&corr.to_le_bytes());
     s.env[at + 8] = PROTO_INTERNAL_LIFECYCLE;
-    s.env[at + 9..at + 13].copy_from_slice(&0u32.to_le_bytes());
+    s.env[at + 9..at + 13].copy_from_slice(&tenant.to_le_bytes());
     s.env[at + 13] = 0;
     s.env[at + 14] = 0;
     s.env[at + 15] = inner_op;
@@ -626,7 +635,7 @@ fn kv_send_as(s: &mut CoordState, corr: u64, inner_op: u8, inner_len: usize) -> 
                 &*sys,
                 s.kv_out,
                 MSG_KV_REQUEST,
-                REQ_HEAD + inner_len,
+                REQ_HEAD + inner_len + TAIL,
                 &mut s.env,
             )
     }
@@ -1072,12 +1081,17 @@ fn pump_upkeep(s: &mut CoordState, now: u64) {
         }
     };
     let settles = s.settle_n > 0;
+    let identity = if settles {
+        [0; 3]
+    } else {
+        s.sweeper.identity()
+    };
     let Some((op, n)) = request else {
         return;
     };
     let corr = next_corr(s);
     // With no room on the channel it goes with a later step.
-    if kv_send_as(s, corr, op, n) {
+    if kv_send_as(s, corr, identity, op, n) {
         s.upkeep_corr = corr;
         s.upkeep_sent_ms = now;
         s.upkeep_settles = settles;
@@ -1392,8 +1406,9 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
                 let blen = usize::from(u16::from_le_bytes([payload[18], payload[19]]));
                 let body = payload.get(RESP_HEAD..RESP_HEAD + blen).unwrap_or(&[]);
                 if corr == s.corr {
-                    let mut answer = [0u8; ANSWER_MAX];
-                    let n = body.len().min(ANSWER_MAX);
+                    // The longest body read here, the sweep's walk apart.
+                    let mut answer = [0u8; types::TXN_RECORD_ANSWER_LEN];
+                    let n = body.len().min(answer.len());
                     answer[..n].copy_from_slice(&body[..n]);
                     on_kv_response(s, result, &answer[..n], now);
                 } else if corr == s.upkeep_corr && s.upkeep_corr != 0 {

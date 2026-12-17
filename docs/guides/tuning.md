@@ -55,9 +55,6 @@ gate the others.
   an election. Widen it when several runtimes share one machine's
   cores, where scheduler jitter can delay heartbeats and churn
   elections; tighten it on dedicated hardware for faster failover.
-- `proposal_batch_timeout_ms` — how long sparse proposals are held
-  for batching before append. Lower values favour latency, higher
-  values throughput.
 
 ## Read classification (`kv_request_router` `params:`)
 
@@ -66,6 +63,21 @@ the lowest read latency, at snapshot consistency. `lin_reads: 1`
 sends every read through the leader ReadIndex fence: linearizable,
 at the cost of a fence round trip per read, and reads fail closed
 when no authority is available.
+
+## Tenant rates
+
+`tenant_rate` on `kv_request_router` is the requests a second each tenant
+may make, and `tenant_burst` how many at once (0: a second's worth). The
+default rate, 0, is no limit. A request past it has no effect and is
+answered busy: `-BUSY tenant quota exceeded`, memcached's `SERVER_ERROR not
+served, retry`, etcd's status 8. `quota_rejects` counts them.
+
+A tenant's surfaces share one allowance, and each router counts for itself,
+so a tenant served by three nodes may make three times the rate. The Redis,
+Memcached, etcd and SQL anchors are all tenant 0. What counts is each
+request the router takes: a SQL statement or document operation makes
+several, and so does a large value stored in chunks. The graph's own work
+(sweeps, range moves, watches, backfill) is not counted.
 
 ## Measuring
 

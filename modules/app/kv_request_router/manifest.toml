@@ -68,11 +68,6 @@ name = "leader_state"
 direction = "input"
 content_type = "OctetStream"
 
-[[ports]]
-name = "quota_decision"
-direction = "input"
-content_type = "OctetStream"
-
 # Routed commands out to the deterministic worker.
 [[ports]]
 name = "kv_out"
@@ -109,6 +104,7 @@ buffer_size = 16384
 # Worker responses joined back into the router.
 [[ports]]
 name = "kv_in"
+index = 7
 direction = "input"
 content_type = "OctetStream"
 
@@ -151,7 +147,7 @@ content_type = "OctetStream"
 # advancing the router's hash-slot map at runtime. Unknown versions and
 # malformed frames drop fail-closed (counted + one-shot log). Unwired =
 # the static single-partition default map stands (like the other
-# optional control inputs: route_plan / quota_decision).
+# optional control inputs: route_plan).
 [[ports]]
 name = "map_update"
 direction = "input"
@@ -309,4 +305,7 @@ metrics = [
     # OUTCOME_UNKNOWN (a forward whose leader failed before saying) or no
     # answer by the consensus deadline. Either may have committed.
     "outcome_unknown",
+    # Requests answered KV_RESULT_QUOTA because their tenant was past its
+    # rate (params `tenant_rate` / `tenant_burst`).
+    "quota_rejects",
 ]

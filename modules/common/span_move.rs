@@ -55,8 +55,8 @@
 //! not copied: the read answers `KV_RESULT_MANIFEST`.
 
 use super::types::{
-    KV_OP_PART, KV_OP_SPAN_WRITE, KV_RESULT_CAS_FAILED, KV_RESULT_DIRTY_EPOCH, KV_RESULT_MANIFEST,
-    KV_RESULT_MISSING_CHUNK, KV_RESULT_TOO_LARGE, KV_RESULT_TXN_PENDING,
+    KV_OP_PART, KV_OP_SPAN_WRITE, KV_OP_TXN_RECORDS, KV_RESULT_CAS_FAILED, KV_RESULT_DIRTY_EPOCH,
+    KV_RESULT_MANIFEST, KV_RESULT_MISSING_CHUNK, KV_RESULT_TOO_LARGE, KV_RESULT_TXN_PENDING,
 };
 use super::*;
 
@@ -547,7 +547,9 @@ fn touched<F: FnMut(Touch<'_>, bool)>(op: u8, body: &[u8], depth: usize, f: &mut
             let inner = r.u8()?;
             touched(inner, r.left, depth + 1, f)?;
         }
-        KV_OP_RANGE_SCAN | KV_OP_SCAN_VERSIONS => f(Touch::Span(r.key()?, r.key()?), false),
+        KV_OP_RANGE_SCAN | KV_OP_SCAN_VERSIONS | KV_OP_TXN_RECORDS => {
+            f(Touch::Span(r.key()?, r.key()?), false)
+        }
         KV_OP_SNAPSHOT_VERSIONS => {
             r.u64()?;
             f(Touch::Span(r.key()?, r.key()?), false);
@@ -1032,7 +1034,7 @@ pub(super) fn intent_in<M: Materializer>(
     let en = w.at;
     let span = (sb.get(..sn)?, eb.get(..en)?);
     let mut found = None;
-    walk_span(store, Walk::Bare, span, &[], now_ms, |_, key, value, _| {
+    walk_span(store, Walk::Bare, span, &[], now_ms, |id, key, value, _| {
         let by = value
             .get(..txn::INTENT_WIRE_LEN)
             .and_then(txn::IntentRecord::decode);
@@ -1040,7 +1042,8 @@ pub(super) fn intent_in<M: Materializer>(
             return true;
         }
         let key = key.get(KEYSPACE_PREFIX_LEN..).unwrap_or(&[]);
-        found = Some(match by.map(|by| pending_body(out, &by, key)) {
+        let said = by.zip(ident_parts(id));
+        found = Some(match said.map(|(by, id)| pending_body(out, &by, id, key)) {
             Some((KV_RESULT_TXN_PENDING, len)) => len,
             _ => 0,
         });
@@ -1111,6 +1114,55 @@ fn silence<M: Materializer>(store: &mut M) {
     if let Some(j) = store.journal() {
         j.clear();
     }
+}
+
+/// [`KV_OP_TXN_RECORDS`]. The cursor counts the records already answered, so
+/// deleting some between two pages makes the walk step over as many.
+pub(super) fn apply_txn_records<M: Materializer>(
+    store: &mut M,
+    body: &[u8],
+    out: &mut [u8],
+    now_ms: u64,
+) -> (u8, usize) {
+    txn_records(store, body, out, now_ms).unwrap_or(BAD)
+}
+
+fn txn_records<M: Materializer>(
+    store: &mut M,
+    body: &[u8],
+    out: &mut [u8],
+    now_ms: u64,
+) -> Option<(u8, usize)> {
+    let q = super::parse_range_scan_body(body)?;
+    let (head, records) = out.split_at_mut_checked(10)?;
+    let mut w = Writer::new(records);
+    let (mut met, mut count) = (0u64, 0u16);
+    let span = (q.start, q.end);
+    let all = walk_span(store, Walk::Bare, span, &[], now_ms, |id, key, value, _| {
+        if met < q.cursor {
+            met += 1;
+            return true;
+        }
+        let need = 2 + key.len() + 4 + id.len() + value.len();
+        if count == q.limit || w.at + need > w.buf.len() {
+            return false;
+        }
+        let _ = w.key(key);
+        let _ = w.bytes(&((id.len() + value.len()) as u32).to_le_bytes());
+        let _ = w.bytes(id);
+        let _ = w.bytes(value);
+        count += 1;
+        true
+    })?;
+    if !all && count == 0 {
+        return None;
+    }
+    let next = if all { 0 } else { q.cursor + u64::from(count) };
+    let at = w.at;
+    let mut h = Writer::new(head);
+    h.bytes(&next.to_le_bytes())?;
+    h.bytes(&count.to_le_bytes())?;
+    Some((KV_RESULT_RANGE, 10 + at))
 }
 
 /// [`KV_OP_SPAN_READ`]: body `[serial:u64][fenced:u8][start_len:u16][start]`

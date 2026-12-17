@@ -446,6 +446,13 @@ impl Reader {
         }
     }
 
+    /// Read `m` here, whatever this reader held.
+    pub fn start(&mut self, m: Manifest) {
+        self.m = m;
+        self.held = 0;
+        self.delivered = 0;
+    }
+
     /// The hash of the chunk to fetch next; `None` when the value is
     /// complete.
     pub fn want(&self) -> Option<Hash> {

@@ -73,17 +73,12 @@ name = "auth_decision"
 direction = "input"
 content_type = "OctetStream"
 
-# Per-tenant disconnect signals from quota_manager (noisy neighbour).
-[[ports]]
-name = "disconnect"
-direction = "input"
-content_type = "OctetStream"
-
 # Pub/sub worker replies: MSG_PUBSUB_MSG pushes toward subscribers,
 # MSG_PUBSUB_PUBLISHED receiver counts, and SessionCtrlV1 replies
 # (fan-in from pubsub_worker.ctrl_out + pubsub_worker.messages).
 [[ports]]
 name = "pubsub_in"
+index = 4
 direction = "input"
 content_type = "OctetStream"
 

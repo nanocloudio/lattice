@@ -604,34 +604,15 @@ pub const CLIENT_REJECT_BODY_LEN: usize = 10;
 /// `tests/contract_clustor_limits.rs`.
 pub const CONSENSUS_PROPOSAL_BODY_MAX: usize = 2040;
 
-/// Leading byte of every lattice-replicated Raft entry body.
+/// Leading byte of every lattice command in the log.
 ///
-/// REQUIRED FOR CORRECTNESS — not a version field. Clustor's consensus
-/// infers an entry's *type* by sniffing the first byte of the committed
-/// body (`clustor/modules/app/consensus/apply.rs`, `emit_committed_entry`):
-///
-///   `0xAD` (`ADMIN_MARKER`)         → applied as an admin command
-///   `0xCC` (`CONFIG_CHANGE_MARKER`) → applied as a Raft config change
-///
-/// The body it sniffs is documented as opaque application data, and
-/// lattice's `MSG_KV_COMMAND` payload begins with `[corr_id:u64 LE]` —
-/// a dense counter. Its low byte therefore cycles through every value
-/// each 256 writes, so an unprefixed lattice cluster hands consensus a
-/// forged admin command on write 173 and a forged config change on
-/// write 204, and on write 460 the C_new path removes the node from its
-/// own voter set. Writes then stop permanently while reads keep serving
-/// from local state: on the rig, `[raft] removed self` at exactly the
-/// 460th SET, reproducibly, independent of request rate, credit wiring
-/// and `segment_bytes`.
-///
-/// Prefixing the body with a constant that is neither marker makes the
-/// collision structurally impossible. The state worker strips this
-/// byte before it applies the command.
-///
-/// An explicit type field in the log entry, rather than a sniffed
-/// prefix, would remove the hazard at its source; that is a clustor WAL
-/// format change, and this tag keeps lattice correct against the entry
-/// format clustor has.
+/// A command begins with a correlation id, whose bytes take every value,
+/// and a log also carries entries that are not commands. Clustor's own
+/// begin `0xFF` (`wire::RECORD_LEAD`), and it refuses a client's proposal
+/// that does; a lattice body therefore always begins with this tag or
+/// [`LATTICE_RECORD_TAG`], and everything else in the log is
+/// [`Entry::Foreign`]. The state worker strips the tag before it applies
+/// the command.
 pub const LATTICE_ENTRY_TAG: u8 = 0x4C; // 'L'
 
 /// Leading bytes of a lattice-replicated **record** entry body — the
@@ -649,11 +630,8 @@ pub const LATTICE_ENTRY_TAG: u8 = 0x4C; // 'L'
 /// image the worker sends the newest allocator record again before any
 /// later one; a reader must take a record it already holds as no change.
 ///
-/// Two bytes, because a log also carries clustor's own records and every
-/// reader sniffs an entry's kind from its first bytes: `R` alone begins
-/// clustor's `RE`, `RG` and `RS`. Neither lattice tag may begin, or be
-/// begun by, a tag in clustor's `registry.rs::ENTRY_TAGS`; held by
-/// `tests/contract_clustor_limits.rs`.
+/// Neither lattice tag may begin the other, or begin with clustor's
+/// `0xFF`; held by `tests/contract_clustor_limits.rs`.
 pub const LATTICE_RECORD_TAG: [u8; 2] = *b"RL";
 
 /// What a log entry's body is to lattice.
@@ -722,7 +700,7 @@ pub const MSG_CLIENT_READ_REQUEST: u8 = 0x16;
 pub const MSG_CLIENT_REJECT_INTERNAL: u8 = 0x17;
 pub const MSG_CLIENT_READ_RESPONSE: u8 = 0x18;
 
-// ── Auth / quota / throttle ────────────────────────────────────────────
+// ── Auth ───────────────────────────────────────────────────────────────
 
 /// Anchor → auth_manager: principal mapping request.
 /// Payload: `[protocol:u8][tenant_id:u32 LE][cred_len:u16 LE][cred…]`
@@ -731,14 +709,6 @@ pub const MSG_AUTH_REQUEST: u8 = 0xD8;
 /// Auth_manager → anchor: decision (allow/deny + role token).
 /// Payload: `[decision:u8][principal_len:u8][principal…]`
 pub const MSG_AUTH_DECISION: u8 = 0xD9;
-
-/// Quota_manager → router / anchor: throttle envelope.
-/// Payload: `[tenant_id:u32 LE][reason:u8][retry_after_ms:u32 LE]`
-pub const MSG_QUOTA_THROTTLE: u8 = 0xDA;
-
-/// Quota_manager → anchor: connection disconnect signal (noisy neighbour).
-/// Payload: `[conn_id:u8][reason:u8]`
-pub const MSG_QUOTA_DISCONNECT: u8 = 0xDB;
 
 // ── Compaction / retention ─────────────────────────────────────────────
 
@@ -862,19 +832,6 @@ pub const MSG_APP_SNAPSHOT_REQUEST: u8 = 0x58;
 /// snapshot ahead of the app's apply position follows.
 /// Payload: `[term:u64 LE][last_included_index:u64 LE]`.
 pub const MSG_APP_SNAPSHOT_RESET: u8 = 0x59;
-
-/// orchestrator → app (elastic split): capture
-/// ONLY the keys in a half-open span and ship them as a `MSG_APP_SNAPSHOT_CHUNK`
-/// stream, so a span can be moved to a demand-provisioned partition without
-/// copying the whole store. Payload:
-/// `[term:u64 LE][last_included_index:u64 LE][start_len:u16 LE][start…][end_len:u16 LE][end…]`
-/// (bounds are STORED-key bytes; empty start = MIN, empty end = MAX). The
-/// answer is a `MSG_APP_SNAPSHOT_RESET` then the span as key-ordered batches,
-/// each a complete span body (a whole-store snapshot of part of the span) in
-/// its own chunk sequence; every batch but the last carries
-/// `kv_store::SNAPSHOT_FLAG_SPAN_MORE`, and the target merges them, installing
-/// the copy at the last.
-pub const MSG_APP_SNAPSHOT_SPAN_REQUEST: u8 = 0x5A;
 
 /// durability → app: the exported snapshot at `last_included_index` is now
 /// DURABLE (body written crash-atomically AND its boot pointer persisted).

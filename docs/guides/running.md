@@ -320,7 +320,6 @@ modules:
       # Three runtimes share one machine's cores; widen the election
       # timeout so scheduler jitter does not churn elections.
       election_timeout_ms: 4000
-      proposal_batch_timeout_ms: 1
       peer_count: 3
   - name: durability
     params:

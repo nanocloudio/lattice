@@ -304,10 +304,13 @@ pub const KV_OP_TXN_RESOLVE: u8 = 0x17;
 ///
 /// A coordinator opens the record, and has the answer, before it prepares
 /// anyone; the `opened_at` it is told goes into its `Staging` and `Committed`
-/// records, which are refused without it. It names in the record every key it
-/// will stage, so that another can finish the transaction if it dies, or none
-/// at all. Once every key is resolved it sends
-/// `txn::TransactionRecord::settled`, and the record is deleted. An abort of
+/// records, which are refused without it. The opening names every key it will
+/// stage (`txn::TXN_KEYS_MAX` bytes of them at most), under the identity it
+/// prepares them with, so that a sweep (`txn_sweep.rs`) can finish the
+/// transaction if it dies; one that names none is refused
+/// [`KV_RESULT_UNSUPPORTED`]. Once every key is resolved it sends
+/// `txn::TransactionRecord::settled`, and the record is deleted; a
+/// coordinator that does not leaves that to the sweep. An abort of
 /// a transaction that has no record is granted and writes nothing: having no
 /// record is being aborted, or long finished (`txn.rs`, "When a record
 /// goes").
@@ -638,6 +641,14 @@ pub const KV_OP_SPAN_WRITE: u8 = 0x30;
 /// As [`KV_OP_SPAN_GATE`], except that a [`KV_OP_RESTORE`]'s slices may come
 /// from any caller a whole RESTORE may.
 pub const KV_OP_PART: u8 = 0x31;
+/// The transaction records of a span under every identity, for the sweep that
+/// finishes the abandoned ones (`txn_sweep.rs`). The router takes it from the
+/// internal ingress alone.
+///
+/// Body, routing and answer are [`KV_OP_RANGE_SCAN`]'s, each value behind the
+/// identity its record is stored under, as three big-endian words:
+/// `[tenant:u32][database:u32][keyspace:u32][value]`.
+pub const KV_OP_TXN_RECORDS: u8 = 0x32;
 
 /// Whether `op` may change the store. Such an op goes through consensus
 /// where there is one: classified as a read it would change one node's store
@@ -682,7 +693,7 @@ pub const fn kv_op_is_write(op: u8) -> bool {
 
 /// The highest op code this build defines. Every op lies in
 /// `KV_OP_GET..=KV_OP_LAST`; a new op extends this bound.
-pub const KV_OP_LAST: u8 = KV_OP_PART;
+pub const KV_OP_LAST: u8 = KV_OP_TXN_RECORDS;
 
 /// Whether `op` is an op code this build defines at all (some layer of it
 /// implements the op — not necessarily the store: `KV_OP_TARGETED` is the
@@ -1019,10 +1030,12 @@ pub const KV_RESULT_CROSS_RANGE: u8 = 0x10;
 /// transaction has staged a write here and its outcome is not yet
 /// decided, or is decided somewhere this reader has not consulted.
 ///
-/// Body: `[txn_id:u128 LE][home_range_id:16][epoch:u32 LE][key_len:u16 LE]`
-/// `[key]` — the deciding authority and the key under the intent, so
-/// whoever is told can have it settled (`kv_request_router` does) rather
-/// than only knowing that it must be. Empty where the intent is not named.
+/// Body: `[txn_id:u128 LE][home_range_id:16][epoch:u32 LE][tenant:u32 LE]`
+/// `[database:u32 LE][keyspace:u32 LE][key_len:u16 LE][key]` — the deciding
+/// authority and the key under the intent, with the identity both are stored
+/// under, so whoever is told can have it settled (`kv_request_router` does)
+/// rather than only knowing that it must be. Empty where the intent is not
+/// named, and to a caller of another identity than the intent's.
 ///
 /// A typed, RETRYABLE refusal, and deliberately not any of the answers
 /// that would be easier to give. Reporting the pre-intent value would
@@ -1031,6 +1044,8 @@ pub const KV_RESULT_CROSS_RANGE: u8 = 0x10;
 /// transaction that may itself be waiting on this range. The reader is
 /// told exactly who decides, and asks them.
 pub const KV_RESULT_TXN_PENDING: u8 = 0x11;
+/// Length of a [`KV_RESULT_TXN_PENDING`] body ahead of the key.
+pub const TXN_PENDING_HEAD: usize = 16 + 16 + 4 + 12 + 2;
 
 /// The range's home partition lives in a DIFFERENT Clustor cluster
 /// domain than the one this router serves. A
@@ -1156,10 +1171,3 @@ pub const REQ_TXN_FENCE: u8 = 0x03;
 pub const AUTH_DECISION_ALLOW: u8 = 0x00;
 pub const AUTH_DECISION_DENY: u8 = 0x01;
 pub const AUTH_DECISION_AUDIT: u8 = 0x02;
-
-// ── Quota throttle reasons (mirrored into adapter error envelopes) ─────
-
-pub const THROTTLE_REQUEST_RATE: u8 = 0x01;
-pub const THROTTLE_BYTE_RATE: u8 = 0x02;
-pub const THROTTLE_BURST: u8 = 0x03;
-pub const THROTTLE_OVERAGE: u8 = 0x04;

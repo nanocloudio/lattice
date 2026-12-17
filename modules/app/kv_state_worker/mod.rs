@@ -1369,6 +1369,7 @@ const fn op_only_reads(op: u8) -> bool {
             | types::KV_OP_HASH_KV
             | types::KV_OP_GET_CHUNK
             | types::KV_OP_SPAN_READ
+            | types::KV_OP_TXN_RECORDS
     )
 }
 

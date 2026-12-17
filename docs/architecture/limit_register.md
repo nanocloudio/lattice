@@ -366,6 +366,7 @@ hold are `MAX_PARTICIPANTS` (the record's own) and `PARTICIPANTS`.
 | Time-series downsample buckets | Shape | `MAX_DS_BUCKETS` | modules/app/model_edge_anchor/mod.rs | 64 | Rejects a larger result request. |
 | Graph vertex id | Shape | `MAX_VERTEX_ID` | modules/app/model_edge_anchor/mod.rs | 32 | Rejects a longer vertex id (`ERR vertex id length`). |
 | Graph path hops | Shape | `MAX_PATH_HOPS` | modules/app/model_edge_anchor/mod.rs | — | Typed `u8`, value 16. Rejects a `GRAPH.PATH` asking for a deeper search (`ERR maxhops exceeds bound`). |
+| Feed value stall | Pacing | `FEED_STALL_MS` | modules/app/model_edge_anchor/mod.rs | — | Typed `u64`, value 10000. A large value in a `FEED.READ` reply that stops arriving for this long (ms): the connection is closed, and the client reads its cursor again. |
 | Hash value, list element | Shape | `MAX_ELEMENT` | modules/app/model_edge_anchor/mod.rs | 512 | Rejects a longer one when it is written; reads return any that was taken. |
 | Metrics connections | Capacity | `MAX_CONNS` | modules/app/prometheus_edge_anchor/mod.rs | 8 | Drops/refuses excess accepts. |
 | Metrics series per query | Capacity | `MAX_SERIES_Q` | modules/app/prometheus_edge_anchor/mod.rs | 32 | Refuses the query whole (`too many series`, HTTP 422) rather than answer from a truncated series set. |
@@ -504,6 +505,8 @@ application that swaps one for the other meets the same refusals.
 | Projection paths | Shape | `MAX_PROJECTION_PATHS` | modules/common/doc_exec.rs | 32 | Refuses the projection as malformed. |
 | Continuation key | Shape | `MAX_CONTINUE_KEY` | modules/common/doc_exec.rs | 256 | The executor cannot mint a longer one (keys are shorter); a longer one is refused. |
 | Document executor queue | Capacity | `QUEUE_DEPTH` | modules/app/document_executor/mod.rs | 4 | Answers busy. |
+| Uploads in parts | Capacity | `UPLOADS_MAX` | modules/common/doc_upload.rs | 4 | Document requests put together at once, each in a buffer of `REQUEST_MAX` (the dialect: `JSON_MAX`). One more is answered busy and its parts are passed over. |
+| Upload stall | Pacing | `UPLOAD_STALL_MS` | modules/common/doc_upload.rs | — | Typed `u64`, value 10000. An upload without a part for this long (ms) is answered timed out, and its buffer is free. |
 | Document record | Shape | `MAX_RECORD` | modules/app/document_executor/mod.rs | — | Derived: what one answer carries whole (`RESPONSE_MAX` less framing and a stamped revision); a larger document answers too-large. A record over one data chunk is stored as a chunk tree. |
 | Document request | Shape | `REQUEST_MAX` | modules/app/document_executor/mod.rs | — | Derived: one channel frame (`DOC_REQUEST_MAX`); in the big build (`document_executor_big`) `MAX_DOCUMENT` and 64 KiB of framing, arriving as `wire::MSG_PART` parts. A larger request answers too-large from its first part. |
 | Document answer | Shape | `RESPONSE_MAX` | modules/app/document_executor/mod.rs | — | Derived as `REQUEST_MAX`, from `DOC_RESPONSE_MAX`; an answer past one frame leaves as parts. |
@@ -549,7 +552,7 @@ primitives, not a drop-in database.
 | Principals | Capacity | `MAX_PRINCIPALS` | modules/common/auth_table.rs | 64 | Rejects another principal. |
 | Principal name bytes | Shape | `PRINCIPAL_NAME_MAX` | modules/common/auth_table.rs | 32 | Rejects a longer name. |
 | Credential bytes | Shape | `CRED_MAX` | modules/common/auth_table.rs | 96 | Rejects a larger credential representation. |
-| Tenant quota buckets | Capacity | `MAX_TENANTS` | modules/common/quota_bucket.rs | 64 | A tenant past it gets no bucket: every request it makes is denied (fail closed), with no disconnect strike. |
+| Tenant quota buckets | Capacity | `MAX_TENANTS` | modules/common/quota_bucket.rs | 64 | Tenants with requests still counting against their rate at once. One more is refused `KV_RESULT_QUOTA` (retryable) until another's have drained. Unused without the router's `tenant_rate`. |
 
 These are per module instance. Multi-tenant scale needs sharding/composition;
 raising them blindly increases fixed memory in every instance.
@@ -1026,6 +1029,7 @@ MAX_K | modules/app/model_edge_anchor/mod.rs | 16
 MAX_DS_BUCKETS | modules/app/model_edge_anchor/mod.rs | 64
 MAX_VERTEX_ID | modules/app/model_edge_anchor/mod.rs | 32
 MAX_PATH_HOPS | modules/app/model_edge_anchor/mod.rs | -
+FEED_STALL_MS | modules/app/model_edge_anchor/mod.rs | -
 MAX_ELEMENT | modules/app/model_edge_anchor/mod.rs | 512
 MAX_CONNS | modules/app/prometheus_edge_anchor/mod.rs | 8
 MAX_SERIES_Q | modules/app/prometheus_edge_anchor/mod.rs | 32
@@ -1165,6 +1169,8 @@ MAX_MUTATIONS | modules/common/doc_exec.rs | 32
 MAX_PROJECTION_PATHS | modules/common/doc_exec.rs | 32
 MAX_CONTINUE_KEY | modules/common/doc_exec.rs | 256
 QUEUE_DEPTH | modules/app/document_executor/mod.rs | 4
+UPLOADS_MAX | modules/common/doc_upload.rs | 4
+UPLOAD_STALL_MS | modules/common/doc_upload.rs | -
 MAX_RECORD | modules/app/document_executor/mod.rs | -
 REQUEST_MAX | modules/app/document_executor/mod.rs | -
 RESPONSE_MAX | modules/app/document_executor/mod.rs | -

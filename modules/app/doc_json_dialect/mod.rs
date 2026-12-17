@@ -64,7 +64,7 @@ pub mod doc_render;
 
 #[path = "../../common/doc_upload.rs"]
 pub mod doc_upload;
-use doc_upload::{Head, Taken, Upload};
+use doc_upload::{Head, Taken, Uploads};
 
 #[path = "../../common/doc_buf.rs"]
 pub mod doc_buf;
@@ -96,7 +96,7 @@ const JSON_MAX: usize = wire::FRAME_PAYLOAD_MAX;
 const MAX_DOCUMENT: usize = 1572864;
 #[cfg(feature = "big")]
 const JSON_MAX: usize = MAX_DOCUMENT + 65536;
-/// Where a request in parts is put together. The default build takes none
+/// Where each request in parts is put together. The default build takes none
 /// past a frame, so it has nowhere to: each is refused as too large.
 #[cfg(not(feature = "big"))]
 const UPLOAD_BUF: usize = 0;
@@ -249,14 +249,13 @@ struct DialectState {
 
     phase: u8,
     since_ms: u64,
-    /// The client's request: one of a frame in `frame_req`, so that it
-    /// leaves alone what has arrived of another's in `upload_buf`; one in
-    /// parts where they were put together (`in_parts`).
+    /// The client's request: one of a frame in `frame_req`, of this length;
+    /// one that came in parts where they were put together, in this slot
+    /// (+ 1; 0: it did not).
     frame_req: [u8; wire::FRAME_PAYLOAD_MAX],
-    upload_buf: DocBuf<UPLOAD_BUF>,
-    upload: Upload,
-    in_parts: bool,
-    jreq_len: usize,
+    frame_len: usize,
+    uploads: Uploads<UPLOAD_BUF>,
+    in_parts: usize,
     /// The request's `corr`, `conn` and view, kept for the answer.
     client_corr: u64,
     client_conn: u32,
@@ -304,8 +303,13 @@ struct DialectState {
 /// The big build's buffers: every `DocBuf` in the state, taken as one
 /// allocation.
 #[cfg(feature = "big")]
-const BUFFER_BYTES: usize =
-    2 * JSON_MAX + 2 * EXEC_BUF + 2 * TREE_BUF + 2 * OWN_TEXT + SCRATCH + RESP_BUF;
+const BUFFER_BYTES: usize = Uploads::<UPLOAD_BUF>::BYTES
+    + JSON_MAX
+    + 2 * EXEC_BUF
+    + 2 * TREE_BUF
+    + 2 * OWN_TEXT
+    + SCRATCH
+    + RESP_BUF;
 /// The big build's heap: the buffers, and the allocator's rounding.
 #[cfg(feature = "big")]
 const ARENA_BYTES: usize = BUFFER_BYTES + 64 * 1024;
@@ -404,7 +408,7 @@ fn why_busy() -> &'static [u8] {
 
 #[inline(never)]
 fn why_uploading() -> &'static [u8] {
-    b"another large request is arriving; send this one again"
+    b"too many large requests are arriving; send this one again"
 }
 
 #[inline(never)]
@@ -606,14 +610,13 @@ fn describe(st: &mut DialectState, name: &[u8], depth: usize) -> Result<usize, R
 
 /// The client's request, readable while the rest of the state is written.
 fn request<'a>(st: &DialectState) -> &'a [u8] {
-    let b: &[u8] = if st.in_parts {
-        &st.upload_buf
-    } else {
-        &st.frame_req
+    let b: &[u8] = match st.in_parts.checked_sub(1) {
+        Some(slot) => st.uploads.request(slot),
+        None => st.frame_req.get(..st.frame_len).unwrap_or(&[]),
     };
     // SAFETY: both live as long as the module, and neither is written
     // until this request is answered: clients are read only while idle.
-    unsafe { core::slice::from_raw_parts(b.as_ptr(), st.jreq_len.min(b.len())) }
+    unsafe { core::slice::from_raw_parts(b.as_ptr(), b.len()) }
 }
 
 /// The canonical request for the client's, into `st.ereq`: its length.
@@ -1470,7 +1473,7 @@ fn on_exec(st: &mut DialectState, msg: u8, n: usize) {
 /// told so, under the same number — in the executor. What it was uploading
 /// is forgotten.
 fn on_session_end(st: &mut DialectState, conn: u32) {
-    st.upload.end(0, conn);
+    st.uploads.end(0, conn);
     for x in st.sessions.iter_mut() {
         x.live &= x.client_conn != conn;
     }
@@ -1490,11 +1493,14 @@ fn on_session_end(st: &mut DialectState, conn: u32) {
 /// while idle).
 fn on_client(st: &mut DialectState, msg: u8, n: usize) {
     let now = now_ms(st);
+    // The last request has been answered.
+    if let Some(slot) = core::mem::take(&mut st.in_parts).checked_sub(1) {
+        st.uploads.release(slot);
+    }
     let DialectState {
         env,
         frame_req,
-        upload_buf,
-        upload,
+        uploads,
         ..
     } = st;
     let payload = env.get(..n).unwrap_or(&[]);
@@ -1507,28 +1513,24 @@ fn on_client(st: &mut DialectState, msg: u8, n: usize) {
             for (d, b) in frame_req.iter_mut().zip(payload) {
                 *d = *b;
             }
-            st.jreq_len = n;
-            st.in_parts = false;
+            st.frame_len = n;
             begin(st);
         }
-        wire::MSG_PART => {
-            match upload.take(0, MSG_JSON_DOC_REQUEST, payload, upload_buf, true, now) {
-                Taken::More => {}
-                Taken::Whole(total) => {
-                    st.jreq_len = total;
-                    st.in_parts = true;
-                    begin(st);
-                }
-                Taken::Refused(outcome, head) => {
-                    let why = match outcome {
-                        OUT_TOO_LARGE => why_large(),
-                        OUT_BUSY => why_uploading(),
-                        _ => why_malformed(),
-                    };
-                    refuse_upload(st, &head, refused(outcome, why));
-                }
+        wire::MSG_PART => match uploads.take(0, MSG_JSON_DOC_REQUEST, payload, now) {
+            Taken::More => {}
+            Taken::Whole(slot) => {
+                st.in_parts = slot + 1;
+                begin(st);
             }
-        }
+            Taken::Refused(outcome, head) => {
+                let why = match outcome {
+                    OUT_TOO_LARGE => why_large(),
+                    OUT_BUSY => why_uploading(),
+                    _ => why_malformed(),
+                };
+                refuse_upload(st, &head, refused(outcome, why));
+            }
+        },
         _ => {}
     }
 }
@@ -1569,7 +1571,7 @@ pub extern "C" fn module_new(
                 return -1;
             };
             let a = &mut arena;
-            if !(st.upload_buf.carve(a)
+            if !(st.uploads.carve(a)
                 && st.ereq.carve(a)
                 && st.tree.carve(a)
                 && st.eans.carve(a)
@@ -1726,7 +1728,7 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
         };
         let Some((msg, n)) = got else {
             // All that came has been taken, so a silence is the sender's.
-            if let Some((_, head)) = st.upload.stalled(now_ms(st)) {
+            if let Some((_, head)) = st.uploads.stalled(now_ms(st)) {
                 refuse_upload(st, &head, refused(OUT_TIMEOUT, why_stalled()));
             }
             break;

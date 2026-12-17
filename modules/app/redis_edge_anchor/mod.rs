@@ -520,7 +520,6 @@ struct AnchorState {
     kv_out: i32,
     auth_request_out: i32,
     auth_decision_in: i32,
-    disconnect_in: i32,
     /// Pub/sub worker channels (SessionCtrlV1 + MSG_PUBSUB_*). Worker 0
     /// is the one new subscriber sessions attach to; worker 1 is the
     /// standby a handoff moves sessions onto.
@@ -660,7 +659,6 @@ impl AnchorState {
         self.kv_out = -1;
         self.auth_request_out = -1;
         self.auth_decision_in = -1;
-        self.disconnect_in = -1;
         self.pubsub_out = -1;
         self.pubsub_in = -1;
         self.pubsub_out2 = -1;
@@ -2611,7 +2609,7 @@ pub extern "C" fn module_new(
     anchor.net_out = out_chan;
 
     // Discover additional ports.
-    // input order  (manifest): net_in[0], kv_in[1], auth_decision[2], disconnect[3],
+    // input order  (manifest): net_in[0], kv_in[1], auth_decision[2],
     //   pubsub_in[4], pubsub_in2[5], relocate_in[6]
     // output order (manifest): net_out[0], kv_out[1], auth_request[2],
     //   pubsub_out[4], pubsub_out2[5]
@@ -2619,7 +2617,6 @@ pub extern "C" fn module_new(
         let sys = &*sys_ptr;
         anchor.kv_in = dev_channel_port(sys, 0, 1);
         anchor.auth_decision_in = dev_channel_port(sys, 0, 2);
-        anchor.disconnect_in = dev_channel_port(sys, 0, 3);
         anchor.pubsub_in = dev_channel_port(sys, 0, 4);
         anchor.pubsub_in2 = dev_channel_port(sys, 0, 5);
         anchor.relocate_in = dev_channel_port(sys, 0, 6);
