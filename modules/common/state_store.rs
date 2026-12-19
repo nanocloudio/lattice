@@ -70,6 +70,22 @@ pub enum StoreError {
     FenceMismatch,
 }
 
+impl StoreError {
+    /// Its name, for a log line.
+    pub const fn name(self) -> &'static [u8] {
+        match self {
+            Self::NotFound => b"NotFound",
+            Self::Compacted => b"Compacted",
+            Self::OutputTooSmall => b"OutputTooSmall",
+            Self::Backpressure => b"Backpressure",
+            Self::NoSpace => b"NoSpace",
+            Self::Malformed => b"Malformed",
+            Self::StorageFault => b"StorageFault",
+            Self::FenceMismatch => b"FenceMismatch",
+        }
+    }
+}
+
 /// Bounded, resumable operation progress. Any long-running provider
 /// operation (scan, flush-backed apply, snapshot, install, compaction)
 /// returns `InProgress` rather than blocking a cooperative step; the

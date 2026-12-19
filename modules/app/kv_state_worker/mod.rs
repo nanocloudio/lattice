@@ -5835,13 +5835,19 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
         // A worker that registered no contract gates nothing: Ready at once,
         // so a configuration that serves no store never freezes the graph
         // behind it (it says why in `[kvw] store provider=0 (...)`).
-        let serving = worker.state_store != STATE_STORE_DISK
-            || worker.disk_phase == DISK_PHASE_QUARANTINED
-            || store_serving(worker);
-        if !worker.prov.signalled && (!worker.prov.provides || serving) {
+        let serving = worker.state_store != STATE_STORE_DISK || store_serving(worker);
+        let quarantined = worker.disk_phase == DISK_PHASE_QUARANTINED;
+        if !worker.prov.signalled && (!worker.prov.provides || serving || quarantined) {
             worker.prov.signalled = true;
             if !worker.syscalls.is_null() {
-                let m = b"[kvw] store serving: Ready";
+                // Ready lets the graph go on; only the first says the store does.
+                let m: &[u8] = if serving {
+                    b"[kvw] store serving: Ready"
+                } else if quarantined {
+                    b"[kvw] store quarantined, serving nothing: Ready"
+                } else {
+                    b"[kvw] no store contract, store not serving yet: Ready"
+                };
                 unsafe { dev_log(&*worker.syscalls, DISK_LOG_LEVEL, m.as_ptr(), m.len()) };
             }
             return StepReturn::Ready;
@@ -6041,6 +6047,9 @@ fn step(state: *mut u8) -> StepReturn {
     }
     unsafe {
         worker.step_ctr = worker.step_ctr.wrapping_add(1);
+        if worker.step_ctr.is_multiple_of(WAITING_LOG_STEPS) {
+            log_waiting(worker);
+        }
         // Memory mode only — in disk mode `disk_observe` already emits
         // ids 0-2 on the wall-clock cadence at the top of the step.
         if worker.state_store != STATE_STORE_DISK
@@ -6986,6 +6995,30 @@ unsafe fn now_ms(worker: &WorkerState) -> u64 {
     dev_millis(&*worker.syscalls)
 }
 
+/// Steps between the lines that say the worker holds no state.
+const WAITING_LOG_STEPS: u64 = 5000;
+
+/// `[kvw] holding no state`, while a failed image has left the store empty
+/// and only another, from a peer, can fill it again.
+unsafe fn log_waiting(worker: &WorkerState) {
+    if worker.need_image == 0 || worker.importing {
+        return;
+    }
+    let mut buf = [0u8; 160];
+    let mut n = write_prefix(
+        &mut buf,
+        0,
+        b"[kvw] holding no state: serving nothing until a peer sends an image at index>=",
+    );
+    n = write_dec(&mut buf, n, worker.need_image);
+    n = write_prefix(
+        &mut buf,
+        n,
+        b" (a single node has no peer: clear its store)",
+    );
+    log_line(worker, &buf, n);
+}
+
 /// Null-checked `dev_log` at `DISK_LOG_LEVEL`.
 unsafe fn log_line(worker: &WorkerState, buf: &[u8], n: usize) {
     if worker.syscalls.is_null() {
@@ -7324,16 +7357,38 @@ unsafe fn install_chunk(worker: &mut WorkerState) -> bool {
             .store
             .install_chunk(&mut worker.image_installer, data, last)
     };
+    let first = worker.import_off == 0;
     worker.import_pending = false;
     worker.import_off += worker.import_len as u64;
     worker.disk_fence_steps = 0;
-    match installed {
+    let mut why = [0u8; 96];
+    let n = match installed {
         Ok(Some(meta)) if last && meta.index == worker.import_index => {
             finish_install(worker, &meta);
+            return true;
         }
-        Ok(None) if !last => {}
-        _ => fail_install(worker, b"refused by the store"),
-    }
+        Ok(None) if !last => return true,
+        Ok(Some(meta)) => {
+            let n = write_prefix(&mut why, 0, b"the store stands at index=");
+            write_dec(&mut why, n, meta.index)
+        }
+        Ok(None) => write_prefix(&mut why, 0, b"the store found no end"),
+        Err(e) => {
+            let n = write_prefix(&mut why, 0, b"refused by the store: ");
+            let n = write_prefix(&mut why, n, e.name());
+            let foreign = first
+                && data.first_chunk::<4>()
+                    == Some(&kv_store::disk_store::IMAGE_MAGIC.to_le_bytes())
+                && kv_store::disk_store::ImageHeader::decode(data).is_none();
+            if foreign {
+                // Formats change in place: one an older build wrote is not read.
+                write_prefix(&mut why, n, b", its header another build's format")
+            } else {
+                n
+            }
+        }
+    };
+    fail_install(worker, &why[..n]);
     true
 }
 
@@ -7376,7 +7431,7 @@ unsafe fn fail_install(worker: &mut WorkerState, why: &[u8]) {
     worker.applied_term = 0;
     worker.applied_index = 0;
     let _ = worker.core.reseed(worker.partition_id, 0, 0);
-    let mut buf = [0u8; 112];
+    let mut buf = [0u8; 160];
     let mut n = write_prefix(&mut buf, 0, b"[kvw] image failed (");
     n = write_prefix(&mut buf, n, why);
     n = write_prefix(&mut buf, n, b"): index=");

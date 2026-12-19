@@ -541,10 +541,13 @@ fn stage_request(s: &mut CliState, body_len: usize) {
         resp_credit: ANSWER_MAX as u32,
         body: &s.input[body_at..body_at + inline],
     };
+    // A body (or a framed item) of any size up to a record rides inline:
+    // `request_out` declares no `inline_body_param`, so the composer refuses
+    // a provider taking fewer than `PAYLOAD_MAX` inline.
     let written = if s.plain != 0 {
-        ex::write_request_head::<ex::Plain>(&head, &mut s.req)
+        ex::write_request_head::<ex::Plain>(&head, ex::PAYLOAD_MAX, &mut s.req)
     } else {
-        ex::write_request_head::<Http>(&head, &mut s.req)
+        ex::write_request_head::<Http>(&head, ex::PAYLOAD_MAX, &mut s.req)
     };
     match written {
         Some(len) => {

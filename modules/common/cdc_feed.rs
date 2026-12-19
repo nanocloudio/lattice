@@ -697,7 +697,11 @@ impl FeedCore {
         let slot = (self.ring_head as usize) % UNACKED_CAP;
         let record_len = {
             let entry = &mut self.ring[slot];
-            let n = write_request_head::<Plain>(&head, &mut entry.record)?;
+            // The body is one CDC envelope, at most `CDC_ENVELOPE_MAX`: the
+            // `inline_body` fact cdc_pump's `request_out` declares, so the
+            // composer refuses a sink taking fewer inline.
+            let n =
+                write_request_head::<Plain>(&head, cdc_wire::CDC_ENVELOPE_MAX, &mut entry.record)?;
             entry.corr = corr;
             entry.ck_rev = ck_rev;
             entry.ck_scan = ck_scan;

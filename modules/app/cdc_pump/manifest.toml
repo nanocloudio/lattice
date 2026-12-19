@@ -64,6 +64,12 @@ content_type = "ExchangeRequest"
 requires_capability = "stream.ordered_ack"
 buffer_size = 32768
 max_record = 8192
+# Each request inlines one whole CDC envelope and nothing more:
+# `cdc_wire::CDC_ENVELOPE_MAX` (18 + 2584 key + 32 + 4096 value). Declared
+# as this requester's own `inline_body`, which it keeps to, so the composer
+# refuses a sink that takes fewer inline.
+[ports.facts]
+inline_body = 6730
 
 # MSG_RETENTION_CLAIM to compaction_coordinator (GC budget).
 [[ports]]
