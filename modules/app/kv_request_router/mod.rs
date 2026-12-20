@@ -52,6 +52,10 @@ pub mod collections;
 #[path = "../../common/telemetry.rs"]
 pub mod telemetry;
 
+#[path = "../../../target/fluxor/clustor-common/wake.rs"]
+pub mod wake;
+use wake::Wake;
+
 #[path = "../../common/quota_bucket.rs"]
 pub mod quota_bucket;
 
@@ -1424,6 +1428,9 @@ struct RouterState {
     /// A held read found every fence slot taken: its conn is replayed when
     /// one frees.
     fence_starved: bool,
+    /// A fresh fenced read waits on its ingress for a fence slot: the pass
+    /// that frees one takes it.
+    fence_waiting: bool,
     /// Per-conn ordering: count of ops outstanding (dispatched, no
     /// response yet) and the path they're on. An op wanting a DIFFERENT
     /// path while count > 0 is held; same-path ops pipeline. Every count is
@@ -1440,9 +1447,12 @@ struct RouterState {
     /// Held requests dropped because the pool was full → the client got
     /// a fail-closed LIN_BOUND error instead of a reordered response.
     hold_overflows: u32,
-    /// Step counter gating the deadline sweep, a backstop the hot path
-    /// need not pay for every step (`SWEEP_INTERVAL`).
-    sweep_ctr: u16,
+    /// The earliest deadline set since the last sweep (`dev_millis`):
+    /// an op's, or a help's. `u64::MAX` with none owed.
+    sweep_due_ms: u64,
+    /// When the last sweep ran: sweeps keep `SWEEP_SPACING_MS` apart, a
+    /// backstop the hot path need not pay for every step.
+    swept_ms: u64,
 
     // Telemetry. Monotonic counters emitted on the telemetry ring at
     // a coarse step cadence; ids follow the manifest `[observability]
@@ -1505,7 +1515,8 @@ struct RouterState {
     /// MAP_UPDATE_V1 frames dropped fail-closed (unknown version,
     /// malformed frame, wrong envelope type, oversize).
     m_map_update_drops: u64,
-    step_ctr: u64,
+    /// When the module-scope counters last went out (`dev_millis`).
+    counters_ms: u64,
 
     /// The ops in flight. A reply's corr names its slot (`inflight_slot`),
     /// which says whom to answer and under what corr.
@@ -1616,6 +1627,7 @@ impl RouterState {
             p.state = LIN_FREE;
         }
         self.fence_starved = false;
+        self.fence_waiting = false;
         self.lin_rejects = 0;
         self.conn_outstanding = [0; FENCE_KEYS];
         self.conn_path = [0; FENCE_KEYS];
@@ -1623,7 +1635,8 @@ impl RouterState {
         self.held = [HeldRequest::empty(); HOLD_SLOTS];
         self.hold_seq = 0;
         self.hold_overflows = 0;
-        self.sweep_ctr = 0;
+        self.sweep_due_ms = u64::MAX;
+        self.swept_ms = 0;
         self.m_routed = 0;
         self.m_range_writes = [0; MAX_TRACKED_RANGES];
         self.hot_key_hash = [[0; HOT_KEY_SLOTS]; MAX_TRACKED_RANGES];
@@ -1640,7 +1653,7 @@ impl RouterState {
         self.op_seq = 0;
         self.m_stale_rejects = 0;
         self.m_map_update_drops = 0;
-        self.step_ctr = 0;
+        self.counters_ms = 0;
         self.inflight.reset();
     }
 }
@@ -1768,6 +1781,7 @@ unsafe fn drain_ingress(
     // A read that must be fenced waits on its channel for a fence slot: it
     // is never served without one, and the anchor sees the backpressure.
     if is_request && !behind_held && wants_fence(router, req) && free_fence_slot(router).is_none() {
+        router.fence_waiting = true;
         return false;
     }
     if !router.ingress_inboxes[inbox].take(&mut src, payload_len, &mut in_buf) {
@@ -2222,6 +2236,7 @@ unsafe fn dispatch_parsed(router: &mut RouterState, protocol: u8, req: &[u8]) ->
         _ => INFLIGHT_TIMEOUT_MS,
     };
     let deadline_ms = dev_millis(sys).wrapping_add(timeout);
+    note_deadline(router, deadline_ms);
     let quorum_durable = group_is_durable(router, kpg_id);
     let scan_epoch = router.routing_epoch as u8;
     let inserted = router.inflight.insert_with(|id| InflightMeta {
@@ -2754,6 +2769,7 @@ unsafe fn help_send(
     h.phase = phase;
     h.corr = corr;
     h.deadline_ms = now.wrapping_add(wait);
+    note_deadline(router, now.wrapping_add(wait));
 }
 
 /// Leave help `slot`'s transaction alone for `ms`.
@@ -2763,6 +2779,7 @@ unsafe fn help_park(router: &mut RouterState, slot: usize, ms: u64) {
     h.phase = HELP_PHASE_PARKED;
     h.corr = 0;
     h.deadline_ms = now.wrapping_add(ms);
+    note_deadline(router, now.wrapping_add(ms));
 }
 
 /// Read the record: a GET, `[key_len:u16][key]`, from this node's store
@@ -3054,9 +3071,18 @@ unsafe fn sweep_inflight_deadlines(router: &mut RouterState) {
         return;
     }
     let now = dev_millis(&*router.syscalls);
+    router.swept_ms = now;
+    // What stays owed notes itself again below, as does any deadline set on
+    // the way.
+    router.sweep_due_ms = u64::MAX;
     for slot in 0..HELP_SLOTS {
         let h = &mut router.helps[slot];
-        if !h.in_use || now < h.deadline_ms {
+        if !h.in_use {
+            continue;
+        }
+        if now < h.deadline_ms {
+            let at = h.deadline_ms;
+            note_deadline(router, at);
             continue;
         }
         if h.phase == HELP_PHASE_PARKED {
@@ -3071,12 +3097,15 @@ unsafe fn sweep_inflight_deadlines(router: &mut RouterState) {
     for slot in 0..MAX_INFLIGHT {
         // An answer still waiting for its port leaves no room for another.
         if answered == MAX_PER_SWEEP || router.resp_stash_len != 0 {
+            // The rest go with the next sweep.
+            note_deadline(router, now);
             break;
         }
         let Some(&meta) = router.inflight.get(slot) else {
             continue;
         };
         if now < meta.deadline_ms {
+            note_deadline(router, meta.deadline_ms);
             continue;
         }
         if meta.path == PATH_FENCE {
@@ -3104,6 +3133,22 @@ unsafe fn sweep_inflight_deadlines(router: &mut RouterState) {
         answer_op(router, slot, result);
         answered += 1;
     }
+}
+
+/// A deadline the next sweep must not pass.
+fn note_deadline(router: &mut RouterState, at_ms: u64) {
+    if at_ms < router.sweep_due_ms {
+        router.sweep_due_ms = at_ms;
+    }
+}
+
+/// When the next sweep is due, if any deadline is owed.
+fn sweep_at_ms(router: &RouterState) -> Option<u64> {
+    (router.sweep_due_ms != u64::MAX).then(|| {
+        router
+            .sweep_due_ms
+            .max(router.swept_ms.saturating_add(SWEEP_SPACING_MS))
+    })
 }
 
 /// Drain the gateway's reject feedback and answer the ops it refused.
@@ -3541,12 +3586,14 @@ unsafe fn drain_read_release(router: &mut RouterState) {
                 return;
             }
             p.state = LIN_FREE;
+            let deadline = dev_millis(sys).wrapping_add(INFLIGHT_TIMEOUT_MS);
             if let Some(meta) =
                 inflight_slot(router, key).and_then(|slot| router.inflight.get_mut(slot))
             {
                 meta.at_worker = true;
-                meta.deadline_ms = dev_millis(sys).wrapping_add(INFLIGHT_TIMEOUT_MS);
+                meta.deadline_ms = deadline;
             }
+            note_deadline(router, deadline);
         } else {
             // Fail closed: the client hears the read could not be made
             // linearizable, never a possibly-stale answer.
@@ -4150,6 +4197,7 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
                 budget -= 1;
                 continue;
             }
+            router.fence_waiting = false;
             let a = drain_ingress(router, router.etcd_in, INGRESS_ETCD, PROTO_ETCD);
             let b = drain_ingress(router, router.redis_in, INGRESS_REDIS, PROTO_REDIS);
             let c = drain_ingress(
@@ -4205,18 +4253,21 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
     }
 
     // Fence releases run every step (bounded, hot path). The deadline sweep
-    // needs only a coarse cadence — every SWEEP_INTERVAL steps (~64 ms at
-    // tick_us=1000) — since deadlines are seconds long.
+    // runs once a deadline is owed, at least `SWEEP_SPACING_MS` apart since
+    // deadlines are seconds long.
+    if router.syscalls.is_null() {
+        return StepReturn::Continue;
+    }
+    // SAFETY: syscalls non-null.
+    let now = unsafe { dev_millis(&*router.syscalls) };
     unsafe {
         drain_map_update(router);
         drain_leader_state(router);
         drain_read_release(router);
-        router.sweep_ctr = router.sweep_ctr.wrapping_add(1);
-        if router.sweep_ctr % SWEEP_INTERVAL == 0 {
+        if sweep_at_ms(router).is_some_and(|at| now >= at) {
             sweep_inflight_deadlines(router);
         }
-        router.step_ctr = router.step_ctr.wrapping_add(1);
-        if router.step_ctr.is_multiple_of(5000) && !router.syscalls.is_null() {
+        if telemetry::counters_due(&*router.syscalls, now, &mut router.counters_ms) {
             telemetry::emit_counters(
                 &*router.syscalls,
                 &[
@@ -4252,9 +4303,50 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
                 ],
             );
         }
+        arm_wake(router, &*router.syscalls, now, budget == 0);
     }
     StepReturn::Continue
 }
 
-/// Cadence of the deadline sweep (see `sweep_ctr`).
-const SWEEP_INTERVAL: u16 = 64;
+/// Arm the next step. Another pass when the drain stopped at its budget, a
+/// bounded drain left an envelope, or a fence slot is free for a read that
+/// waits for one; else the next deadline owed. Requests, answers and
+/// grants wake the router as they arrive; a command or answer waiting for
+/// its port goes when that port drains.
+///
+/// # Safety
+/// `sys` is the router's syscall table.
+unsafe fn arm_wake(router: &RouterState, sys: &SyscallTable, now: u64, budget_spent: bool) {
+    let mut w = Wake::new(now);
+    w.again_if(budget_spent);
+    let stashed = router.kv_stash_count > 0 || router.resp_stash_len != 0;
+    w.again_if(
+        !stashed
+            && (router.fence_waiting || (router.fence_starved && router.read_release_in >= 0))
+            && free_fence_slot(router).is_some(),
+    );
+    w.again_if(
+        readable(sys, router.map_update_in)
+            || readable(sys, router.leader_state_in)
+            || readable(sys, router.read_release_in),
+    );
+    if router.resp_stash_len != 0 {
+        w.after(router.resp_stash_ms, RESP_STASH_WAIT_MS + 1);
+    }
+    if let Some(at) = sweep_at_ms(router) {
+        // A sweep cannot answer while an answer waits for its port: one
+        // already past waits for that drain.
+        if router.resp_stash_len != 0 {
+            w.ahead(at);
+        } else {
+            w.at(at);
+        }
+    }
+    if let Some(at) = telemetry::counters_next_ms(sys, router.counters_ms) {
+        w.at(at);
+    }
+    w.arm(sys);
+}
+
+/// The least time between two deadline sweeps.
+const SWEEP_SPACING_MS: u64 = 64;

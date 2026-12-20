@@ -96,6 +96,10 @@ pub mod telemetry;
 pub mod envelope;
 use envelope::{read_envelope, Chan, Inbox, ENVELOPE_HDR};
 
+#[path = "../../../target/fluxor/clustor-common/wake.rs"]
+pub mod wake;
+use wake::Wake;
+
 use session_worker::session_core::session_ctrl as sc;
 use session_worker::session_core::{placement_event_epoch, worker_id, SessionId, CLASS_WATCH};
 use session_worker::{SessionWorker, WorkerAction, WPHASE_DRAINING};
@@ -125,6 +129,9 @@ const MUTATION_CATCH_UP: usize = 256;
 /// them over (`handle_mutation`).
 const MAX_MATCHES_PER_EVENT: usize = 32;
 const MAX_MATCH_BATCHES: u32 = 64;
+/// Rounds of one envelope per input taken in one step; more waiting step
+/// the module again in the next pass.
+const ROUNDS_PER_STEP: u32 = 64;
 
 #[repr(C)]
 struct RegistryState {
@@ -153,7 +160,7 @@ struct RegistryState {
     worker_ordinal: u8,
 
     // Monotonic counters emitted on the telemetry ring at
-    // a coarse step cadence; ids follow the manifest `[observability]
+    // `telemetry::COUNTERS_PERIOD_MS`; ids follow the manifest `[observability]
     // metrics` order (0=registered, 1=cancelled, 2=resyncs).
     m_registered: u64,
     m_cancelled: u64,
@@ -162,7 +169,8 @@ struct RegistryState {
     m_resyncs: u64,
     /// The watch whose refusal `events_out` has not taken (0: none).
     refusal_owed: u64,
-    step_ctr: u64,
+    /// `dev_millis` of the last module-scope counter emit.
+    counters_ms: u64,
 
     /// Highest revision read off `mutations`: every mutation at or below
     /// it has been matched against the in-service watches — but for one
@@ -217,7 +225,7 @@ impl RegistryState {
         self.m_cancelled = 0;
         self.m_resyncs = 0;
         self.refusal_owed = 0;
-        self.step_ctr = 0;
+        self.counters_ms = 0;
         self.mutation_head = 0;
         self.fan_pending = false;
         self.fan_from = 0;
@@ -1093,47 +1101,64 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
         }
         let sys = &*sys_ptr;
 
-        // Drain at most one envelope per input per tick; the
-        // scheduler ticks again to drain more. A mutation whose fan-out
-        // `events_out` has no room for stays at the head of `mutations`
-        // and goes on next tick (`poll_mutation`).
-        let ctrl = if send_refusal(reg) {
-            read_envelope(&mut reg.ctrl_inbox, sys, reg.ctrl_in, &mut reg.scratch)
-        } else {
-            None
-        };
-        if let Some((mt, len)) = ctrl {
-            let mut tmp = [0u8; SCRATCH_BUF_SIZE];
-            tmp[..len].copy_from_slice(&reg.scratch[..len]);
-            if (0x70..=0x9F).contains(&mt) {
-                handle_session_frame(reg, mt, &tmp[..len]);
-            } else if mt == MSG_WATCH_CTRL {
-                handle_ctrl(reg, &tmp[..len]);
+        // Rounds of at most one envelope per input, so the inputs keep
+        // the order they interleave in; a round that takes nothing ends
+        // the step. A mutation whose fan-out `events_out` has no room for
+        // stays at the head of `mutations` and goes on once the channel
+        // drains (`poll_mutation`).
+        let mut w = Wake::new(dev_millis(sys));
+        let mut rounds = 0u32;
+        loop {
+            if rounds == ROUNDS_PER_STEP {
+                w.again();
+                break;
             }
-        }
-        let _ = poll_mutation(reg);
-        if let Some((mt, len)) = read_envelope(
-            &mut reg.progress_inbox,
-            sys,
-            reg.progress_in,
-            &mut reg.scratch,
-        ) {
-            if mt == MSG_WATCH_PROGRESS {
+            rounds += 1;
+            let mut took = false;
+            let ctrl = if send_refusal(reg) {
+                read_envelope(&mut reg.ctrl_inbox, sys, reg.ctrl_in, &mut reg.scratch)
+            } else {
+                None
+            };
+            if let Some((mt, len)) = ctrl {
+                took = true;
                 let mut tmp = [0u8; SCRATCH_BUF_SIZE];
                 tmp[..len].copy_from_slice(&reg.scratch[..len]);
-                handle_progress_ack(reg, &tmp[..len]);
+                if (0x70..=0x9F).contains(&mt) {
+                    handle_session_frame(reg, mt, &tmp[..len]);
+                } else if mt == MSG_WATCH_CTRL {
+                    handle_ctrl(reg, &tmp[..len]);
+                }
             }
-        }
-        if let Some((mt, len)) = read_envelope(
-            &mut reg.epoch_events_inbox,
-            sys,
-            reg.epoch_events_in,
-            &mut reg.scratch,
-        ) {
-            if mt == MSG_PLACEMENT_EPOCH_EVENT {
-                let mut tmp = [0u8; SCRATCH_BUF_SIZE];
-                tmp[..len].copy_from_slice(&reg.scratch[..len]);
-                handle_epoch_event(reg, mt, &tmp[..len]);
+            took |= poll_mutation(reg);
+            if let Some((mt, len)) = read_envelope(
+                &mut reg.progress_inbox,
+                sys,
+                reg.progress_in,
+                &mut reg.scratch,
+            ) {
+                took = true;
+                if mt == MSG_WATCH_PROGRESS {
+                    let mut tmp = [0u8; SCRATCH_BUF_SIZE];
+                    tmp[..len].copy_from_slice(&reg.scratch[..len]);
+                    handle_progress_ack(reg, &tmp[..len]);
+                }
+            }
+            if let Some((mt, len)) = read_envelope(
+                &mut reg.epoch_events_inbox,
+                sys,
+                reg.epoch_events_in,
+                &mut reg.scratch,
+            ) {
+                took = true;
+                if mt == MSG_PLACEMENT_EPOCH_EVENT {
+                    let mut tmp = [0u8; SCRATCH_BUF_SIZE];
+                    tmp[..len].copy_from_slice(&reg.scratch[..len]);
+                    handle_epoch_event(reg, mt, &tmp[..len]);
+                }
+            }
+            if !took {
+                break;
             }
         }
 
@@ -1147,13 +1172,13 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
             i += 1;
         }
 
-        reg.step_ctr = reg.step_ctr.wrapping_add(1);
-        if reg.step_ctr.is_multiple_of(5000) && !reg.syscalls.is_null() {
-            telemetry::emit_counters(
-                &*reg.syscalls,
-                &[reg.m_registered, reg.m_cancelled, reg.m_resyncs],
-            );
+        if telemetry::counters_due(sys, w.now(), &mut reg.counters_ms) {
+            telemetry::emit_counters(sys, &[reg.m_registered, reg.m_cancelled, reg.m_resyncs]);
         }
+        if let Some(at) = telemetry::counters_next_ms(sys, reg.counters_ms) {
+            w.at(at);
+        }
+        w.arm(sys);
     }
     StepReturn::Continue
 }

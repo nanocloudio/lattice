@@ -211,6 +211,26 @@ impl<const N: usize> KvCall<N> {
         }
     }
 
+    /// When [`Self::step`] next has something to do, on the clock it is
+    /// given: the write of a request that is due, or the retry of one sent
+    /// and not answered. `written` is false when the channel refused the
+    /// last write: a due write then waits for the channel's room, not the
+    /// clock. `None` while nothing is in flight.
+    pub fn due_ms(&self, written: bool) -> Option<u64> {
+        match self.state {
+            State::Idle => None,
+            State::Due { at } => written.then_some(at),
+            State::Sent { at } => Some(at.saturating_add(ATTEMPT_MS)),
+        }
+    }
+
+    /// Whether the write [`pump`] owed at `now_ms` is still unwritten: asked
+    /// right after the pump, the channel refused it (and its drain wakes the
+    /// caller).
+    pub fn write_refused(&self, now_ms: u64) -> bool {
+        matches!(self.state, State::Due { at } if now_ms >= at)
+    }
+
     /// The whole envelope to write.
     pub fn frame(&self) -> &[u8] {
         self.frame.get(..self.len).unwrap_or(&[])

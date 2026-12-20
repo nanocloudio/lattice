@@ -303,12 +303,11 @@ pub const CHANGE_LOG_DEFAULT: usize = 256 * 1024;
 pub const ENTRY_BODY_MAX: usize = kv_large::ENTRY_BODY_MAX;
 /// Writes a replica holds undecided for its callers at once.
 pub const PENDING_WRITES: usize = 32;
-/// Steps a proposal goes unanswered before it is offered again (the
-/// worker steps at the graph's tick: 2 s at 1 kHz).
-pub const REOFFER_STEPS: u32 = 2000;
-/// Steps a write goes unasked before it is let go (one in the log is let
-/// go only once decided).
-pub const IDLE_STEPS: u32 = 60_000;
+/// Milliseconds a proposal goes unanswered before it is offered again.
+pub const REOFFER_MS: u32 = 2000;
+/// Milliseconds a write goes unasked before it is let go (one in the log
+/// is let go only once decided).
+pub const IDLE_MS: u32 = 60_000;
 /// A single store's write answers held for their callers at once
 /// ([`Provider::answers`]): one for each caller writing at the same time.
 /// Full, a new write is not taken (`IN_PROGRESS`) until one is collected or
@@ -618,6 +617,16 @@ pub struct Provider {
     stage: Stage,
     /// Injected read waits (test only; off unless configured).
     fault: Fault,
+    /// The worker's clock, in ms (wrapping), as [`Provider::set_clock`]
+    /// last set it: what the idle and re-offer ages are measured on.
+    clock_ms: u32,
+    /// A call took work that only the worker's step moves on (a write to
+    /// settle or offer): the worker asks to be stepped, and clears it.
+    pub owed_step: bool,
+    /// The log was last seen with a record pending: the call that sees it
+    /// settle owes the worker a step, which takes the record's keys to
+    /// subscribers (they are not taken while it is pending).
+    log_waiting: bool,
 }
 
 /// TEST-ONLY fault injection: reads answered `RETRY`, as a board's store
@@ -661,8 +670,8 @@ pub struct Provider {
 /// must answer `RETRY`.
 ///
 /// `hold`: every single-store write applied keeps the log pending for
-/// this many further worker steps, so another caller's write lands between
-/// the write and its re-ask (the board's device holding the record).
+/// this many further ms, so another caller's write lands between the write
+/// and its re-ask (the board's device holding the record).
 #[derive(Clone, Copy)]
 struct Fault {
     every: u32,
@@ -672,9 +681,11 @@ struct Fault {
     busy: bool,
     /// A busy step reaches the store rather than ending at dispatch.
     deep: bool,
-    /// Steps a write's log record is held pending, and those left of it.
+    /// Milliseconds a write's log record is held pending, whether one is
+    /// held now, and the clock it is held until.
     hold: u32,
-    held: u32,
+    holding: bool,
+    held_until: u32,
     /// Reads a busy step met by injection (telemetry): at dispatch, each
     /// one answered `RETRY`; in the store, each one sent there.
     injected: u32,
@@ -686,7 +697,8 @@ const NO_FAULT: Fault = Fault {
     busy: false,
     deep: false,
     hold: 0,
-    held: 0,
+    holding: false,
+    held_until: 0,
     injected: 0,
 };
 
@@ -709,8 +721,8 @@ struct Answer {
     /// The decision (0, or the answer), and the revision a success is at.
     rc: i32,
     rev: u64,
-    /// Steps since it was decided or last asked for.
-    idle: u32,
+    /// The clock (ms) when it was decided or last asked for.
+    asked_ms: u32,
     caller: [u8; 8],
     id: Hash,
 }
@@ -720,7 +732,7 @@ const NO_ANSWER: Answer = Answer {
     durable: false,
     rc: 0,
     rev: 0,
-    idle: 0,
+    asked_ms: 0,
     caller: [0; 8],
     id: [0u8; HASH_LEN],
 };
@@ -741,9 +753,9 @@ struct Ident {
     key_len: u8,
     len: u64,
     check: [u64; 2],
-    /// Steps since it was last asked (the least recently asked is the one
-    /// a new caller's request replaces).
-    idle: u32,
+    /// The clock (ms) when it was last asked (the least recently asked is
+    /// the one a new caller's request replaces).
+    asked_ms: u32,
     id: Hash,
 }
 
@@ -759,7 +771,7 @@ const NO_IDENT: Ident = Ident {
     key_len: 0,
     len: 0,
     check: [0; 2],
-    idle: 0,
+    asked_ms: 0,
     id: [0u8; HASH_LEN],
 };
 
@@ -822,6 +834,9 @@ impl Provider {
             m_ident_hashed: 0,
             stage: NO_STAGE,
             fault: NO_FAULT,
+            clock_ms: 0,
+            owed_step: false,
+            log_waiting: false,
         }
     }
 
@@ -847,41 +862,100 @@ impl Provider {
         self.fault.deep = deep;
     }
 
-    /// TEST ONLY: keep the log pending `steps` worker steps after each
-    /// single-store write (see [`Fault`]). 0 is off.
-    pub fn fault_log_hold_steps(&mut self, steps: u32) {
-        self.fault.hold = steps;
-        self.fault.held = 0;
+    /// TEST ONLY: keep the log pending `ms` after each single-store write
+    /// (see [`Fault`]). 0 is off.
+    pub fn fault_log_hold_ms(&mut self, ms: u32) {
+        self.fault.hold = ms;
+        self.fault.holding = false;
+    }
+
+    /// The worker's clock now, in ms (`dev_millis`, wrapping): set before
+    /// every step and every call, so what a call records is measured on
+    /// the same clock the step ages it on.
+    pub fn set_clock(&mut self, now_ms: u32) {
+        self.clock_ms = now_ms;
+        self.rep.now_ms = now_ms;
     }
 
     /// The worker has stepped: the next step is busy or clear, a held log
-    /// record is a step nearer settling, and an answer nobody asks for a
-    /// step nearer expiring.
+    /// record that has waited its time is released, and an answer nobody
+    /// has asked for in [`IDLE_MS`] goes.
     pub fn step(&mut self) {
         self.epoch = self.epoch.wrapping_add(1).max(1);
         self.walk_left = WALK_STEP_BUDGET;
         self.prio_pending = 0;
+        let now = self.clock_ms;
         let f = &mut self.fault;
         if f.every != 0 {
             f.steps = f.steps.wrapping_add(1);
             f.busy = f.steps.is_multiple_of(f.every);
         }
-        f.held = f.held.saturating_sub(1);
-        self.idents.each_mut(|x| {
-            if x.used {
-                x.idle = x.idle.saturating_add(1);
-            }
-        });
+        if f.holding && now.wrapping_sub(f.held_until) as i32 >= 0 {
+            f.holding = false;
+        }
         self.answers.each_mut(|x| {
-            if x.used {
-                x.idle = x.idle.saturating_add(1);
-                if x.idle > IDLE_STEPS {
-                    // Its caller stopped asking: the write stands (it is in
-                    // the log), only its answer goes uncollected.
-                    *x = NO_ANSWER;
-                }
+            if x.used && now.wrapping_sub(x.asked_ms) > IDLE_MS {
+                // Its caller stopped asking: the write stands (it is in the
+                // log), only its answer goes uncollected.
+                *x = NO_ANSWER;
             }
         });
+    }
+
+    /// Work only a step moves on, there now: an injected busy step to end, a
+    /// refused reader to ring again, a gap or change-log entries to ring
+    /// subscribers for, and (`can_propose`: the log's channel took the
+    /// last proposal) a replica's registration, writes and chunks to offer.
+    pub fn step_owed(&self, can_propose: bool) -> bool {
+        if self.fault.busy || self.reg.deferred != SUB_NIL || self.gap_ringing {
+            return true;
+        }
+        if self.ring.attached() && self.opened && self.ring.tip().at > self.pump_at.at {
+            return true;
+        }
+        let rep = &self.rep;
+        if !can_propose || !rep.on || rep.superseded {
+            return false;
+        }
+        (!rep.registered && !rep.register_offered)
+            || rep
+                .writes
+                .iter()
+                .any(|x| x.state == W_PROPOSED && !x.offered)
+            || rep.chunks.iter().any(|c| c.used && !c.offered)
+    }
+
+    /// Milliseconds until the provider's next deadline on the clock (0:
+    /// past): a held log record's release, and a replica's re-offer of a
+    /// registration, writes or chunks the log has not taken. `None` with
+    /// none pending.
+    pub fn due_in_ms(&self) -> Option<u32> {
+        let now = self.clock_ms;
+        let mut due: Option<u32> = None;
+        let mut at = |deadline: u32| {
+            let d = (deadline.wrapping_sub(now) as i32).max(0) as u32;
+            due = Some(due.map_or(d, |x| x.min(d)));
+        };
+        if self.fault.holding {
+            at(self.fault.held_until);
+        }
+        let rep = &self.rep;
+        if rep.on && !rep.superseded {
+            if !rep.registered && rep.register_offered {
+                at(rep.register_at.wrapping_add(REOFFER_MS));
+            }
+            if rep
+                .writes
+                .iter()
+                .any(|x| x.state == W_PROPOSED && x.offered)
+            {
+                at(rep.progress_at.wrapping_add(REOFFER_MS));
+            }
+            if rep.chunks.iter().any(|c| c.used && c.offered) {
+                at(rep.chunk_progress_at.wrapping_add(REOFFER_MS));
+            }
+        }
+        due
     }
 
     /// Reads answered `RETRY` by injection, and whether it is on.
@@ -1080,7 +1154,13 @@ impl Provider {
             held: held as u32,
             in_log: in_log as u32,
             uploaded: if r.upload_for != 0 { r.upload.fed() } else { 0 },
-            step: r.step,
+            upload_age: if r.upload_for != 0 {
+                r.now_ms.wrapping_sub(r.upload_at)
+            } else {
+                0
+            },
+            handovers: r.handovers,
+            now_ms: r.now_ms,
             reg_tries: r.reg_tries,
             reg_sent: r.reg_sent,
             reg_seen: r.reg_seen,
@@ -1088,7 +1168,7 @@ impl Provider {
             chunks_held: r.chunks.iter().filter(|c| c.used).count() as u32,
             chunks_offered: r.chunks.iter().filter(|c| c.used && c.offered).count() as u32,
             chunk_refused: r.chunk_refused,
-            chunk_idle: r.step.wrapping_sub(r.chunk_progress_at),
+            chunk_idle: r.now_ms.wrapping_sub(r.chunk_progress_at),
         }
     }
 }
@@ -1103,16 +1183,21 @@ pub struct ReplicaReport {
     /// Writes held for callers, and of them those in the log.
     pub held: u32,
     pub in_log: u32,
-    /// Bytes of the value being uploaded fed so far (0: none).
+    /// Bytes of the value being uploaded fed so far (0: none), the ms
+    /// since it began, and the uploads taken over from a write its caller
+    /// stopped asking for.
     pub uploaded: u64,
-    /// Origin steps taken, and registration as counted in `Replication`.
-    pub step: u32,
+    pub upload_age: u32,
+    pub handovers: u32,
+    /// The replica's clock (ms), and registration as counted in
+    /// `Replication`.
+    pub now_ms: u32,
     pub reg_tries: u32,
     pub reg_sent: u32,
     pub reg_seen: u32,
     pub reg_miss: u32,
     /// The upload's chunks in flight, and of them those offered; chunk
-    /// applies this replica saw refused; steps since one last applied.
+    /// applies this replica saw refused; ms since one last applied.
     pub chunks_held: u32,
     pub chunks_offered: u32,
     pub chunk_refused: u32,
@@ -1774,8 +1859,8 @@ fn obj_put<B: Backend>(
 ///   not taken (`IN_PROGRESS`) — never by dropping one of theirs.
 /// - An answer goes when its caller collects it; when that caller asks a
 ///   different write, which is taken (a caller asks one write at a time:
-///   it has stopped asking for the old one); or after [`IDLE_STEPS`]
-///   steps unasked ([`Provider::step`]). The write stands either way (it is
+///   it has stopped asking for the old one); or after [`IDLE_MS`]
+///   unasked ([`Provider::step`]). The write stands either way (it is
 ///   in the log); only its answer goes uncollected, and the same request
 ///   asked after that is a new write.
 fn local_write<B: Backend, F: FnOnce(&mut Provider, &mut B, &Hash) -> Result<(), i32>>(
@@ -1787,8 +1872,9 @@ fn local_write<B: Backend, F: FnOnce(&mut Provider, &mut B, &Hash) -> Result<(),
     let caller = b.caller();
     let id = identity(pv, b, caller, w);
     if let Some(k) = pv.answers.position(|x| x.used && x.id == id) {
+        let now = pv.clock_ms;
         let durable = pv.answers.get_mut(k).is_none_or(|x| {
-            x.idle = 0;
+            x.asked_ms = now;
             x.durable
         });
         if !durable {
@@ -1842,7 +1928,13 @@ fn local_write<B: Backend, F: FnOnce(&mut Provider, &mut B, &Hash) -> Result<(),
             *x = NO_ANSWER;
         }
     });
-    pv.fault.held = pv.fault.hold;
+    if pv.fault.hold != 0 {
+        pv.fault.holding = true;
+        pv.fault.held_until = pv.clock_ms.wrapping_add(pv.fault.hold);
+    }
+    // Taken: its record settles, and its answer is collected, as the
+    // worker steps.
+    pv.owed_step = true;
     if log_pending(pv, b) {
         let Some(slot) = pv.answers.get_mut(room) else {
             return IN_PROGRESS;
@@ -1852,7 +1944,7 @@ fn local_write<B: Backend, F: FnOnce(&mut Provider, &mut B, &Hash) -> Result<(),
             durable: false,
             rc,
             rev: b.revision(),
-            idle: 0,
+            asked_ms: pv.clock_ms,
             caller,
             id,
         };
@@ -1867,9 +1959,18 @@ fn local_write<B: Backend, F: FnOnce(&mut Provider, &mut B, &Hash) -> Result<(),
 
 /// Whether the store's log holds a record not yet durable (asking it on),
 /// or one an injected hold keeps (test only, see [`Fault`]).
-fn log_pending<B: Backend>(pv: &Provider, b: &mut B) -> bool {
-    let pending = b.log_pending();
-    pending || pv.fault.held > 0
+///
+/// Seen to settle after it was seen pending, inside a caller's call, it
+/// owes the worker a step: the record's keys reach subscribers only then.
+fn log_pending<B: Backend>(pv: &mut Provider, b: &mut B) -> bool {
+    let pending = b.log_pending() || pv.fault.holding;
+    if pending {
+        pv.log_waiting = true;
+    } else if pv.log_waiting {
+        pv.log_waiting = false;
+        pv.owed_step = true;
+    }
+    pending
 }
 
 /// The log has settled: every answer held is durable.
@@ -3658,13 +3759,15 @@ fn hist_page<B: Backend>(
 // covered by the next position marker (`origin_position`), and collected
 // by the ask after. Writes are offered in seq order, at most `WINDOW` of
 // them in the log at once; one found lost — a later one applied as a gap,
-// or nothing applied for `REOFFER_STEPS` — is offered again with every
+// or nothing applied for `REOFFER_MS` — is offered again with every
 // write after it, and the origin record makes a second offer of an
 // applied one nothing.
 //
+// One large value uploads at a time; a write its caller stopped asking for
+// gives the upload up to the next one asked (`Replication::upload_free`).
 // A large value's chunks are offered `CHUNK_WINDOW` at a time, each held
 // until it has applied here and offered again (in upload order) when none
-// has for `REOFFER_STEPS`; its manifest is offered once every chunk has
+// has for `REOFFER_MS`; its manifest is offered once every chunk has
 // applied. The windows keep a replica within its share of what a leader
 // takes in at once: a leader that has too much uncommitted drops what it
 // is relayed, and the windows make such a loss cost one offer again.
@@ -3702,8 +3805,8 @@ struct Write {
     /// The caller and the request it is.
     id: Hash,
     seq: u32,
-    /// Steps since its caller last asked.
-    idle: u32,
+    /// The clock (ms) when its caller last asked.
+    asked_ms: u32,
     /// Refused here, never proposed: the answer (0: none).
     refused: i32,
     outcome: Outcome,
@@ -3723,7 +3826,7 @@ const NO_WRITE: Write = Write {
     offered: false,
     id: [0; HASH_LEN],
     seq: 0,
-    idle: 0,
+    asked_ms: 0,
     refused: 0,
     outcome: NO_OUTCOME,
     index: 0,
@@ -3763,7 +3866,7 @@ struct Replication {
     registered: bool,
     /// Another process registered this replica's id.
     superseded: bool,
-    /// A registration has been offered, last at step `register_at`.
+    /// A registration has been offered, last at `register_at`.
     register_offered: bool,
     register_at: u32,
     /// Registration, counted (telemetry): offers tried, offers the log
@@ -3779,15 +3882,20 @@ struct Replication {
     next_seq: u32,
     /// The highest seq of this incarnation applied here.
     hwm: u32,
-    step: u32,
-    /// The step the log last took one of this replica's writes (or one
-    /// was first offered).
+    /// The worker's clock, in ms ([`Provider::set_clock`]): what the
+    /// `*_at` marks below are readings of.
+    now_ms: u32,
+    /// When the log last took one of this replica's writes (or one was
+    /// first offered).
     progress_at: u32,
     /// Writes were offered again since the log last took one.
     reoffered: bool,
-    /// The write the builder uploads for (index + 1; 0: none).
+    /// The write the builder uploads for (index + 1; 0: none), when it
+    /// began, and how often one waiting took it over (telemetry).
     upload_for: u8,
-    /// Its chunks in flight, the next one's place, and the step one last
+    upload_at: u32,
+    handovers: u32,
+    /// Its chunks in flight, the next one's place, and when one last
     /// applied here (or was first offered).
     chunks: [Chunk; CHUNK_WINDOW],
     chunk_ord: u32,
@@ -3812,10 +3920,12 @@ const NO_REPLICATION: Replication = Replication {
     chunk_refused: 0,
     next_seq: 0,
     hwm: 0,
-    step: 0,
+    now_ms: 0,
     progress_at: 0,
     reoffered: false,
     upload_for: 0,
+    upload_at: 0,
+    handovers: 0,
     chunks: [NO_CHUNK; CHUNK_WINDOW],
     chunk_ord: 0,
     chunk_progress_at: 0,
@@ -3838,6 +3948,26 @@ impl Replication {
         for c in self.chunks.iter_mut() {
             c.used = false;
         }
+    }
+
+    /// Whether the builder is free for another write, taking it from one
+    /// whose caller has stopped asking. An upload moves only when its
+    /// write is asked, so one its caller gave up on (a request asked again
+    /// with another value is another write) holds every other back. Not
+    /// asked for as long as its chunks are given to apply, it is taken
+    /// for given up: it returns to the queue, and asked again it starts
+    /// over, the chunks already stored costing nothing.
+    fn upload_free(&mut self) -> bool {
+        let Some(h) = (self.upload_for as usize).checked_sub(1) else {
+            return true;
+        };
+        if self.now_ms.wrapping_sub(self.writes[h].asked_ms) < REOFFER_MS {
+            return false;
+        }
+        self.writes[h].state = W_QUEUED;
+        self.handovers = self.handovers.wrapping_add(1);
+        self.end_upload();
+        true
     }
 
     /// Refuse write `i` here, with `rc`.
@@ -3878,7 +4008,7 @@ impl Replication {
             x.offered = false;
         }
         self.reoffered = true;
-        self.progress_at = self.step;
+        self.progress_at = self.now_ms;
     }
 }
 
@@ -3918,7 +4048,7 @@ fn replicated_write<B: Backend>(pv: &mut Provider, b: &mut B, w: &WriteArgs<'_>)
             i
         }
     };
-    rep.writes[i].idle = 0;
+    rep.writes[i].asked_ms = rep.now_ms;
     advance(rep, b, i, w);
     offer(rep, b);
     let x = &rep.writes[i];
@@ -3972,9 +4102,10 @@ fn identity<B: Backend>(pv: &mut Provider, b: &mut B, caller: [u8; 8], w: &Write
             && x.check == check
             && x.key.get(..x.key_len as usize) == Some(w.key)
     };
+    let now = pv.clock_ms;
     if let Some(k) = pv.idents.position(|x| same(x)) {
         if let Some(x) = pv.idents.get_mut(k) {
-            x.idle = 0;
+            x.asked_ms = now;
             return x.id;
         }
     }
@@ -3989,7 +4120,9 @@ fn identity<B: Backend>(pv: &mut Provider, b: &mut B, caller: [u8; 8], w: &Write
                     .take(&mut alloc, NO_IDENT, |x| x.used)
                     // The heap holds no more: the longest unasked goes.
                     .or_else(|| {
-                        (0..pv.idents.len()).max_by_key(|&k| pv.idents.get(k).map_or(0, |x| x.idle))
+                        (0..pv.idents.len()).max_by_key(|&k| {
+                            pv.idents.get(k).map_or(0, |x| now.wrapping_sub(x.asked_ms))
+                        })
                     })
             }
         };
@@ -4006,7 +4139,7 @@ fn identity<B: Backend>(pv: &mut Provider, b: &mut B, caller: [u8; 8], w: &Write
                 key_len: w.key.len() as u8,
                 len: value.len() as u64,
                 check,
-                idle: 0,
+                asked_ms: now,
                 id,
             };
             copy(&mut x.key, w.key);
@@ -4101,7 +4234,7 @@ fn advance<B: Backend>(rep: &mut Replication, b: &mut B, i: usize, w: &WriteArgs
             }
             (None, Some(v)) => {
                 // One value uploads at a time.
-                if rep.upload_for != 0 {
+                if !rep.upload_free() {
                     return;
                 }
                 if !rep.upload.start(v.len() as u64) {
@@ -4110,7 +4243,8 @@ fn advance<B: Backend>(rep: &mut Replication, b: &mut B, i: usize, w: &WriteArgs
                 }
                 rep.end_upload();
                 rep.upload_for = (i + 1) as u8;
-                rep.chunk_progress_at = rep.step;
+                rep.upload_at = rep.now_ms;
+                rep.chunk_progress_at = rep.now_ms;
                 rep.writes[i].state = W_UPLOAD;
             }
         }
@@ -4242,7 +4376,7 @@ fn offer<B: Backend>(rep: &mut Replication, b: &mut B) {
         }
         rep.writes[i].offered = true;
         if !waiting {
-            rep.progress_at = rep.step;
+            rep.progress_at = rep.now_ms;
         }
     }
 }
@@ -4308,7 +4442,7 @@ pub fn origin_applied(pv: &mut Provider, a: &origin::Applied) {
             ..
         } if rep.registered && replica == rep.replica && inc == rep.inc => {
             rep.hwm = rep.hwm.max(seq);
-            rep.progress_at = rep.step;
+            rep.progress_at = rep.now_ms;
             rep.reoffered = false;
             took(rep, seq, outcome);
         }
@@ -4323,7 +4457,7 @@ pub fn origin_applied(pv: &mut Provider, a: &origin::Applied) {
             for c in rep.chunks.iter_mut() {
                 if c.used && c.body.get(..HASH_LEN) == Some(&hash[..]) {
                     c.used = false;
-                    rep.chunk_progress_at = rep.step;
+                    rep.chunk_progress_at = rep.now_ms;
                 }
             }
         }
@@ -4420,21 +4554,22 @@ pub fn origin_resync(pv: &mut Provider, rec: Option<&Record>, term: u64, index: 
 }
 
 /// Once a step, on a replica: register, offer again what the log has
-/// not taken in `REOFFER_STEPS`, offer what waits, and let go of writes
-/// nobody asks for.
+/// not taken in [`REOFFER_MS`], offer what waits, and let go of writes
+/// nobody has asked for in [`IDLE_MS`].
 pub fn origin_step<B: Backend>(pv: &mut Provider, b: &mut B) {
     let rep = &mut pv.rep;
     if !rep.on || rep.superseded {
         return;
     }
-    rep.step = rep.step.wrapping_add(1);
+    let now = rep.now_ms;
     for k in 0..PENDING_WRITES {
         let x = &mut rep.writes[k];
         if x.state == W_FREE {
             continue;
         }
-        x.idle = x.idle.saturating_add(1);
-        if x.idle > IDLE_STEPS && matches!(x.state, W_QUEUED | W_UPLOAD | W_DECIDED) {
+        if now.wrapping_sub(x.asked_ms) > IDLE_MS
+            && matches!(x.state, W_QUEUED | W_UPLOAD | W_DECIDED)
+        {
             if rep.upload_for as usize == k + 1 {
                 rep.end_upload();
             }
@@ -4448,32 +4583,32 @@ pub fn origin_step<B: Backend>(pv: &mut Provider, b: &mut B) {
         rep.register_offered = false;
         rep.nonce = rep.nonce.wrapping_add(1);
     }
-    let since_register = rep.step.wrapping_sub(rep.register_at);
-    if !rep.registered && (!rep.register_offered || since_register >= REOFFER_STEPS) {
+    let since_register = rep.now_ms.wrapping_sub(rep.register_at);
+    if !rep.registered && (!rep.register_offered || since_register >= REOFFER_MS) {
         let corr = origin::corr(rep.replica, 0, 0);
         rep.reg_tries = rep.reg_tries.wrapping_add(1);
         if b.propose(KV_OP_ORIGIN_REGISTER, corr, &[&rep.nonce.to_le_bytes()]) {
             rep.reg_sent = rep.reg_sent.wrapping_add(1);
             rep.register_offered = true;
-            rep.register_at = rep.step;
+            rep.register_at = rep.now_ms;
         }
     }
     let waiting = rep
         .writes
         .iter()
         .any(|x| x.state == W_PROPOSED && x.offered);
-    if waiting && rep.step.wrapping_sub(rep.progress_at) >= REOFFER_STEPS {
+    if waiting && rep.now_ms.wrapping_sub(rep.progress_at) >= REOFFER_MS {
         rep.reoffer();
     }
     offer(rep, b);
     // Chunks in flight that none of has applied for a while: offered
     // again, in upload order.
     let chunk_waiting = rep.chunks.iter().any(|c| c.used && c.offered);
-    if chunk_waiting && rep.step.wrapping_sub(rep.chunk_progress_at) >= REOFFER_STEPS {
+    if chunk_waiting && rep.now_ms.wrapping_sub(rep.chunk_progress_at) >= REOFFER_MS {
         for c in rep.chunks.iter_mut().filter(|c| c.used) {
             c.offered = false;
         }
-        rep.chunk_progress_at = rep.step;
+        rep.chunk_progress_at = rep.now_ms;
     }
     offer_chunks(rep, b);
 }

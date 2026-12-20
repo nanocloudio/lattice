@@ -82,8 +82,8 @@ pub const NO_WORKER_IDX: u8 = 0xFF;
 /// 47-byte define head, 256-byte span: 306) — or a burst of keepalives.
 pub const HOLD_BYTES: usize = 320;
 
-/// Ticks a handoff phase may wait before the anchor refuses it.
-pub const HANDOFF_DEADLINE_TICKS: u32 = 2000;
+/// Milliseconds a handoff phase may wait before the anchor refuses it.
+pub const HANDOFF_DEADLINE_MS: u64 = 2000;
 /// `deadline_ms` carried on DRAIN.
 pub const DRAIN_DEADLINE_MS: u32 = 1000;
 
@@ -143,8 +143,9 @@ pub struct AnchorSession {
     pub forwarded: u64,
     /// Envelopes relayed from the worker to the client for this session.
     pub relayed: u64,
-    /// Ticks left in the current wait; 0 = no deadline armed.
-    pub deadline: u32,
+    /// When the current wait ends, on the anchor's millisecond clock
+    /// ([`SessionAnchor::set_now`]); 0 = no deadline armed.
+    pub deadline: u64,
     /// Outstanding directory request, 0 = none.
     pub dir_req: u64,
     /// Detach reason to report once DETACHED lands.
@@ -271,6 +272,8 @@ pub struct SessionAnchor<const N: usize> {
     pub last_moved: u16,
     pub last_stayed: u16,
     dir_seq: u64,
+    /// The module's millisecond clock as of its current step.
+    now_ms: u64,
     scratch: [u8; FRAME_SCRATCH],
 }
 
@@ -291,8 +294,65 @@ impl<const N: usize> SessionAnchor<N> {
             last_moved: 0,
             last_stayed: 0,
             dir_seq: 0,
+            now_ms: 0,
             scratch: [0; FRAME_SCRATCH],
         }
+    }
+
+    /// The module's millisecond clock (`dev_millis`) for this step: what
+    /// handoff deadlines are set from and measured against.
+    pub fn set_now(&mut self, now_ms: u64) {
+        self.now_ms = now_ms;
+    }
+
+    /// The clock last given to [`Self::set_now`].
+    pub fn now_ms(&self) -> u64 {
+        self.now_ms
+    }
+
+    /// A deadline [`HANDOFF_DEADLINE_MS`] from now; never 0, which means
+    /// none.
+    fn handoff_deadline(&self) -> u64 {
+        self.now_ms.saturating_add(HANDOFF_DEADLINE_MS).max(1)
+    }
+
+    /// When [`Self::step`] next has work: the earliest handoff deadline,
+    /// or now while a relocation can start its next session's handoff.
+    /// `None` while every session waits on a frame alone.
+    pub fn next_due_ms(&self) -> Option<u64> {
+        let mut due = self
+            .sessions
+            .iter()
+            .filter(|s| s.in_use && s.deadline != 0)
+            .map(|s| s.deadline)
+            .min();
+        if self.relocation_ready() {
+            due = Some(self.now_ms);
+        }
+        due
+    }
+
+    /// A relocation is under way and no session is mid-handoff: the next
+    /// [`Self::step`] starts the next session's move or finishes it.
+    fn relocation_ready(&self) -> bool {
+        if !self.relocating()
+            || self
+                .sessions
+                .iter()
+                .any(|s| s.in_use && s.standby != NO_WORKER_IDX)
+        {
+            return false;
+        }
+        let source = 1 - self.relocate_to;
+        // A session left to move, or none left and none still coming back
+        // from a refusal (that one's frame or deadline steps the anchor).
+        self.sessions.iter().any(|s| {
+            s.in_service() && s.worker == source && s.retiring == NO_WORKER_IDX && !s.reloc_skip
+        }) || !self.sessions.iter().any(|s| {
+            s.in_use
+                && s.worker == source
+                && matches!(s.phase, APHASE_REFUSE_WAIT | APHASE_RESUME_WAIT)
+        })
     }
 
     pub fn init(&mut self, anchor_id: AnchorId, worker_wired: [bool; WORKERS], dir_wired: bool) {
@@ -314,6 +374,7 @@ impl<const N: usize> SessionAnchor<N> {
         self.last_moved = 0;
         self.last_stayed = 0;
         self.dir_seq = 0;
+        self.now_ms = 0;
     }
 
     pub fn find(&self, session_id: &SessionId) -> Option<usize> {
@@ -533,7 +594,7 @@ impl<const N: usize> SessionAnchor<N> {
         s.stream = stream;
         s.worker = self.active_worker;
         s.phase = APHASE_ATTACH_WAIT;
-        s.deadline = HANDOFF_DEADLINE_TICKS;
+        s.deadline = self.handoff_deadline();
         self.sessions[idx] = s;
 
         let hint = if self.worker_known[w] {
@@ -706,7 +767,7 @@ impl<const N: usize> SessionAnchor<N> {
         self.sessions[idx].standby = NO_WORKER_IDX;
         self.sessions[idx].retiring = NO_WORKER_IDX;
         self.sessions[idx].detach_reason = reason;
-        self.sessions[idx].deadline = HANDOFF_DEADLINE_TICKS;
+        self.sessions[idx].deadline = self.handoff_deadline();
         self.sessions[idx].hold_len = 0;
     }
 
@@ -752,7 +813,7 @@ impl<const N: usize> SessionAnchor<N> {
         }
         self.sessions[idx].standby = standby;
         self.sessions[idx].phase = APHASE_DRAIN_WAIT;
-        self.sessions[idx].deadline = HANDOFF_DEADLINE_TICKS;
+        self.sessions[idx].deadline = self.handoff_deadline();
         true
     }
 
@@ -779,7 +840,7 @@ impl<const N: usize> SessionAnchor<N> {
         }
         self.send_resume(sink, s.worker, &sid, epoch);
         self.sessions[idx].phase = APHASE_REFUSE_WAIT;
-        self.sessions[idx].deadline = HANDOFF_DEADLINE_TICKS;
+        self.sessions[idx].deadline = self.handoff_deadline();
         if self.relocating() {
             self.sessions[idx].reloc_skip = true;
             self.relocate_stayed = self.relocate_stayed.wrapping_add(1);
@@ -787,18 +848,17 @@ impl<const N: usize> SessionAnchor<N> {
         AnchorAction::None
     }
 
-    /// One tick: age deadlines and drive a relocation. Returns at most
-    /// one action.
+    /// One step at the clock [`Self::set_now`] gave: fire passed deadlines
+    /// and drive a relocation. Returns at most one action; what is left
+    /// [`Self::next_due_ms`] reports.
     pub fn step(&mut self, sink: &mut impl FnMut(Target, u8, &[u8]) -> bool) -> AnchorAction {
         // Deadlines.
         for idx in 0..N {
-            if !self.sessions[idx].in_use || self.sessions[idx].deadline == 0 {
+            let deadline = self.sessions[idx].deadline;
+            if !self.sessions[idx].in_use || deadline == 0 || self.now_ms < deadline {
                 continue;
             }
-            self.sessions[idx].deadline -= 1;
-            if self.sessions[idx].deadline != 0 {
-                continue;
-            }
+            self.sessions[idx].deadline = 0;
             match self.sessions[idx].phase {
                 APHASE_ATTACH_WAIT => {
                     let reason = sc::STATUS_NOT_READY;
@@ -925,7 +985,7 @@ impl<const N: usize> SessionAnchor<N> {
             }
             sc::MSG_SC_DRAINED if s.phase == APHASE_DRAIN_WAIT && from_worker => {
                 self.sessions[idx].phase = APHASE_IMPORT_WAIT;
-                self.sessions[idx].deadline = HANDOFF_DEADLINE_TICKS;
+                self.sessions[idx].deadline = self.handoff_deadline();
                 AnchorAction::None
             }
             sc::CMD_SC_EXPORT_BEGIN if s.phase == APHASE_IMPORT_WAIT && from_worker => {
@@ -963,7 +1023,7 @@ impl<const N: usize> SessionAnchor<N> {
                 if self.dir_wired {
                     if self.dir_rebind(idx, new_epoch, sink) {
                         self.sessions[idx].phase = APHASE_DIR_WAIT;
-                        self.sessions[idx].deadline = HANDOFF_DEADLINE_TICKS;
+                        self.sessions[idx].deadline = self.handoff_deadline();
                         AnchorAction::None
                     } else {
                         self.refuse(idx, sc::STATUS_NOT_READY, sink)
@@ -1039,7 +1099,7 @@ impl<const N: usize> SessionAnchor<N> {
             return self.refuse(idx, sc::STATUS_NOT_READY, sink);
         }
         self.sessions[idx].phase = APHASE_RESUME_WAIT;
-        self.sessions[idx].deadline = HANDOFF_DEADLINE_TICKS;
+        self.sessions[idx].deadline = self.handoff_deadline();
         AnchorAction::None
     }
 

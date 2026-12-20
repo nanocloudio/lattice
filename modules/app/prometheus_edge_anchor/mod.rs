@@ -62,6 +62,10 @@ pub mod prom_remote_write;
 pub mod snappy_min;
 #[path = "../../common/telemetry.rs"]
 pub mod telemetry;
+
+#[path = "../../../target/fluxor/clustor-common/wake.rs"]
+pub mod wake;
+use wake::Wake;
 #[path = "../../common/types.rs"]
 pub mod types;
 #[path = "../../common/wire.rs"]
@@ -243,7 +247,8 @@ struct AnchorState {
     m_sessions: u64,
     m_commands: u64,
     m_errors: u64,
-    step_ctr: u64,
+    /// `dev_millis` of the last module-scope counters emit.
+    counters_ms: u64,
 }
 
 impl AnchorState {
@@ -308,7 +313,7 @@ impl AnchorState {
         self.m_sessions = 0;
         self.m_commands = 0;
         self.m_errors = 0;
-        self.step_ctr = 0;
+        self.counters_ms = 0;
     }
 
     fn find_slot(&self, conn_id: u16) -> Option<usize> {
@@ -2234,9 +2239,13 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
     if anchor.phase == PHASE_INIT && unsafe { net_bind(anchor) } {
         anchor.phase = PHASE_WAIT_BOUND;
     }
+    // An input read to its bound this step: the next pass takes the rest
+    // (bytes left unread step nothing by themselves).
+    let mut again = false;
     unsafe {
         let sys = &*sys_ptr;
-        for _ in 0..8 {
+        let mut net_read = 0;
+        while net_read < 8 {
             // Nothing more is read while a close is owed: the channel that
             // has no room for it would have none for the next.
             if !anchor.owed_close.settled(sys, anchor.net_out) {
@@ -2249,9 +2258,12 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
                 break;
             };
             dispatch_net(anchor, msg, &env[..len]);
+            net_read += 1;
         }
+        again |= net_read == 8;
         let mut env = [0u8; ENVELOPE_HDR + SCRATCH_BUF];
         if let Some((msg, len)) = read_envelope(&mut anchor.kv_inbox, sys, anchor.kv_in, &mut env) {
+            again = true;
             let payload = &env[..len];
             if msg == MSG_KV_RESPONSE && payload.len() >= 20 {
                 let corr = u64::from_le_bytes(payload[0..8].try_into().unwrap_or([0; 8]));
@@ -2289,14 +2301,29 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
             anchor.free_slot(idx);
         }
     }
-    anchor.step_ctr = anchor.step_ctr.wrapping_add(1);
-    if anchor.step_ctr.is_multiple_of(5000) {
-        unsafe {
+    unsafe {
+        let sys = &*sys_ptr;
+        let now = dev_millis(sys);
+        if telemetry::counters_due(sys, now, &mut anchor.counters_ms) {
             telemetry::emit_counters(
-                &*sys_ptr,
+                sys,
                 &[anchor.m_sessions, anchor.m_commands, anchor.m_errors],
             );
         }
+        arm_wake(anchor, sys, now, again);
     }
     StepReturn::Continue
+}
+
+/// Arm the next step. Writes to `net_in` / `kv_in` and outputs that drain
+/// after a refused write step the anchor; this adds the next pass when
+/// `again` (an input may hold more) and the counters' period while
+/// telemetry is collected.
+unsafe fn arm_wake(anchor: &AnchorState, sys: &SyscallTable, now: u64, again: bool) {
+    let mut w = Wake::new(now);
+    w.again_if(again);
+    if let Some(at) = telemetry::counters_next_ms(sys, anchor.counters_ms) {
+        w.at(at);
+    }
+    w.arm(sys);
 }

@@ -494,7 +494,7 @@ impl<'a> Lexer<'a> {
 /// Parse a decimal integer, rejecting overflow rather than wrapping. A
 /// wrapped literal would silently store a different number than the user
 /// wrote.
-pub(crate) fn parse_i64(text: &[u8]) -> Option<i64> {
+pub fn parse_i64(text: &[u8]) -> Option<i64> {
     let (neg, digits) = match text.split_first() {
         Some((b'-', rest)) => (true, rest),
         _ => (false, text),
@@ -1019,7 +1019,7 @@ enum TypeCtor {
 /// and bare `VARCHAR` have no width in either dialect, so one has to be
 /// chosen; the logical maximum is the only choice that cannot reject a
 /// value the client's declaration allowed.
-pub(crate) const DEFAULT_SIZED_LEN: u16 = MAX_TEXT_LEN as u16;
+pub const DEFAULT_SIZED_LEN: u16 = MAX_TEXT_LEN as u16;
 
 /// Map a SQL type name to a constructor, accepting both dialects'
 /// spellings for the same logical type. Shared rather than

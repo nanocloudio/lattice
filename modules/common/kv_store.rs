@@ -7107,38 +7107,6 @@ pub fn body_put_txn(
     Some(p)
 }
 
-/// Decode a `KV_RESULT_TXN` body into `(succeeded, op_results)` where
-/// each op result is `(result_code, body)`. Host-side convenience for
-/// tests / anchors that re-emit per-op responses.
-///
-/// Host-only (uses `alloc::vec::Vec`). Gated off the no_std PIC build
-/// via the `#[cfg]` below, same pattern as `read_result_array`.
-#[cfg(test)]
-pub fn read_result_txn(body: &[u8]) -> Option<(bool, alloc::vec::Vec<(u8, alloc::vec::Vec<u8>)>)> {
-    use alloc::vec::Vec;
-    if body.len() < 3 {
-        return None;
-    }
-    let succeeded = body[0] != 0;
-    let op_count = u16::from_le_bytes([body[1], body[2]]) as usize;
-    let mut out: Vec<(u8, Vec<u8>)> = Vec::with_capacity(op_count);
-    let mut p = 3usize;
-    for _ in 0..op_count {
-        if p + 3 > body.len() {
-            return None;
-        }
-        let code = body[p];
-        let blen = u16::from_le_bytes([body[p + 1], body[p + 2]]) as usize;
-        p += 3;
-        if p + blen > body.len() {
-            return None;
-        }
-        out.push((code, body[p..p + blen].to_vec()));
-        p += blen;
-    }
-    Some((succeeded, out))
-}
-
 pub fn body_put_cas(out: &mut [u8], key: &[u8], witness: u64, value: &[u8]) -> Option<usize> {
     let need = 2 + key.len() + 8 + 4 + value.len();
     if out.len() < need {
@@ -7239,42 +7207,6 @@ pub fn read_result_integer(body: &[u8]) -> Option<i64> {
     buf.copy_from_slice(&body[..8]);
     Some(i64::from_le_bytes(buf))
 }
-
-/// Decode a KV_RESULT_ARRAY body into a vec of `Option<Vec<u8>>` where
-/// `None` represents the array's null-bulk sentinel.
-///
-/// Host-only (uses `alloc::vec::Vec`). Gated off the no_std PIC build
-/// via the `#[cfg]` below.
-#[cfg(test)]
-pub fn read_result_array(body: &[u8]) -> Option<alloc::vec::Vec<Option<alloc::vec::Vec<u8>>>> {
-    if body.len() < 2 {
-        return None;
-    }
-    let count = u16::from_le_bytes([body[0], body[1]]) as usize;
-    let mut out = alloc::vec::Vec::with_capacity(count);
-    let mut off = 2;
-    for _ in 0..count {
-        if off + 4 > body.len() {
-            return None;
-        }
-        let len = u32::from_le_bytes([body[off], body[off + 1], body[off + 2], body[off + 3]]);
-        off += 4;
-        if len == KV_ARRAY_ELEMENT_NULL {
-            out.push(None);
-        } else {
-            let n = len as usize;
-            if off + n > body.len() {
-                return None;
-            }
-            out.push(Some(body[off..off + n].to_vec()));
-            off += n;
-        }
-    }
-    Some(out)
-}
-
-#[cfg(test)]
-extern crate alloc;
 
 // ── Cross-range transactions ───────────────────────────────────────────
 //

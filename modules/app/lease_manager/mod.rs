@@ -59,7 +59,11 @@ pub mod telemetry;
 
 #[path = "../../common/envelope.rs"]
 pub mod envelope;
+
+#[path = "../../../target/fluxor/clustor-common/wake.rs"]
+pub mod wake;
 use envelope::{read_envelope, Inbox, ENVELOPE_HDR};
+use wake::Wake;
 
 use session_worker::session_core::session_ctrl as sc;
 use session_worker::session_core::{
@@ -80,7 +84,12 @@ const MAX_LEASES: usize = 256;
 /// so a sessionless lease sharing that index space would be overwritten.
 const SESSIONLESS_LEASES: usize = 256;
 const LEASE_TABLE: usize = MAX_LEASES + SESSIONLESS_LEASES;
-const REVOKE_PER_TICK: usize = 32;
+/// Expired leases revoked in one step; more due step the module again in
+/// the next pass.
+const REVOKE_PER_STEP: usize = 32;
+/// Envelopes taken off one input in one step; more waiting step the module
+/// again in the next pass.
+const FRAMES_PER_STEP: u32 = 64;
 
 const LEASE_CTRL_GRANT: u8 = 0;
 const LEASE_CTRL_REVOKE: u8 = 1;
@@ -160,7 +169,8 @@ struct LeaseManagerState {
     m_grants: u64,
     m_revokes: u64,
     m_expiries: u64,
-    step_ctr: u64,
+    /// `dev_millis` of the last module-scope counter emit.
+    counters_ms: u64,
 
     /// One lease record per session slot (`[..MAX_LEASES]`, index-aligned
     /// with `sw`), then the sessionless leases (`[MAX_LEASES..]`).
@@ -197,7 +207,7 @@ impl LeaseManagerState {
         self.m_grants = 0;
         self.m_revokes = 0;
         self.m_expiries = 0;
-        self.step_ctr = 0;
+        self.counters_ms = 0;
         let mut i = 0;
         while i < LEASE_TABLE {
             self.leases[i] = LeaseRecord::free();
@@ -540,18 +550,28 @@ fn handle_tick(mgr: &mut LeaseManagerState, payload: &[u8]) {
     if tick_ms > mgr.now_ms {
         mgr.now_ms = tick_ms;
     }
+}
+
+/// Revoke the leases the committed clock has passed, at most
+/// [`REVOKE_PER_STEP`]. True when one is still due and its revoke can go
+/// (the output took the last one): the next pass goes on.
+fn expire_due(mgr: &mut LeaseManagerState) -> bool {
     let mut fired = 0usize;
-    while fired < REVOKE_PER_TICK {
+    loop {
         let Some(entry) = mgr.expiry.peek() else {
-            break;
+            return false;
         };
         if entry.deadline_ms > mgr.now_ms {
-            break;
+            return false;
+        }
+        if fired >= REVOKE_PER_STEP {
+            return true;
         }
         let id = entry.payload;
         let known = mgr.find_lease(id);
         if known.is_some() && !emit_revoke(mgr, id) {
-            break;
+            // Refused: the output's drain steps the module again.
+            return false;
         }
         if let Some(slot) = known {
             // The lease expired. If a session fronts it, the anchor
@@ -634,9 +654,13 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
             return StepReturn::Continue;
         }
         let sys = &*sys_ptr;
-        if let Some((mt, len)) =
-            read_envelope(&mut mgr.ctrl_inbox, sys, mgr.ctrl_in, &mut mgr.scratch)
+        let mut w = Wake::new(dev_millis(sys));
+        let mut budget = FRAMES_PER_STEP;
+        while let Some((mt, len)) = (budget > 0)
+            .then(|| read_envelope(&mut mgr.ctrl_inbox, sys, mgr.ctrl_in, &mut mgr.scratch))
+            .flatten()
         {
+            budget -= 1;
             let mut tmp = [0u8; SCRATCH_BUF_SIZE];
             tmp[..len].copy_from_slice(&mgr.scratch[..len]);
             if (0x70..=0x9F).contains(&mt) {
@@ -645,35 +669,49 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
                 handle_ctrl(mgr, &tmp[..len]);
             }
         }
-        if let Some((mt, len)) =
-            read_envelope(&mut mgr.tick_inbox, sys, mgr.tick_in, &mut mgr.scratch)
+        w.again_if(budget == 0);
+        let mut budget = FRAMES_PER_STEP;
+        while let Some((mt, len)) = (budget > 0)
+            .then(|| read_envelope(&mut mgr.tick_inbox, sys, mgr.tick_in, &mut mgr.scratch))
+            .flatten()
         {
+            budget -= 1;
             if mt == MSG_LEASE_TICK {
                 let mut tmp = [0u8; SCRATCH_BUF_SIZE];
                 tmp[..len].copy_from_slice(&mgr.scratch[..len]);
                 handle_tick(mgr, &tmp[..len]);
             }
         }
-        if let Some((mt, len)) = read_envelope(
-            &mut mgr.epoch_events_inbox,
-            sys,
-            mgr.epoch_events_in,
-            &mut mgr.scratch,
-        ) {
+        w.again_if(budget == 0);
+        w.again_if(expire_due(mgr));
+        let mut budget = FRAMES_PER_STEP;
+        while let Some((mt, len)) = (budget > 0)
+            .then(|| {
+                read_envelope(
+                    &mut mgr.epoch_events_inbox,
+                    sys,
+                    mgr.epoch_events_in,
+                    &mut mgr.scratch,
+                )
+            })
+            .flatten()
+        {
+            budget -= 1;
             if mt == MSG_PLACEMENT_EPOCH_EVENT {
                 let mut tmp = [0u8; SCRATCH_BUF_SIZE];
                 tmp[..len].copy_from_slice(&mgr.scratch[..len]);
                 handle_epoch_event(mgr, mt, &tmp[..len]);
             }
         }
+        w.again_if(budget == 0);
 
-        mgr.step_ctr = mgr.step_ctr.wrapping_add(1);
-        if mgr.step_ctr.is_multiple_of(5000) && !mgr.syscalls.is_null() {
-            telemetry::emit_counters(
-                &*mgr.syscalls,
-                &[mgr.m_grants, mgr.m_revokes, mgr.m_expiries],
-            );
+        if telemetry::counters_due(sys, w.now(), &mut mgr.counters_ms) {
+            telemetry::emit_counters(sys, &[mgr.m_grants, mgr.m_revokes, mgr.m_expiries]);
         }
+        if let Some(at) = telemetry::counters_next_ms(sys, mgr.counters_ms) {
+            w.at(at);
+        }
+        w.arm(sys);
     }
     StepReturn::Continue
 }

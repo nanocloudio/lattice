@@ -409,6 +409,21 @@ impl Mover {
         &mut self.call
     }
 
+    /// When [`Self::step`] or the request in flight next has something to
+    /// do, on the clock it is given: the request's write or retry, the end of
+    /// a pause before the next command, or when a wanted move may begin.
+    /// `written` is false when the channel refused the request's last write
+    /// (its drain wakes the caller). `None` while nothing waits on the clock.
+    pub fn next_due_ms(&self, written: bool) -> Option<u64> {
+        if !self.call.idle() {
+            return self.call.due_ms(written);
+        }
+        if self.todo != Do::Rest {
+            return Some(self.pause_until);
+        }
+        self.want.map(|w| w.not_before.max(self.pause_until))
+    }
+
     /// Put the next command in flight, when none is and one is due.
     pub fn step(&mut self, now_ms: u64) {
         if !self.call.idle() || now_ms < self.pause_until {

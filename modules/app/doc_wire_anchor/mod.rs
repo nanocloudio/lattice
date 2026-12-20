@@ -48,6 +48,10 @@ pub mod doc_exec;
 #[path = "../../common/telemetry.rs"]
 pub mod telemetry;
 
+#[path = "../../../target/fluxor/clustor-common/wake.rs"]
+pub mod wake;
+use wake::Wake;
+
 #[path = "../../common/conn_close.rs"]
 pub mod conn_close;
 use conn_close::{peer_finished, send_close, OwedClose};
@@ -168,7 +172,8 @@ struct AnchorState {
     m_requests: u64,
     m_answers: u64,
     m_refused: u64,
-    step_ctr: u64,
+    /// `dev_millis` of the last module-scope counters emit.
+    counters_ms: u64,
 }
 
 unsafe fn net_send(a: &mut AnchorState, cmd: u8, conn: u16, data: &[u8]) -> bool {
@@ -688,6 +693,14 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
     if a.phase == PHASE_INIT && unsafe { net_bind(a) } {
         a.phase = PHASE_WAIT_BOUND;
     }
+    // Input left on a channel this step: a read loop that ran to its
+    // bound, or a channel held back (no session room, a held answer part)
+    // until something this step may have cleared. Bytes left unread do
+    // not step the module again by themselves.
+    let mut net_more = true;
+    let mut net_held = false;
+    let mut exec_more = true;
+    let mut exec_held = false;
     unsafe {
         let sys = &*sys_ptr;
         for _ in 0..8 {
@@ -696,31 +709,30 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
             // peer down, rather than arriving where there is no room.
             // A close the channel has not taken holds it too.
             if !net_room(a) || !a.owed.settled(sys, a.net_out) {
+                net_more = false;
+                net_held = true;
                 break;
             }
             let mut buf = [0u8; ENVELOPE_HDR + RECV_BUF];
             let Some((msg, len)) = read_envelope(&mut a.net_inbox, sys, a.net_in, &mut buf) else {
+                net_more = false;
                 break;
             };
             let p = &buf[..len];
             on_net(a, msg, p);
         }
         // A held answer part first; nothing more is read until it goes.
-        if a.down_hold_len > 0 {
-            let mut part = [0u8; wire::FRAME_PAYLOAD_MAX];
-            let n = a.down_hold_len;
-            part[..n].copy_from_slice(&a.down_hold[..n]);
-            if on_answer_part(a, &part[..n]) {
-                a.down_hold_len = 0;
-            }
-        }
+        retry_held_part(a);
         for _ in 0..4 {
             if a.down_hold_len > 0 {
+                exec_more = false;
+                exec_held = true;
                 break;
             }
             let mut buf = [0u8; ENVELOPE_HDR + DOC_RESPONSE_MAX];
             let Some((msg, len)) = read_envelope(&mut a.exec_inbox, sys, a.exec_in, &mut buf)
             else {
+                exec_more = false;
                 break;
             };
             let p = &buf[..len];
@@ -748,15 +760,48 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
             }
         }
     }
+    // The sessions flushed above may have made room for the held part.
+    if a.down_hold_len > 0 {
+        retry_held_part(a);
+    }
     unsafe { report_ended(a) };
-    a.step_ctr = a.step_ctr.wrapping_add(1);
-    if a.step_ctr.is_multiple_of(5000) {
-        unsafe {
-            telemetry::emit_counters(
-                &*sys_ptr,
-                &[a.m_sessions, a.m_requests, a.m_answers, a.m_refused],
-            );
+    unsafe {
+        let sys = &*sys_ptr;
+        let now = dev_millis(sys);
+        if telemetry::counters_due(sys, now, &mut a.counters_ms) {
+            telemetry::emit_counters(sys, &[a.m_sessions, a.m_requests, a.m_answers, a.m_refused]);
         }
+        let again = net_more
+            || exec_more
+            || (net_held && net_room(a) && a.owed.settled(sys, a.net_out))
+            || (exec_held && a.down_hold_len == 0);
+        arm_wake(a, sys, now, again);
     }
     StepReturn::Continue
+}
+
+/// Hand the held answer part to its session again.
+fn retry_held_part(a: &mut AnchorState) {
+    if a.down_hold_len == 0 {
+        return;
+    }
+    let mut part = [0u8; wire::FRAME_PAYLOAD_MAX];
+    let n = a.down_hold_len;
+    part[..n].copy_from_slice(&a.down_hold[..n]);
+    if on_answer_part(a, &part[..n]) {
+        a.down_hold_len = 0;
+    }
+}
+
+/// Arm the next step. Writes to `net_in` / `exec_in` and outputs that
+/// drain after a refused write step the anchor; this adds the next pass
+/// when `again` (input this step left readable) and the counters' period
+/// while telemetry is collected.
+unsafe fn arm_wake(a: &AnchorState, sys: &SyscallTable, now: u64, again: bool) {
+    let mut w = Wake::new(now);
+    w.again_if(again);
+    if let Some(at) = telemetry::counters_next_ms(sys, a.counters_ms) {
+        w.at(at);
+    }
+    w.arm(sys);
 }

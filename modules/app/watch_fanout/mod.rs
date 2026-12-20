@@ -85,7 +85,11 @@ pub mod watch_replay;
 
 #[path = "../../common/envelope.rs"]
 pub mod envelope;
+
+#[path = "../../../target/fluxor/clustor-common/wake.rs"]
+pub mod wake;
 use envelope::{read_envelope, Chan, Inbox, ENVELOPE_HDR};
+use wake::Wake;
 
 use types::{
     KV_OP_RANGE_META, KV_OP_SCAN_VERSIONS, KV_RESULT_COMPACTED, KV_RESULT_KVS, KV_RESULT_VERSIONS,
@@ -124,6 +128,10 @@ const MAX_PENDING_PLANS: usize = 256;
 /// scratch buffer with room for the largest entry, and so a single
 /// module_step never spends its budget draining one client's history.
 const REPLAY_PAGE_LIMIT: u16 = 32;
+
+/// Envelopes taken off one input in one step; more waiting step the module
+/// again in the next pass.
+const FRAMES_PER_STEP: u32 = 64;
 
 /// Bytes of the versions a window's events replaced that lie below the
 /// window (read back one point read each: the window holds the rest).
@@ -224,7 +232,7 @@ struct FanoutState {
     replay_sent: u64,
 
     // Monotonic counters emitted on the telemetry ring at
-    // a coarse step cadence; ids follow the manifest `[observability]
+    // `telemetry::COUNTERS_PERIOD_MS`; ids follow the manifest `[observability]
     // metrics` order (0=events, 1=delivered, 2=dropped, 3=replayed,
     // 4=replays_unserviceable). `dropped` counts frames for a graph with
     // no `frames_out` wired: a full channel drops nothing.
@@ -233,7 +241,8 @@ struct FanoutState {
     m_dropped: u64,
     m_replayed: u64,
     m_replays_unserviceable: u64,
-    step_ctr: u64,
+    /// `dev_millis` of the last module-scope counter emit.
+    counters_ms: u64,
 
     /// An envelope read whole: header room, then the payload.
     scratch: [u8; ENVELOPE_HDR + SCRATCH_BUF_SIZE],
@@ -270,7 +279,7 @@ impl FanoutState {
         self.m_dropped = 0;
         self.m_replayed = 0;
         self.m_replays_unserviceable = 0;
-        self.step_ctr = 0;
+        self.counters_ms = 0;
     }
 }
 
@@ -333,13 +342,15 @@ fn frame_out(fanout: &mut FanoutState, payload: &[u8]) -> bool {
 ///
 /// # Safety
 /// `sys` is the module's syscall table.
-unsafe fn poll_events(fanout: &mut FanoutState, sys: &SyscallTable) {
+/// Frame one live event: true when one was taken, false when none waits
+/// or `frames_out` refused it (its drain steps the module again).
+unsafe fn poll_events(fanout: &mut FanoutState, sys: &SyscallTable) -> bool {
     let handle = fanout.events_in;
     let Some((mt, len)) = fanout
         .events_inbox
         .peek(&mut Chan { sys, handle }, &mut fanout.scratch)
     else {
-        return;
+        return false;
     };
     if mt == MSG_WATCH_EVENT {
         if fanout.frames_out < 0 {
@@ -348,14 +359,14 @@ unsafe fn poll_events(fanout: &mut FanoutState, sys: &SyscallTable) {
             let mut tmp = [0u8; SCRATCH_BUF_SIZE];
             tmp[..len].copy_from_slice(&fanout.scratch[ENVELOPE_HDR..ENVELOPE_HDR + len]);
             if !frame_out(fanout, &tmp[..len]) {
-                return;
+                return false;
             }
         }
         fanout.m_events += 1;
     }
-    let _ = fanout
+    fanout
         .events_inbox
-        .take(&mut Chan { sys, handle }, len, &mut fanout.scratch);
+        .take(&mut Chan { sys, handle }, len, &mut fanout.scratch)
 }
 
 /// Emit one `MSG_WATCH_PROGRESS` back to the registry.
@@ -1009,36 +1020,52 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
         if fanout.active && fanout.sending {
             continue_send(fanout);
         }
-        poll_events(fanout, sys);
-        if let Some((mt, len)) = read_envelope(
-            &mut fanout.replay_plan_inbox,
-            sys,
-            fanout.replay_plan_in,
-            &mut fanout.scratch,
-        ) {
+        let mut w = Wake::new(dev_millis(sys));
+        let mut budget = FRAMES_PER_STEP;
+        while budget > 0 && poll_events(fanout, sys) {
+            budget -= 1;
+        }
+        w.again_if(budget == 0);
+        let mut budget = FRAMES_PER_STEP;
+        while let Some((mt, len)) = (budget > 0)
+            .then(|| {
+                read_envelope(
+                    &mut fanout.replay_plan_inbox,
+                    sys,
+                    fanout.replay_plan_in,
+                    &mut fanout.scratch,
+                )
+            })
+            .flatten()
+        {
+            budget -= 1;
             if mt == MSG_WATCH_REPLAY_PLAN {
                 let mut tmp = [0u8; SCRATCH_BUF_SIZE];
                 tmp[..len].copy_from_slice(&fanout.scratch[..len]);
                 handle_replay_plan(fanout, &tmp[..len]);
             }
         }
-        if let Some((mt, len)) =
-            read_envelope(&mut fanout.kv_inbox, sys, fanout.kv_in, &mut fanout.scratch)
+        w.again_if(budget == 0);
+        let mut budget = FRAMES_PER_STEP;
+        while let Some((mt, len)) = (budget > 0)
+            .then(|| read_envelope(&mut fanout.kv_inbox, sys, fanout.kv_in, &mut fanout.scratch))
+            .flatten()
         {
+            budget -= 1;
             if mt == MSG_KV_RESPONSE {
                 let mut tmp = [0u8; SCRATCH_BUF_SIZE];
                 tmp[..len].copy_from_slice(&fanout.scratch[..len]);
                 handle_kv_response(fanout, &tmp[..len]);
             }
         }
+        w.again_if(budget == 0);
 
-        // Emit module-scope counters on the telemetry ring at a
-        // coarse cadence (no-op until the port is wired). ids follow the
-        // manifest `[observability] metrics` order.
-        fanout.step_ctr = fanout.step_ctr.wrapping_add(1);
-        if fanout.step_ctr.is_multiple_of(5000) && !fanout.syscalls.is_null() {
+        // Emit module-scope counters on the telemetry ring while it is
+        // collected. ids follow the manifest `[observability] metrics`
+        // order.
+        if telemetry::counters_due(sys, w.now(), &mut fanout.counters_ms) {
             telemetry::emit_counters(
-                &*fanout.syscalls,
+                sys,
                 &[
                     fanout.m_events,
                     fanout.m_delivered,
@@ -1048,6 +1075,10 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
                 ],
             );
         }
+        if let Some(at) = telemetry::counters_next_ms(sys, fanout.counters_ms) {
+            w.at(at);
+        }
+        w.arm(sys);
     }
     StepReturn::Continue
 }

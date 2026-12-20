@@ -39,6 +39,10 @@ pub mod telemetry;
 pub mod envelope;
 use envelope::{read_envelope, Inbox, ENVELOPE_HDR};
 
+#[path = "../../../target/fluxor/clustor-common/wake.rs"]
+pub mod wake;
+use wake::Wake;
+
 const ENV_BUF: usize = 4096;
 /// Egress ports part0_out..part7_out.
 const MAX_LOCAL_PARTITIONS: usize = 8;
@@ -60,7 +64,8 @@ struct DemuxState {
     tagged_inbox: Inbox,
     outs: [i32; MAX_LOCAL_PARTITIONS],
     n_partitions: u8,
-    step_ctr: u64,
+    /// `dev_millis` of the last counters emit.
+    counters_ms: u64,
     m_routed: u64,
     m_dropped: u64,
     env: [u8; ENV_BUF],
@@ -73,7 +78,7 @@ impl DemuxState {
         self.tagged_inbox = Inbox::new();
         self.outs = [-1; MAX_LOCAL_PARTITIONS];
         self.n_partitions = 2;
-        self.step_ctr = 0;
+        self.counters_ms = 0;
         self.m_routed = 0;
         self.m_dropped = 0;
         self.env = [0; ENV_BUF];
@@ -136,14 +141,17 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
     }
 
     // Fan a bounded number of frames per step so one busy demux cannot
-    // starve the scheduler.
+    // starve the scheduler; a step that hit the bound is stepped again.
+    let mut more = false;
     unsafe {
         let sys = &*sys_ptr;
-        for _ in 0..16 {
+        for i in 0..16 {
+            more = i == 15;
             let mut scratch = [0u8; ENVELOPE_HDR + ENV_BUF];
             let Some((msg, len)) =
                 read_envelope(&mut s.tagged_inbox, sys, s.tagged_in, &mut scratch)
             else {
+                more = false;
                 break;
             };
             let payload = &scratch[..len];
@@ -173,13 +181,26 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
         }
     }
 
-    s.step_ctr = s.step_ctr.wrapping_add(1);
-    if s.step_ctr.is_multiple_of(5000) {
-        unsafe {
-            telemetry::emit_counters(&*sys_ptr, &[s.m_routed, s.m_dropped]);
+    unsafe {
+        let sys = &*sys_ptr;
+        let now = dev_millis(sys);
+        if telemetry::counters_due(sys, now, &mut s.counters_ms) {
+            telemetry::emit_counters(sys, &[s.m_routed, s.m_dropped]);
         }
+        arm_wake(s, sys, now, more);
     }
     StepReturn::Continue
+}
+
+/// The next step: the next pass while frames are left unread, else the
+/// counters' window while telemetry is collected, else the next write.
+unsafe fn arm_wake(s: &DemuxState, sys: &SyscallTable, now: u64, more: bool) {
+    let mut w = Wake::new(now);
+    w.again_if(more);
+    if let Some(at) = telemetry::counters_next_ms(sys, s.counters_ms) {
+        w.at(at);
+    }
+    w.arm(sys);
 }
 
 unsafe fn write_envelope(

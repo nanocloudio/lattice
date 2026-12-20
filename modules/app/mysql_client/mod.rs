@@ -44,6 +44,10 @@ use envelope::{read_envelope, Inbox};
 pub mod authority;
 use authority::{Authority, PORT_MYSQL};
 
+#[path = "../../../target/fluxor/clustor-common/wake.rs"]
+pub mod wake;
+use wake::Wake;
+
 use abi::contracts::net::net_proto::{
     conn_id, connected_parts, error_parts, RequesterTag, CMD_CONNECT_TO as NET_CMD_CONNECT_TO,
     CMD_SEND as NET_CMD_SEND, CONNECT_TO_MAX, CONN_ID_LEN, MSG_CLOSED as NET_MSG_CLOSED,
@@ -59,6 +63,8 @@ const ACC_BUF: usize = 4096;
 const NAME_BUF: usize = 128;
 const CONNECT_TIMEOUT_MS: u64 = 10_000;
 const REPLY_TIMEOUT_MS: u64 = 15_000;
+/// Wait after a failed session before dialling again.
+const RECONNECT_BACKOFF_MS: u64 = 1_000;
 
 #[repr(C)]
 struct MysqlState {
@@ -83,6 +89,8 @@ struct MysqlState {
     conn_id: u16,
     tag: RequesterTag,
     started_ms: u64,
+    /// `dev_millis` before which a failed session is not dialled again.
+    retry_at_ms: u64,
     draining: u8,
 
     req: [u8; REQ_BUF],
@@ -178,6 +186,7 @@ pub extern "C" fn module_new(
         s.conn_id = NO_CONN;
         s.tag = dev_requester_tag(sys);
         s.started_ms = 0;
+        s.retry_at_ms = 0;
         s.draining = 0;
         s.req_len = 0;
         s.req_sent = 0;
@@ -268,6 +277,7 @@ unsafe fn feed(
             s.req_len = 0;
             s.req_sent = 0;
             s.errors = s.errors.wrapping_add(1);
+            s.retry_at_ms = now.saturating_add(RECONNECT_BACKOFF_MS);
             emit_status(s, b"mysql: auth failed\n");
         }
         MyAct::None => {}
@@ -357,7 +367,11 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
         let sys = &*s.syscalls;
         let now = dev_millis(sys);
 
-        if s.phase == MyPhase::Disconnected && s.draining == 0 && s.user_len > 0 {
+        if s.phase == MyPhase::Disconnected
+            && s.draining == 0
+            && s.user_len > 0
+            && now >= s.retry_at_ms
+        {
             feed(s, sys, MyEv::Start, now, None);
         }
 
@@ -494,6 +508,25 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
                 return StepReturn::Done;
             }
         }
+        arm_wake(s, sys, now);
         StepReturn::Continue
     }
+}
+
+/// The next step: the redial after a failed session's backoff, the connect
+/// or reply timeout while one is awaited; inputs and drained outputs wake
+/// the rest.
+unsafe fn arm_wake(s: &MysqlState, sys: &SyscallTable, now: u64) {
+    let mut w = Wake::new(now);
+    match s.phase {
+        MyPhase::Disconnected => {
+            if s.draining == 0 && s.user_len > 0 {
+                w.at(s.retry_at_ms);
+            }
+        }
+        MyPhase::Ready => {}
+        MyPhase::Connecting => w.after(s.started_ms, CONNECT_TIMEOUT_MS + 1),
+        _ => w.after(s.started_ms, REPLY_TIMEOUT_MS + 1),
+    }
+    w.arm(sys);
 }

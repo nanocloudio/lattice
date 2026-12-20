@@ -76,3 +76,36 @@ pub(crate) unsafe fn emit_gauges(sys: &crate::abi::SyscallTable, base: u16, valu
         i += 1;
     }
 }
+
+/// How often a module emits its module-scope counters, in ms.
+pub(crate) const COUNTERS_PERIOD_MS: u64 = 5_000;
+
+/// Whether the module-scope counters are due at `now_ms` (`dev_millis`),
+/// the last emitted at `*last_ms`: true once per [`COUNTERS_PERIOD_MS`]
+/// while telemetry is collected, restarting the period.
+#[allow(
+    dead_code,
+    reason = "the period test of a module that emits its counters from its own step; a module that emits on another cadence mounts it unused"
+)]
+pub(crate) unsafe fn counters_due(
+    sys: &crate::abi::SyscallTable,
+    now_ms: u64,
+    last_ms: &mut u64,
+) -> bool {
+    if !crate::dev_telemetry_enabled(sys) || now_ms.wrapping_sub(*last_ms) < COUNTERS_PERIOD_MS {
+        return false;
+    }
+    *last_ms = now_ms;
+    true
+}
+
+/// When the module-scope counters are next due, on the `dev_millis` clock,
+/// the last emitted at `last_ms`: `None` while no telemetry is collected, so
+/// an idle module is not stepped for a line nobody reads.
+#[allow(
+    dead_code,
+    reason = "the deadline a module arms for its counters; a module whose counters ride another wake (or none) mounts it unused"
+)]
+pub(crate) unsafe fn counters_next_ms(sys: &crate::abi::SyscallTable, last_ms: u64) -> Option<u64> {
+    crate::dev_telemetry_enabled(sys).then(|| last_ms.saturating_add(COUNTERS_PERIOD_MS))
+}

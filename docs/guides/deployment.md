@@ -48,7 +48,8 @@ described in [tuning.md](tuning.md). The important groups:
   `segment_bytes`, `voter_count`, `partition_id`.
 - **Consensus and peers** — `self_id`, `voter_count`, `peer_count`,
   `heartbeat_interval_ms`, `election_timeout_ms`, and the
-  `peer_router` port/host list.
+  `peer_router` port/host list (a multi-node graph's; a single voter
+  has no peers and no `peer_router`).
 - **State store** — the worker's `state_store` (0 memory, 1 disk
   runs with recovery before serving).
 - **Diagnostics** — the `http` module's `port`, where `operations`

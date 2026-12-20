@@ -46,7 +46,11 @@ pub mod telemetry;
 
 #[path = "../../common/envelope.rs"]
 pub mod envelope;
+
+#[path = "../../../target/fluxor/clustor-common/wake.rs"]
+pub mod wake;
 use envelope::{read_envelope, Inbox, ENVELOPE_HDR};
+use wake::Wake;
 
 use session_core::placement_event_epoch;
 use wire::{MSG_PLACEMENT_EPOCH_EVENT, MSG_SESSION_RELOCATE};
@@ -73,11 +77,14 @@ struct RelocatorState {
     last_epoch: u32,
 
     m_relocations: u64,
-    step_ctr: u64,
-    /// Test/bring-up self-trigger: emit one relocation once `step_ctr`
-    /// reaches this (0 = disabled). Production drives relocation from
+    /// `dev_millis` of the last module-scope counter emit.
+    counters_ms: u64,
+    /// Test/bring-up self-trigger: emit one relocation this many ms after
+    /// the first step (0 = disabled). Production drives relocation from
     /// placement events, not this.
-    fire_after_steps: u64,
+    fire_after_ms: u64,
+    /// When the self-trigger fires (`dev_millis`); 0 until the first step.
+    fire_at_ms: u64,
     fired: bool,
 
     /// An envelope read whole: header room, then the payload.
@@ -91,9 +98,10 @@ fluxor_rt::define_params! {
     1, workers, u8, 2
         => |s, d, len| { let _ = p_u8(d, len, 0, 2); let _ = s; };
 
-    // Self-fire after this many steps (0 = disabled). Bring-up / tests.
-    2, fire_after_steps, u32, 0
-        => |s, d, len| { s.fire_after_steps = p_u32(d, len, 0, 0) as u64; };
+    // Self-fire this many ms after the first step (0 = disabled).
+    // Bring-up / tests.
+    2, fire_after_ms, u32, 0
+        => |s, d, len| { s.fire_after_ms = p_u32(d, len, 0, 0) as u64; };
 }
 
 impl RelocatorState {
@@ -107,8 +115,9 @@ impl RelocatorState {
         self.next_target = 1;
         self.last_epoch = 0;
         self.m_relocations = 0;
-        self.step_ctr = 0;
-        self.fire_after_steps = 0;
+        self.counters_ms = 0;
+        self.fire_after_ms = 0;
+        self.fire_at_ms = 0;
         self.fired = false;
     }
 }
@@ -181,7 +190,7 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
         }
         let sys = &*sys_ptr;
 
-        if let Some((mt, len)) = read_envelope(
+        while let Some((mt, len)) = read_envelope(
             &mut st.epoch_events_inbox,
             sys,
             st.epoch_events_in,
@@ -199,7 +208,9 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
                 }
             }
         }
-        if let Some((mt, len)) = read_envelope(&mut st.cmd_inbox, sys, st.cmd_in, &mut st.scratch) {
+        while let Some((mt, len)) =
+            read_envelope(&mut st.cmd_inbox, sys, st.cmd_in, &mut st.scratch)
+        {
             // Operator-driven drain: the command names the target worker.
             if mt == MSG_SESSION_RELOCATE && len >= 1 {
                 let target = st.scratch[0];
@@ -207,15 +218,38 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
             }
         }
 
-        st.step_ctr = st.step_ctr.wrapping_add(1);
-        if !st.fired && st.fire_after_steps != 0 && st.step_ctr >= st.fire_after_steps {
+        let now = dev_millis(sys);
+        let armed = !st.fired && st.fire_after_ms != 0;
+        if armed && st.fire_at_ms == 0 {
+            st.fire_at_ms = now.saturating_add(st.fire_after_ms);
+        }
+        if armed && now >= st.fire_at_ms {
             st.fired = true;
             let target = st.next_target;
             emit_relocate(st, target);
         }
-        if st.step_ctr.is_multiple_of(5000) && !st.syscalls.is_null() {
-            telemetry::emit_counters(&*st.syscalls, &[st.m_relocations]);
+        if telemetry::counters_due(sys, now, &mut st.counters_ms) {
+            telemetry::emit_counters(sys, &[st.m_relocations]);
         }
+        // With no input wired and the self-trigger spent (or off), nothing
+        // can ask for a relocation again.
+        if st.epoch_events_in < 0 && st.cmd_in < 0 && (st.fired || st.fire_after_ms == 0) {
+            return StepReturn::Done;
+        }
+        arm_wake(st, sys, now);
     }
     StepReturn::Continue
+}
+
+/// Arm the next step: the self-trigger while it is pending, and the
+/// counter line while telemetry is collected. Inputs wake the rest.
+unsafe fn arm_wake(st: &RelocatorState, sys: &SyscallTable, now: u64) {
+    let mut w = Wake::new(now);
+    if !st.fired && st.fire_after_ms != 0 {
+        w.at(st.fire_at_ms);
+    }
+    if let Some(at) = telemetry::counters_next_ms(sys, st.counters_ms) {
+        w.at(at);
+    }
+    w.arm(sys);
 }

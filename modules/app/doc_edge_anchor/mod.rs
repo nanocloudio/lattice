@@ -67,6 +67,10 @@ pub mod mongo;
 #[path = "../../common/telemetry.rs"]
 pub mod telemetry;
 
+#[path = "../../../target/fluxor/clustor-common/wake.rs"]
+pub mod wake;
+use wake::Wake;
+
 #[path = "../../common/conn_close.rs"]
 pub mod conn_close;
 use conn_close::{peer_finished, send_close, OwedClose};
@@ -257,7 +261,8 @@ struct AnchorState {
     m_docs_written: u64,
     m_docs_returned: u64,
     m_errors: u64,
-    step_ctr: u64,
+    /// `dev_millis` of the last module-scope counters emit.
+    counters_ms: u64,
 }
 
 impl AnchorState {
@@ -1920,9 +1925,13 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
     if anchor.phase == PHASE_INIT && unsafe { net_bind(anchor) } {
         anchor.phase = PHASE_WAIT_BOUND;
     }
+    // An input read to its bound this step: the next pass takes the rest
+    // (bytes left unread step nothing by themselves).
+    let mut again = false;
     unsafe {
         let sys = &*sys_ptr;
-        for _ in 0..8 {
+        let mut net_read = 0;
+        while net_read < 8 {
             if !anchor.owed.settled(sys, anchor.net_out) {
                 break;
             }
@@ -1933,11 +1942,14 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
                 break;
             };
             dispatch_net(anchor, msg, &env[..len]);
+            net_read += 1;
         }
+        again |= net_read == 8;
         let mut env = [0u8; ENVELOPE_HDR + DOC_RESPONSE_MAX];
         if let Some((msg, len)) =
             read_envelope(&mut anchor.exec_inbox, sys, anchor.exec_in, &mut env)
         {
+            again = true;
             if msg == MSG_DOC_RESPONSE {
                 on_doc_response(anchor, &env[..len]);
             }
@@ -1976,9 +1988,9 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
             }
         }
     }
-    anchor.step_ctr = anchor.step_ctr.wrapping_add(1);
-    if anchor.step_ctr.is_multiple_of(5000) {
-        unsafe {
+    unsafe {
+        let now = dev_millis(&*sys_ptr);
+        if telemetry::counters_due(&*sys_ptr, now, &mut anchor.counters_ms) {
             telemetry::emit_counters(
                 &*sys_ptr,
                 &[
@@ -1990,8 +2002,25 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
                 ],
             );
         }
+        arm_wake(anchor, &*sys_ptr, now, again);
     }
     StepReturn::Continue
+}
+
+/// Arm the next step. Writes to `net_in` / `exec_in` and outputs that drain
+/// after a refused write step the anchor; this adds the next pass when
+/// `again` (an input may hold more), the command in flight's time limit,
+/// and the counters' period while telemetry is collected.
+unsafe fn arm_wake(anchor: &AnchorState, sys: &SyscallTable, now: u64, again: bool) {
+    let mut w = Wake::new(now);
+    w.again_if(again);
+    if anchor.d_phase != D_IDLE && anchor.deadline_ms != 0 {
+        w.at(anchor.deadline_ms.saturating_add(1));
+    }
+    if let Some(at) = telemetry::counters_next_ms(sys, anchor.counters_ms) {
+        w.at(at);
+    }
+    w.arm(sys);
 }
 
 unsafe fn write_envelope(

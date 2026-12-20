@@ -54,7 +54,11 @@ pub mod telemetry;
 
 #[path = "../../common/envelope.rs"]
 pub mod envelope;
+
+#[path = "../../../target/fluxor/clustor-common/wake.rs"]
+pub mod wake;
 use envelope::{read_envelope, Inbox, ENVELOPE_HDR};
+use wake::Wake;
 
 use ttl_scheduler::{ExpiryEntry, TtlQueue, EXPIRY_KIND_KV, EXPIRY_KIND_LEASE};
 use wire::{MSG_LEASE_CTRL, MSG_LEASE_TICK, MSG_TTL_CLOCK_RESUME, MSG_TTL_REGISTER};
@@ -62,10 +66,14 @@ use wire::{MSG_LEASE_CTRL, MSG_LEASE_TICK, MSG_TTL_CLOCK_RESUME, MSG_TTL_REGISTE
 const SCRATCH_BUF_SIZE: usize = 4096;
 const QUEUE_CAP: usize = 1024;
 
-/// Expiry events emitted per committed tick. A bound on WORK, not on
-/// how many entries may expire: whatever is left over stays in the
-/// queue at its own deadline and fires on the next tick.
-const EXPIRE_PER_TICK: usize = 32;
+/// Expiry events emitted per step. A bound on WORK, not on how many
+/// entries may expire: whatever is left over stays in the queue at its own
+/// deadline and fires in the next pass.
+const EXPIRE_PER_STEP: usize = 32;
+
+/// Envelopes taken off one input in one step; more waiting step the module
+/// again in the next pass.
+const FRAMES_PER_STEP: u32 = 64;
 
 /// Default milliseconds between proposed ticks. The clock's resolution
 /// and the log's tick rate are the same number: shorter means finer
@@ -119,14 +127,18 @@ struct TtlState {
     /// Deterministic time advanced by the most recent tick.
     now_ms: u64,
 
-    // Telemetry. Monotonic counters emitted on the telemetry ring at
-    // a coarse step cadence; ids follow the manifest `[observability]
-    // metrics` order (0=scheduled, 1=expired).
+    // Telemetry. Monotonic counters emitted on the telemetry ring
+    // every `telemetry::COUNTERS_PERIOD_MS`; ids follow the manifest
+    // `[observability] metrics` order (0=scheduled, 1=expired).
     m_scheduled: u64,
     m_expired: u64,
     /// Registrations the full queue could not keep (2=overflowed).
     m_overflowed: u64,
-    step_ctr: u64,
+    /// `dev_millis` of the last module-scope counter emit.
+    counters_ms: u64,
+    /// The last tick proposal was refused: the output's drain, not the
+    /// interval, steps the module to try again.
+    propose_refused: bool,
 
     queue: TtlQueue<QUEUE_CAP>,
     /// KV deadlines given up by a full queue: the earliest and the latest
@@ -155,7 +167,8 @@ impl TtlState {
         self.m_scheduled = 0;
         self.m_expired = 0;
         self.m_overflowed = 0;
-        self.step_ctr = 0;
+        self.counters_ms = 0;
+        self.propose_refused = false;
         self.owed_from_ms = 0;
         self.owed_to_ms = 0;
         self.queue.init();
@@ -236,6 +249,7 @@ unsafe fn maybe_propose_tick(sched: &mut TtlState) {
         };
         (sys.channel_write)(sched.propose_out, buf.as_mut_ptr(), total) == total as i32
     };
+    sched.propose_refused = !ok;
     if ok {
         sched.last_propose_ms = now;
         sched.proposed_ms = value;
@@ -281,18 +295,22 @@ fn handle_tick(sched: &mut TtlState, payload: &[u8]) {
             let _ = write_envelope(&*sys, sched.tick_out, MSG_LEASE_TICK, &body);
         }
     }
-    // Fire expired entries, popping each only once `expire_out` has
-    // taken it. An expiry IS an event — nothing re-derives it — so an
-    // entry beyond this step's budget, or one whose write is refused,
-    // stays queued at its deadline and fires on a later tick instead of
-    // vanishing.
+}
+
+/// Fire expired entries, popping each only once `expire_out` has taken it.
+/// An expiry IS an event — nothing re-derives it — so an entry beyond this
+/// step's budget, or one whose write is refused, stays queued at its
+/// deadline and fires on a later step instead of vanishing. True when the
+/// budget, not the clock or a refused write, stopped it: the next pass
+/// goes on.
+fn fire_due(sched: &mut TtlState) -> bool {
     let mut fired = 0usize;
     let now = sched.now_ms;
     let sys = sched.syscalls;
     let expire_out = sched.expire_out;
     fired += sched
         .queue
-        .drain_due_while(now, EXPIRE_PER_TICK, |entry| unsafe {
+        .drain_due_while(now, EXPIRE_PER_STEP, |entry| unsafe {
             if expire_out < 0 {
                 // No consumer is wired: there is nobody to retain it for,
                 // and holding it would fill the queue against a channel
@@ -307,6 +325,7 @@ fn handle_tick(sched: &mut TtlState, payload: &[u8]) {
     sched.m_expired += fired as u64;
     // SAFETY: the module's own syscall table, checked inside.
     unsafe { sweep_owed(sched) };
+    fired >= EXPIRE_PER_STEP && sched.queue.peek().is_some_and(|e| e.deadline_ms <= now)
 }
 
 /// Queue `entry`. A full queue keeps the soonest deadlines: the entry
@@ -522,36 +541,60 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
             return StepReturn::Continue;
         }
         let sys = &*sys_ptr;
-        if let Some((mt, len)) = read_envelope(
-            &mut sched.tick_inbox,
-            sys,
-            sched.tick_in,
-            &mut sched.scratch,
-        ) {
+        let mut w = Wake::new(dev_millis(sys));
+        let mut budget = FRAMES_PER_STEP;
+        while let Some((mt, len)) = (budget > 0)
+            .then(|| {
+                read_envelope(
+                    &mut sched.tick_inbox,
+                    sys,
+                    sched.tick_in,
+                    &mut sched.scratch,
+                )
+            })
+            .flatten()
+        {
+            budget -= 1;
             if mt == MSG_LEASE_TICK {
                 let mut tmp = [0u8; SCRATCH_BUF_SIZE];
                 tmp[..len].copy_from_slice(&sched.scratch[..len]);
                 handle_tick(sched, &tmp[..len]);
             }
         }
-        if let Some((mt, len)) = read_envelope(
-            &mut sched.lease_deadlines_inbox,
-            sys,
-            sched.lease_deadlines_in,
-            &mut sched.scratch,
-        ) {
+        w.again_if(budget == 0);
+        let mut budget = FRAMES_PER_STEP;
+        while let Some((mt, len)) = (budget > 0)
+            .then(|| {
+                read_envelope(
+                    &mut sched.lease_deadlines_inbox,
+                    sys,
+                    sched.lease_deadlines_in,
+                    &mut sched.scratch,
+                )
+            })
+            .flatten()
+        {
+            budget -= 1;
             if mt == MSG_LEASE_CTRL {
                 let mut tmp = [0u8; SCRATCH_BUF_SIZE];
                 tmp[..len].copy_from_slice(&sched.scratch[..len]);
                 handle_lease_deadline(sched, &tmp[..len]);
             }
         }
-        if let Some((mt, len)) = read_envelope(
-            &mut sched.kv_expiry_inbox,
-            sys,
-            sched.kv_expiry_in,
-            &mut sched.scratch,
-        ) {
+        w.again_if(budget == 0);
+        let mut budget = FRAMES_PER_STEP;
+        while let Some((mt, len)) = (budget > 0)
+            .then(|| {
+                read_envelope(
+                    &mut sched.kv_expiry_inbox,
+                    sys,
+                    sched.kv_expiry_in,
+                    &mut sched.scratch,
+                )
+            })
+            .flatten()
+        {
+            budget -= 1;
             let mut tmp = [0u8; SCRATCH_BUF_SIZE];
             tmp[..len].copy_from_slice(&sched.scratch[..len]);
             if mt == MSG_TTL_REGISTER {
@@ -560,18 +603,39 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
                 handle_clock_resume(sched, &tmp[..len]);
             }
         }
+        w.again_if(budget == 0);
+        // Expiry runs on the committed clock, which only a tick moves.
+        w.again_if(fire_due(sched));
         maybe_propose_tick(sched);
 
-        // Emit module-scope counters on the telemetry ring at a
-        // coarse cadence (no-op until the port is wired). ids follow the
-        // manifest `[observability] metrics` order.
-        sched.step_ctr = sched.step_ctr.wrapping_add(1);
-        if sched.step_ctr.is_multiple_of(5000) && !sched.syscalls.is_null() {
+        // Emit module-scope counters on the telemetry ring while it is
+        // collected. ids follow the manifest `[observability] metrics`
+        // order.
+        if telemetry::counters_due(sys, w.now(), &mut sched.counters_ms) {
             telemetry::emit_counters(
-                &*sched.syscalls,
+                sys,
                 &[sched.m_scheduled, sched.m_expired, sched.m_overflowed],
             );
         }
+        arm_wake(sched, sys, &mut w);
     }
     StepReturn::Continue
+}
+
+/// Arm the next step: the next tick proposal (unless a refused one waits
+/// on the output's drain) and the counter line while telemetry is
+/// collected. Inputs wake the rest.
+unsafe fn arm_wake(sched: &TtlState, sys: &SyscallTable, w: &mut Wake) {
+    if sched.propose_out >= 0 && !sched.propose_refused {
+        let interval = u64::from(sched.tick_interval_ms.max(1));
+        if sched.last_propose_ms == 0 {
+            w.again();
+        } else {
+            w.after(sched.last_propose_ms, interval);
+        }
+    }
+    if let Some(at) = telemetry::counters_next_ms(sys, sched.counters_ms) {
+        w.at(at);
+    }
+    w.arm(sys);
 }

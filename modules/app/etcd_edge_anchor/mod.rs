@@ -84,6 +84,10 @@ pub mod h2_flow;
 pub mod envelope;
 use envelope::{read_envelope, Inbox, ENVELOPE_HDR};
 
+#[path = "../../../target/fluxor/clustor-common/wake.rs"]
+pub mod wake;
+use wake::Wake;
+
 use etcd_codec::{
     build_grpc_trailers_block, build_lease_grant_response, build_lease_keepalive_response,
     build_range_response, build_response_headers_block, build_watch_response_header_full,
@@ -1131,13 +1135,15 @@ struct AnchorState {
     tokens: [Token; TOKENS_MAX],
     token_seq: u32,
 
-    // Monotonic counters emitted on the telemetry ring at
-    // a coarse step cadence; ids follow the manifest `[observability]
-    // metrics` order (0=requests, 1=forwarded, 2=net_errors).
+    // Monotonic counters emitted on the telemetry ring every
+    // `telemetry::COUNTERS_PERIOD_MS` while it is collected; ids follow the
+    // manifest `[observability] metrics` order (0=requests, 1=forwarded,
+    // 2=net_errors).
     m_requests: u64,
     m_forwarded: u64,
     m_net_errors: u64,
-    step_ctr: u64,
+    /// `dev_millis` of the last module-scope counter emit.
+    counters_ms: u64,
 
     slots: [Slot; MAX_CONNS],
     /// Outbound frames are built in `scratch[..SCRATCH_BUF_SIZE]`; an
@@ -1251,7 +1257,7 @@ impl AnchorState {
         self.m_requests = 0;
         self.m_forwarded = 0;
         self.m_net_errors = 0;
-        self.step_ctr = 0;
+        self.counters_ms = 0;
 
         let mut i = 0;
         while i < MAX_CONNS {
@@ -4064,12 +4070,14 @@ unsafe fn poll_routed_in(anchor: &mut AnchorState) -> bool {
     ) else {
         return false;
     };
+    // A frame taken but not one to act on answers `true` too: the next is
+    // read.
     if msg_type != MSG_KV_RESPONSE {
-        return false;
+        return true;
     }
     const RESP_HEAD: usize = 8 + 1 + 1 + 8 + 2;
     if payload_len < RESP_HEAD {
-        return false;
+        return true;
     }
 
     // Parse the response head from the reply buffer; the body is moved
@@ -4090,7 +4098,7 @@ unsafe fn poll_routed_in(anchor: &mut AnchorState) -> bool {
     }
     anchor.last_rev = anchor.last_rev.max(revision);
     if body_off + body_len > payload_len {
-        return false;
+        return true;
     }
     // The fence tail: `[applied_index:8][applied_term:8]…`.
     let tail = body_off + body_len;
@@ -5890,6 +5898,25 @@ fn grant_lease(anchor: &mut AnchorState, id: u64, ttl_ms: u32) -> Result<(), Att
 
 /// Answer what waits on a session that is no more, or on an answer that was
 /// lost: no one else will.
+/// When [`sweep_sessions`] next gives up an unanswered lease op: the
+/// earliest pending op's `LEASE_ANSWER_MS` past, or `None` with none
+/// pending.
+fn lease_answer_due(anchor: &AnchorState) -> Option<u64> {
+    let mut due: Option<u64> = None;
+    for slot in anchor.slots.iter() {
+        if slot.conn_id == SLOT_FREE {
+            continue;
+        }
+        for s in slot.streams.iter() {
+            if s.pending_lease_id != 0 && s.method != GrpcMethod::LeaseRevoke {
+                let at = s.lease_since_ms.saturating_add(LEASE_ANSWER_MS + 1);
+                due = Some(due.map_or(at, |d| d.min(at)));
+            }
+        }
+    }
+    due
+}
+
 fn sweep_sessions(anchor: &mut AnchorState) {
     anchor.sweep_due = false;
     let now = anchor.now_ms();
@@ -6096,9 +6123,10 @@ unsafe fn poll_relocate_lease(anchor: &mut AnchorState) -> bool {
     true
 }
 
-/// Drive the lease and watch handoff machines one tick, and say when a
-/// relocation of either completes.
-fn lease_step(anchor: &mut AnchorState) {
+/// Drive the lease and watch handoff machines at the clock `w` measures
+/// from, and say when a relocation of either completes. Reports their
+/// next deadlines, and when an unanswered lease op is given up, to `w`.
+fn lease_step(anchor: &mut AnchorState, w: &mut Wake) {
     if anchor.relocate_at_sessions != 0
         && !anchor.auto_relocated
         && anchor.lsa.in_service_count() + anchor.wsa.in_service_count()
@@ -6118,9 +6146,23 @@ fn lease_step(anchor: &mut AnchorState) {
         let act = anchor.wsa.step(&mut sink);
         anchor.sweep_due |= act != AnchorAction::None;
     }
-    // Now and then, too, for an answer lost with no session ending.
-    if anchor.sweep_due || anchor.step_ctr.is_multiple_of(256) {
+    // And once an answer is overdue, for one lost with no session ending.
+    let overdue = lease_answer_due(anchor);
+    if anchor.sweep_due || overdue.is_some_and(|at| at <= w.now()) {
         sweep_sessions(anchor);
+    }
+    if let Some(at) = lease_answer_due(anchor) {
+        w.at(at);
+    }
+    if anchor.lease_ctrl_out >= 0 {
+        if let Some(at) = anchor.lsa.next_due_ms() {
+            w.at(at);
+        }
+    }
+    if anchor.watch_ctrl_out >= 0 {
+        if let Some(at) = anchor.wsa.next_due_ms() {
+            w.at(at);
+        }
     }
     if anchor.lsa.relocations != anchor.lease_relocations_seen {
         anchor.lease_relocations_seen = anchor.lsa.relocations;
@@ -6215,13 +6257,13 @@ unsafe fn poll_lease_in(anchor: &mut AnchorState) -> bool {
         return false;
     };
     if msg_type != MSG_LEASE_STATE {
-        return false;
+        return true;
     }
     // MSG_LEASE_STATE: [session_id:16][epoch:4][lease_id:8][status:1]
     //                  [ttl_ms:4][granted:8][deadline:8] = 49 bytes.
     const LEASE_STATE_LEN: usize = sc::SESSION_HEADER + 8 + 1 + 4 + 8 + 8;
     if payload_len < LEASE_STATE_LEN {
-        return false;
+        return true;
     }
 
     let at = sc::SESSION_HEADER;
@@ -6859,7 +6901,7 @@ unsafe fn poll_watch_in(anchor: &mut AnchorState) -> bool {
         return false;
     };
     if msg_type != MSG_WATCH_FRAME {
-        return false;
+        return true;
     }
     // Every frame read counts as relayed for its watch's session: the
     // registry serving the watch counts each frame the fanout writes
@@ -6876,7 +6918,7 @@ unsafe fn poll_watch_in(anchor: &mut AnchorState) -> bool {
     // Min envelope: 8 watch_id + 2 kpg + 8 rev + 1 op + 2 klen + 2 vlen = 23
     const MIN_WATCH_FRAME_LEN: usize = 8 + 2 + 8 + 1 + 2 + 2;
     if payload_len < MIN_WATCH_FRAME_LEN {
-        return false;
+        return true;
     }
 
     // Wire shape (per `watch_registry::handle_mutation`):
@@ -6938,14 +6980,14 @@ unsafe fn poll_watch_in(anchor: &mut AnchorState) -> bool {
     let key_len = u16::from_le_bytes([anchor.reply[19], anchor.reply[20]]) as usize;
     let key_off = 21;
     if key_off + key_len + 2 > payload_len {
-        return false;
+        return true;
     }
     let vlen_off = key_off + key_len;
     let value_len =
         u16::from_le_bytes([anchor.reply[vlen_off], anchor.reply[vlen_off + 1]]) as usize;
     let value_off = vlen_off + 2;
     if value_off + value_len > payload_len {
-        return false;
+        return true;
     }
 
     // A large value's manifest — the event's value, or the value it
@@ -6964,7 +7006,7 @@ unsafe fn poll_watch_in(anchor: &mut AnchorState) -> bool {
     let mut key_buf = [0u8; STORE_KEY_MAX];
     let mut val_buf = [0u8; 4096];
     if key_len > key_buf.len() || value_len > val_buf.len() {
-        return false;
+        return true;
     }
     let key_clip = key_len;
     let val_clip = value_len;
@@ -7451,6 +7493,17 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
     }
     let anchor = unsafe { &mut *state.cast::<AnchorState>() };
 
+    if anchor.syscalls.is_null() {
+        return StepReturn::Continue;
+    }
+    // SAFETY: the loader's syscall table, checked non-null.
+    let sys = unsafe { &*anchor.syscalls };
+    let mut w = Wake::new(unsafe { dev_millis(sys) });
+    // Every handoff deadline the session layers set this step is measured
+    // from now.
+    anchor.lsa.set_now(w.now());
+    anchor.wsa.set_now(w.now());
+
     match anchor.phase {
         AnchorPhase::Init => unsafe {
             if net_send_bind_pic(anchor) {
@@ -7460,11 +7513,11 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
         AnchorPhase::WaitBound | AnchorPhase::Listening => {}
     }
 
-    // Drain both channels in a per-tick loop so we don't gate every
-    // SET on the 1-frame-per-tick poll ceiling. HTTP/2 splits one
+    // Drain every channel in a per-step loop so we don't gate every
+    // SET on a one-frame-per-step poll ceiling. HTTP/2 splits one
     // logical request across multiple frames (preface / SETTINGS /
-    // HEADERS / DATA / END_STREAM), so 1 envelope/tick caps the
-    // anchor at `tick_hz / frames_per_op` — well below the worker.
+    // HEADERS / DATA / END_STREAM). What the budget leaves goes on in the
+    // next pass.
     const PER_TICK_ANCHOR_BUDGET: u32 = 64;
     let mut budget = PER_TICK_ANCHOR_BUDGET;
     unsafe {
@@ -7485,8 +7538,13 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
             }
             budget -= 1;
         }
-        lease_step(anchor);
+        w.again_if(budget == 0);
+        lease_step(anchor, &mut w);
+        // A watch event being resolved holds the ones behind it on
+        // `watch_in`; one given up here lets them go in the next pass.
+        let held = anchor.wlg.corr != 0;
         lg_step(anchor);
+        w.again_if(held && anchor.wlg.corr == 0 && anchor.watch_in >= 0);
         serve_lease_end(anchor);
         serve_snapshot(anchor);
         serve_record_load(anchor, LOAD_AUTH);
@@ -7494,16 +7552,58 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
         serve_auth_probe(anchor);
         flush_slots(anchor);
 
-        // Emit module-scope counters on the telemetry ring at a
-        // coarse cadence (no-op until the port is wired). ids follow the
-        // manifest `[observability] metrics` order.
-        anchor.step_ctr = anchor.step_ctr.wrapping_add(1);
-        if anchor.step_ctr.is_multiple_of(5000) && !anchor.syscalls.is_null() {
+        // Emit module-scope counters on the telemetry ring while it is
+        // collected. ids follow the manifest `[observability] metrics`
+        // order.
+        if telemetry::counters_due(sys, w.now(), &mut anchor.counters_ms) {
             telemetry::emit_counters(
-                &*anchor.syscalls,
+                sys,
                 &[anchor.m_requests, anchor.m_forwarded, anchor.m_net_errors],
             );
         }
+        arm_wake(anchor, sys, &mut w);
     }
     StepReturn::Continue
+}
+
+/// Arm the next step with every deadline the anchor keeps besides the
+/// session layers' (reported by [`lease_step`]): large-value exchanges that
+/// may stall, ended leases' deletions to send again, a failed record load's
+/// retry, the auth records' next probe, and the counter line while
+/// telemetry is collected. Inputs, and the drain of an output that refused
+/// a write, wake the rest.
+unsafe fn arm_wake(anchor: &AnchorState, sys: &SyscallTable, w: &mut Wake) {
+    for l in anchor.lg.iter() {
+        // A session waiting for room is sent once the output drains; its
+        // stall is not measured meanwhile.
+        if l.corr != 0 && l.corr != LG_UNSENT {
+            w.after(l.since_ms, LG_STALL_MS + 1);
+        }
+    }
+    if anchor.wlg.corr != 0 {
+        w.after(anchor.wlg.since_ms, LG_STALL_MS + 1);
+    }
+    if anchor.kv_out >= 0 {
+        for e in anchor.lease_end.iter() {
+            if e.id != 0 {
+                w.ahead(e.at_ms);
+            }
+        }
+        for rl in [&anchor.auth_load, &anchor.lease_load] {
+            if rl.state == 0 {
+                w.ahead(rl.retry_ms);
+            }
+        }
+        if anchor.auth.loaded
+            && anchor.auth_load.state == 2
+            && anchor.auth_probe_corr == 0
+            && !anchor.auth_job.active
+        {
+            w.ahead(anchor.auth_probe_ms);
+        }
+    }
+    if let Some(at) = telemetry::counters_next_ms(sys, anchor.counters_ms) {
+        w.at(at);
+    }
+    w.arm(sys);
 }

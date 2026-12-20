@@ -54,6 +54,10 @@ use cdc_subscribe::exchange::RECORD_MAX;
 use cdc_subscribe::wire::{FRAME_PAYLOAD_MAX, MSG_KV_RESPONSE};
 use cdc_subscribe::{SubscribeIo, Subscriptions};
 
+#[path = "../../../target/fluxor/clustor-common/wake.rs"]
+pub mod wake;
+use wake::Wake;
+
 #[path = "../../common/envelope.rs"]
 pub mod envelope;
 use envelope::{read_envelope, Inbox, ENVELOPE_HDR};
@@ -77,6 +81,10 @@ struct FrontState {
     kv_inbox: Inbox,
     draining: u8,
     outbox: ExchangeOutbox,
+    /// The answer a record `response_out` can never carry was refused with;
+    /// 0 when none was. Nothing more is placed once it is set, and the step
+    /// fails with it.
+    refused: i32,
     subs: Subscriptions,
     kv_buf: [u8; KV_IN_MAX],
     // The request record being read, and the response record being written.
@@ -101,16 +109,20 @@ fluxor_rt::define_params! {
 struct ShellIo<'a> {
     sys: &'a SyscallTable,
     kv_out: i32,
+    /// A read was refused: the channel's drain wakes the module for it.
+    refused: bool,
 }
 
 impl SubscribeIo for ShellIo<'_> {
     fn send_kv(&mut self, frame: &mut [u8]) -> bool {
         // SAFETY: `frame` is a live, exclusively borrowed buffer of exactly
         // `frame.len()` bytes; the kernel write only reads it.
-        unsafe {
+        let sent = unsafe {
             (self.sys.channel_write)(self.kv_out, frame.as_mut_ptr(), frame.len())
                 == frame.len() as i32
-        }
+        };
+        self.refused |= !sent;
+        sent
     }
 }
 
@@ -146,6 +158,7 @@ pub extern "C" fn module_new(
         s.kv_inbox = Inbox::new();
         s.draining = 0;
         s.outbox = ExchangeOutbox::new();
+        s.refused = 0;
         s.subs.reset();
         s.subs.feed_id = 1;
         s.subs.table_id = 0;
@@ -177,23 +190,39 @@ pub extern "C" fn module_drain(state: *mut u8) -> i32 {
 }
 
 /// Place records until the port is full, nothing can be written, or the
-/// step's budget is spent.
-unsafe fn flush_records(s: &mut FrontState, now: u64) {
+/// step's budget is spent: true when the budget stopped it.
+/// One that can never land is recorded in `refused`, and nothing more is
+/// placed.
+unsafe fn flush_records(s: &mut FrontState, now: u64) -> bool {
+    if s.refused != 0 {
+        return false;
+    }
+    match place_records(s, now) {
+        Ok(more) => more,
+        Err(rc) => {
+            s.refused = rc;
+            false
+        }
+    }
+}
+
+unsafe fn place_records(s: &mut FrontState, now: u64) -> Result<bool, i32> {
     let sys = &*s.syscalls;
     if s.response_out < 0 {
-        return;
+        return Ok(false);
     }
     for _ in 0..RECORDS_PER_STEP {
-        if !s.outbox.flush(sys, s.response_out, &s.out) {
-            return;
+        if !s.outbox.flush(sys, s.response_out, &s.out)? {
+            return Ok(false);
         }
         let Some(n) = s.subs.next_record(now, &mut s.out) else {
-            return;
+            return Ok(false);
         };
-        if !s.outbox.send(sys, s.response_out, &s.out, n) {
-            return;
+        if !s.outbox.send(sys, s.response_out, &s.out, n)? {
+            return Ok(false);
         }
     }
+    Ok(true)
 }
 
 /// Read request records while the subscriptions can take them.
@@ -254,15 +283,30 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
         let mut io = ShellIo {
             sys,
             kv_out: s.kv_out,
+            refused: false,
         };
         s.subs.step(&mut io, now);
+        let refused = io.refused;
 
-        flush_records(s, now);
+        let more = flush_records(s, now);
+
+        // A record `response_out` can never carry: holding it would wait for
+        // a drain that cannot help.
+        if s.refused != 0 {
+            return StepReturn::error(s.refused);
+        }
 
         // 3. Drain: once nothing is held or owed, report Done.
         if s.draining == 1 && s.subs.idle() && !s.outbox.holding() {
             return StepReturn::Done;
         }
+        let mut w = Wake::new(now);
+        // The record budget left records to place; else the feed's clock.
+        w.again_if(more);
+        if let Some(at) = s.subs.next_due_ms(!refused) {
+            w.at(at);
+        }
+        w.arm(sys);
         StepReturn::Continue
     }
 }

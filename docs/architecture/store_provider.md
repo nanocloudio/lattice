@@ -116,7 +116,7 @@ finishing a record no write is taken (`IN_PROGRESS`). A write is applied
 only once every record before it is durable, so writes reach the store and
 its log in the order they are taken and each answer's revision is exactly
 its own. An answer goes when its caller collects it, when that caller asks
-a different write, or after `IDLE_STEPS` steps unasked; the write stands
+a different write, or after `IDLE_MS` (60 s) unasked; the write stands
 either way. With the heap spent on other callers' answers, a new write is
 not taken (`IN_PROGRESS`) — another caller's answer is never dropped. A
 large value's upload resumes where it stopped when the store refuses a
@@ -126,7 +126,13 @@ On a replica a write is taken when first asked, offered to the group's log
 in seq order (at most `WINDOW` undecided at once, a large value's chunks
 `CHUNK_WINDOW` at a time and its manifest once every chunk has applied),
 applied here when it comes back, and answered once a position marker
-covers it. One found lost — nothing applied for `REOFFER_STEPS` — is
+covers it. A replica uploads one large value at a time, and an upload moves
+only when its write is asked. One whose caller has gone `REOFFER_MS` (2 s)
+without asking (a document re-rendered: its next value is another write)
+gives the upload up to the next large write asked; asked again, it starts
+over, its chunks already stored applying as nothing. The store heartbeat
+counts these (`handover=`) and gives the age in ms of the upload under
+way (`upage=`). One found lost — nothing applied for `REOFFER_MS` — is
 offered again with every write after it, and the origin record makes a
 second offer of an applied write nothing. Reads, LIST, CHANGES and
 subscriptions are this replica's, at the revision it has applied.

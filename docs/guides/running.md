@@ -49,8 +49,9 @@ uniformly to every replica — the single-node config below uses
 
 One node is its own quorum (`voter_count: 1`): a Redis `SET` is
 appended to the WAL, fsynced, committed, and applied before the `+OK`
-comes back. Raft wire port 9090, diagnostic HTTP port 19090, Redis
-on the port you pass.
+comes back. A single voter has no peers, so the graph carries no
+peer transport (`peer_router`); diagnostic HTTP port 19090, Redis on
+the port you pass.
 
 ```sh
 fluxor run --replicas 1 --var REDIS_PORT=6390 - <<'EOF'
@@ -77,12 +78,6 @@ modules:
       sweep_wrap: 1
 
   # ── Clustor client-proposal pipeline ─────────────────────
-  - name: peer_router
-    params:
-      self_id: __SELF_ID__
-      peer_count: 1
-      listen_port: __LISTEN_PORT__
-      peer0: "127.0.0.1:__PEER0_PORT__"
   - name: gateway
     params:
       self_id: __SELF_ID__

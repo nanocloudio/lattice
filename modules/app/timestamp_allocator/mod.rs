@@ -100,6 +100,10 @@ pub mod telemetry;
 pub mod envelope;
 use envelope::{read_envelope, Inbox, ENVELOPE_HDR};
 
+#[path = "../../../target/fluxor/clustor-common/wake.rs"]
+pub mod wake;
+use wake::Wake;
+
 /// Requests held while an advance commits. Fixed; overflow is a typed
 /// reject, never a grow.
 const HOLD_CAPACITY: usize = 32;
@@ -107,9 +111,6 @@ const HOLD_CAPACITY: usize = 32;
 /// Scratch big enough for the largest inbound payload (a 40-byte lease
 /// record) with headroom.
 const SCRATCH: usize = 64;
-
-/// Metric emit cadence, in steps. Matches the other app modules.
-const EMIT_EVERY: u64 = 5000;
 
 /// How long an advance may go uncommitted before it is proposed again.
 /// Longer than a commit takes on a healthy cluster, so a copy is sent only
@@ -152,27 +153,29 @@ struct AllocState {
     auto_grant_to: u32,
     /// Timestamps per auto-granted lease.
     auto_grant_size: u32,
-    /// Steps between bootstrap probes while `Unestablished`, and
+    /// Milliseconds between bootstrap probes while `Unestablished`, and
     /// between reserve top-up checks once established. Grants
     /// themselves are demand-driven (the worker requests on
     /// `lease_request` when low), so an idle graph proposes nothing
     /// after the initial establishment + first grant.
-    auto_grant_interval_steps: u32,
+    auto_grant_interval_ms: u32,
     /// Wrap outbound proposals in clustor's `MSG_CLIENT_PROPOSAL`
     /// envelope with `LATTICE_RECORD_TAG` (`1`, for graphs whose
     /// `propose_out` is wired to `gateway.client_requests`), or emit
     /// bare records (`0`, the contract-test surface).
     propose_wrap: u32,
 
-    /// Step counter driving the auto-grant/bootstrap cadence.
-    auto_ctr: u32,
+    /// `dev_millis` at which the auto-grant/bootstrap cadence next acts
+    /// (0: not started; the first is one interval after the first step).
+    auto_at_ms: u64,
 
     // ── Metric counters (ids follow manifest `[observability] metrics`) ──
     m_grants: u64,
     m_proposals: u64,
     m_holds: u64,
     m_rejects: u64,
-    step_ctr: u64,
+    /// `dev_millis` of the last counters emit.
+    counters_ms: u64,
 
     /// When the outstanding advance was last proposed, device-local
     /// milliseconds. It only paces the resend and reaches no record.
@@ -202,14 +205,14 @@ impl AllocState {
         self.advance_chunk = DEFAULT_ADVANCE_CHUNK as u32;
         self.auto_grant_to = 0;
         self.auto_grant_size = DEFAULT_ADVANCE_CHUNK as u32;
-        self.auto_grant_interval_steps = 2000;
+        self.auto_grant_interval_ms = 2000;
         self.propose_wrap = 0;
-        self.auto_ctr = 0;
+        self.auto_at_ms = 0;
         self.m_grants = 0;
         self.m_proposals = 0;
         self.m_holds = 0;
         self.m_rejects = 0;
-        self.step_ctr = 0;
+        self.counters_ms = 0;
         self.proposed_ms = 0;
         self.reserve.init(1);
         self.hold = [LeaseRequest {
@@ -275,9 +278,9 @@ fluxor_rt::define_params! {
     4, auto_grant_size, u32, 65536
         => |s, d, len| { s.auto_grant_size = p_u32(d, len, 0, 65536); };
 
-    // Steps between auto-grant proposals / bootstrap probes.
-    5, auto_grant_interval_steps, u32, 2000
-        => |s, d, len| { s.auto_grant_interval_steps = p_u32(d, len, 0, 2000); };
+    // Milliseconds between auto-grant proposals / bootstrap probes.
+    5, auto_grant_interval_ms, u32, 2000
+        => |s, d, len| { s.auto_grant_interval_ms = p_u32(d, len, 0, 2000); };
 
     // 1 = wrap proposals for gateway.client_requests (see AllocState).
     6, propose_wrap, u32, 0
@@ -407,15 +410,18 @@ unsafe fn resend_overdue_advance(s: &mut AllocState, sys: &SyscallTable) -> bool
 /// from it in that order. When the reserve
 /// cannot cover a lease, propose an advance instead and grant on a
 /// later cadence tick.
-unsafe fn auto_grant_tick(s: &mut AllocState, sys: &SyscallTable) {
+unsafe fn auto_grant_tick(s: &mut AllocState, sys: &SyscallTable, now: u64) {
     if s.auto_grant_to == 0 || s.propose_out < 0 {
         return;
     }
-    let interval = s.auto_grant_interval_steps.max(1);
-    s.auto_ctr = s.auto_ctr.wrapping_add(1);
-    if !u64::from(s.auto_ctr).is_multiple_of(u64::from(interval)) {
+    let interval = u64::from(s.auto_grant_interval_ms.max(1));
+    if s.auto_at_ms == 0 {
+        s.auto_at_ms = now.saturating_add(interval);
+    }
+    if now < s.auto_at_ms {
         return;
     }
+    s.auto_at_ms = now.saturating_add(interval);
     match s.reserve.phase {
         ReservePhase::Unestablished => {
             let Ok(probe) = s.reserve.plan_bootstrap(s.advance_chunk as u64) else {
@@ -555,21 +561,21 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
             acted = resend_overdue_advance(s, sys);
         }
         if !acted {
-            pump_request(s, sys);
+            acted = pump_request(s, sys);
         }
 
         // The unsolicited worker-lease cadence runs
         // alongside the request/reply pump; it is time-driven, not
-        // demand-driven, so it must tick every step regardless of
+        // demand-driven, so it is checked every step regardless of
         // whether the pump acted.
-        auto_grant_tick(s, sys);
+        let now = dev_millis(sys);
+        auto_grant_tick(s, sys, now);
 
         // Observability: emit module-scope counters on the metrics
         // port at a
         // coarse cadence (no-op until wired). ids follow manifest order;
         // `epoch` and `high_water` are levels, not rates.
-        s.step_ctr = s.step_ctr.wrapping_add(1);
-        if s.step_ctr.is_multiple_of(EMIT_EVERY) {
+        if telemetry::counters_due(sys, now, &mut s.counters_ms) {
             telemetry::emit_counters(
                 sys,
                 &[
@@ -582,8 +588,36 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
                 ],
             );
         }
+        arm_wake(s, sys, now, acted);
     }
     StepReturn::Continue
+}
+
+/// The next step: the next pass after a step that acted (one bounded action
+/// per step; more may be held or queued), the overdue advance's resend, the
+/// auto-grant cadence while it has something to do (a probe while
+/// unestablished, a top-up while the reserve is short), and the counters'
+/// window while telemetry is collected.
+unsafe fn arm_wake(s: &AllocState, sys: &SyscallTable, now: u64, acted: bool) {
+    let mut w = Wake::new(now);
+    w.again_if(acted);
+    if s.reserve.pending_advance().is_some() {
+        w.after(s.proposed_ms, ADVANCE_RESEND_MS);
+    }
+    if s.auto_grant_to != 0 && s.propose_out >= 0 {
+        let owed = match s.reserve.phase {
+            ReservePhase::Unestablished => true,
+            ReservePhase::Ready => s.reserve.free() < u64::from(s.auto_grant_size.max(1)),
+            ReservePhase::AwaitingCommit => false,
+        };
+        if owed {
+            w.at(s.auto_at_ms);
+        }
+    }
+    if let Some(at) = telemetry::counters_next_ms(sys, s.counters_ms) {
+        w.at(at);
+    }
+    w.arm(sys);
 }
 
 /// Try to serve the oldest held request. Returns true when an envelope

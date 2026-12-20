@@ -91,6 +91,10 @@ pub mod wire;
 pub mod kv_call;
 use kv_call::{KvCall, Retry, BODY_AT};
 
+#[path = "../../../target/fluxor/clustor-common/wake.rs"]
+pub mod wake;
+use wake::Wake;
+
 #[path = "../../common/span_wire.rs"]
 pub mod span_wire;
 
@@ -255,7 +259,8 @@ struct CoordState {
     m_pages: u64,
     m_restored: u64,
     m_errors: u64,
-    step_ctr: u32,
+    /// `dev_millis` of the last counters emit.
+    counters_ms: u64,
     logged_fault: u8,
     /// When the request in flight was first sent, and whether its silence
     /// was reported.
@@ -302,7 +307,7 @@ impl CoordState {
         self.m_pages = 0;
         self.m_restored = 0;
         self.m_errors = 0;
-        self.step_ctr = 0;
+        self.counters_ms = 0;
         self.logged_fault = 0;
         self.sent_ms = 0;
         self.stall_logged = false;
@@ -1069,8 +1074,8 @@ pub extern "C" fn module_new(
 
 /// Read one answer off the pair the request in flight went on, and apply it
 /// when it is that request's. The other pair's are late ones: read and
-/// dropped.
-unsafe fn take_answer(c: &mut CoordState, pair: Pair, now: u64) {
+/// dropped. True when one was read.
+unsafe fn take_answer(c: &mut CoordState, pair: Pair, now: u64) -> bool {
     let sys = &*c.syscalls;
     let mut env = [0u8; ENVELOPE_HDR + ENV_BUF];
     let (inbox, chan) = match pair {
@@ -1078,13 +1083,13 @@ unsafe fn take_answer(c: &mut CoordState, pair: Pair, now: u64) {
         Pair::Target => (&mut c.target_inbox, c.target_in),
     };
     if chan < 0 {
-        return;
+        return false;
     }
-    let Some((MSG_KV_RESPONSE, len)) = read_envelope(inbox, sys, chan, &mut env) else {
-        return;
+    let Some((mt, len)) = read_envelope(inbox, sys, chan, &mut env) else {
+        return false;
     };
-    if pair != c.pair {
-        return;
+    if mt != MSG_KV_RESPONSE || pair != c.pair {
+        return true;
     }
     if let Some(a) = c.call.answer(env.get(..len).unwrap_or(&[]), now) {
         // The consensus position the answer was produced at (0 where no log
@@ -1092,6 +1097,7 @@ unsafe fn take_answer(c: &mut CoordState, pair: Pair, now: u64) {
         let applied_index = a.fence.map_or(0, |f| f.applied_index);
         on_kv_response(c, a.result, a.body, applied_index);
     }
+    true
 }
 
 #[no_mangle]
@@ -1111,9 +1117,11 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
     }
 
     // SAFETY: the syscall table is the runtime's, checked non-null.
+    let mut read = false;
+    let refused;
     unsafe {
-        take_answer(c, Pair::Source, now);
-        take_answer(c, Pair::Target, now);
+        read |= take_answer(c, Pair::Source, now);
+        read |= take_answer(c, Pair::Target, now);
         let out = match c.pair {
             Pair::Source => c.kv_out,
             Pair::Target => c.target_out,
@@ -1121,6 +1129,7 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
         if kv_call::pump(&mut c.call, &*sys_ptr, out, now) {
             fault(c, b"[bkp] a request was never answered");
         }
+        refused = c.call.write_refused(now);
     }
 
     report_stall(c, now);
@@ -1133,14 +1142,34 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
         }
     }
 
-    c.step_ctr = c.step_ctr.wrapping_add(1);
-    if c.step_ctr.is_multiple_of(5000) {
-        unsafe {
-            telemetry::emit_counters(
-                &*sys_ptr,
-                &[c.m_records, c.m_pages, c.m_restored, c.m_errors],
-            );
+    unsafe {
+        let sys = &*sys_ptr;
+        if telemetry::counters_due(sys, now, &mut c.counters_ms) {
+            telemetry::emit_counters(sys, &[c.m_records, c.m_pages, c.m_restored, c.m_errors]);
         }
+        arm_wake(c, sys, now, read, refused);
     }
     StepReturn::Continue
+}
+
+/// The next step: an answer left unread (one per pair is read per step),
+/// the request's write or retry, the start delay, the stall report while a
+/// request waits, and the counters' window while telemetry is collected.
+/// A refused write waits for its channel to drain.
+unsafe fn arm_wake(c: &CoordState, sys: &SyscallTable, now: u64, read: bool, refused: bool) {
+    let mut w = Wake::new(now);
+    w.again_if(read);
+    if let Some(at) = c.call.due_ms(!refused) {
+        w.at(at);
+    }
+    if c.state == S_WAIT {
+        w.after(c.boot_ms, u64::from(c.start_delay_ms));
+    }
+    if !c.call.idle() && !c.stall_logged {
+        w.after(c.sent_ms, STALL_REPORT_MS);
+    }
+    if let Some(at) = telemetry::counters_next_ms(sys, c.counters_ms) {
+        w.at(at);
+    }
+    w.arm(sys);
 }

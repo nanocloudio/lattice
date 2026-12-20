@@ -15,7 +15,7 @@ hardware_targets = ["bcm2712", "linux"]
 #
 # Fault injection for pump conformance: after every `linkdown_every`
 # acceptances the sink writes LINK DOWN (every exchange the pump holds
-# open becomes unknowable) and, after `linkdown_hold_steps`, LINK UP —
+# open becomes unknowable) and, after `linkdown_hold_ms`, LINK UP —
 # exercising the pump's mandatory re-issue path. Between the two, request
 # records are read and dropped unanswered: they were already invalidated
 # by the LINK DOWN, which is exactly the hole re-issuing exists to cover.

@@ -73,6 +73,10 @@ use doc_buf::DocBuf;
 #[path = "../../common/telemetry.rs"]
 pub mod telemetry;
 
+#[path = "../../../target/fluxor/clustor-common/wake.rs"]
+pub mod wake;
+use wake::Wake;
+
 #[path = "../../common/envelope.rs"]
 pub mod envelope;
 use envelope::{read_envelope, Inbox};
@@ -285,7 +289,8 @@ struct DialectState {
     resp_stream: u32,
     desc: [u8; DESC_BUF],
     env: [u8; wire::ENVELOPE_HDR + wire::FRAME_PAYLOAD_MAX],
-    step_ctr: u32,
+    /// `dev_millis` of the last module-scope counters emit.
+    counters_ms: u64,
     sessions: [Session; MAX_SESSIONS],
     /// The executor corrs this module has used, and the session a cancel
     /// in flight ends (index + 1; 0: none).
@@ -1633,6 +1638,115 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
     }
     let sys = unsafe { &*sys_ptr };
     // What is leaving goes first.
+    send_leaving(st, sys);
+    // An input read to its bound this step: the next pass takes the rest
+    // (bytes left unread step nothing by themselves).
+    let mut again = false;
+    // The executor's answers: read only while nothing is leaving (an
+    // answer is rendered into the buffer the one leaving is sent from).
+    let mut exec_read = 0;
+    while exec_read < 8 {
+        if !matches!(st.phase, PHASE_IDLE | PHASE_AWAIT) {
+            break;
+        }
+        let got = {
+            let DialectState {
+                exec_in,
+                exec_inbox,
+                env,
+                ..
+            } = st;
+            unsafe { read_envelope(exec_inbox, sys, *exec_in, env) }
+        };
+        let Some((msg, n)) = got else {
+            break;
+        };
+        on_exec(st, msg, n);
+        exec_read += 1;
+    }
+    again |= exec_read == 8;
+    if st.phase == PHASE_AWAIT && now_ms(st).saturating_sub(st.since_ms) > AWAIT_MS {
+        st.m_timeouts = st.m_timeouts.wrapping_add(1);
+        let n = answer_refusal(st, refused(OUT_TIMEOUT, why_timeout()));
+        to_client(st, n);
+    }
+    if st.phase == PHASE_IDLE {
+        bookmark_due(st);
+    }
+    // A new request only when idle: the producer waits in its channel.
+    let mut req_read = 0;
+    while req_read < 8 {
+        if st.phase != PHASE_IDLE {
+            break;
+        }
+        let got = {
+            let DialectState {
+                req_in,
+                req_inbox,
+                env,
+                ..
+            } = st;
+            unsafe { read_envelope(req_inbox, sys, *req_in, env) }
+        };
+        let Some((msg, n)) = got else {
+            // All that came has been taken, so a silence is the sender's.
+            if let Some((_, head)) = st.uploads.stalled(now_ms(st)) {
+                refuse_upload(st, &head, refused(OUT_TIMEOUT, why_stalled()));
+            }
+            break;
+        };
+        on_client(st, msg, n);
+        req_read += 1;
+    }
+    again |= req_read == 8;
+    // What this step put in flight goes now; once it has, the inputs held
+    // back while it was leaving are read in the next pass.
+    if matches!(st.phase, PHASE_TO_EXEC | PHASE_TO_CLIENT) {
+        send_leaving(st, sys);
+        again |= !matches!(st.phase, PHASE_TO_EXEC | PHASE_TO_CLIENT);
+    }
+    let now = now_ms(st);
+    unsafe {
+        if telemetry::counters_due(sys, now, &mut st.counters_ms) {
+            telemetry::emit_counters(
+                sys,
+                &[st.m_requests, st.m_answers, st.m_refused, st.m_timeouts],
+            );
+        }
+        arm_wake(st, sys, now, again);
+    }
+    StepReturn::Continue
+}
+
+/// Arm the next step. Writes to the inputs and outputs that drain after a
+/// refused write step the dialect; this adds the next pass when `again`,
+/// the request in flight's timeout, the followed watches' bookmarks and an
+/// upload's stall while idle, and the counters' period while telemetry is
+/// collected.
+unsafe fn arm_wake(st: &DialectState, sys: &SyscallTable, now: u64, again: bool) {
+    let mut w = Wake::new(now);
+    w.again_if(again);
+    if st.phase == PHASE_AWAIT {
+        w.after(st.since_ms, AWAIT_MS + 1);
+    }
+    if st.phase == PHASE_IDLE {
+        for x in st.sessions.iter().filter(|x| x.live) {
+            w.after(x.bookmark_ms, BOOKMARK_MS);
+        }
+        if let Some(at) = st.uploads.stall_at() {
+            w.at(at);
+        }
+    }
+    if let Some(at) = telemetry::counters_next_ms(sys, st.counters_ms) {
+        w.at(at);
+    }
+    w.arm(sys);
+}
+
+/// Send what is leaving: the request to the executor, then the answer to
+/// the client. A refused write keeps it, and the drained channel steps the
+/// module again.
+fn send_leaving(st: &mut DialectState, sys: &SyscallTable) {
     if st.phase == PHASE_TO_EXEC {
         let DialectState {
             exec_out,
@@ -1684,65 +1798,4 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
             st.phase = st.resume_phase;
         }
     }
-    // The executor's answers: read only while nothing is leaving (an
-    // answer is rendered into the buffer the one leaving is sent from).
-    for _ in 0..8 {
-        if !matches!(st.phase, PHASE_IDLE | PHASE_AWAIT) {
-            break;
-        }
-        let got = {
-            let DialectState {
-                exec_in,
-                exec_inbox,
-                env,
-                ..
-            } = st;
-            unsafe { read_envelope(exec_inbox, sys, *exec_in, env) }
-        };
-        let Some((msg, n)) = got else {
-            break;
-        };
-        on_exec(st, msg, n);
-    }
-    if st.phase == PHASE_AWAIT && now_ms(st).saturating_sub(st.since_ms) > AWAIT_MS {
-        st.m_timeouts = st.m_timeouts.wrapping_add(1);
-        let n = answer_refusal(st, refused(OUT_TIMEOUT, why_timeout()));
-        to_client(st, n);
-    }
-    if st.phase == PHASE_IDLE {
-        bookmark_due(st);
-    }
-    // A new request only when idle: the producer waits in its channel.
-    for _ in 0..8 {
-        if st.phase != PHASE_IDLE {
-            break;
-        }
-        let got = {
-            let DialectState {
-                req_in,
-                req_inbox,
-                env,
-                ..
-            } = st;
-            unsafe { read_envelope(req_inbox, sys, *req_in, env) }
-        };
-        let Some((msg, n)) = got else {
-            // All that came has been taken, so a silence is the sender's.
-            if let Some((_, head)) = st.uploads.stalled(now_ms(st)) {
-                refuse_upload(st, &head, refused(OUT_TIMEOUT, why_stalled()));
-            }
-            break;
-        };
-        on_client(st, msg, n);
-    }
-    st.step_ctr = st.step_ctr.wrapping_add(1);
-    if st.step_ctr.is_multiple_of(5000) {
-        unsafe {
-            telemetry::emit_counters(
-                sys,
-                &[st.m_requests, st.m_answers, st.m_refused, st.m_timeouts],
-            );
-        }
-    }
-    StepReturn::Continue
 }

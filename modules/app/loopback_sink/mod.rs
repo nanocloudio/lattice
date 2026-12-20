@@ -40,6 +40,10 @@ use query_exchange::QueryDesk;
 #[path = "../../common/telemetry.rs"]
 pub mod telemetry;
 
+#[path = "../../../target/fluxor/clustor-common/wake.rs"]
+pub mod wake;
+use wake::Wake;
+
 use cdc_wire::{
     resolved_frontier, CdcEvent, CDC_FLAG_BACKFILL, CDC_KIND_DELETE, CDC_KIND_PUT,
     CDC_KIND_RESOLVED,
@@ -52,8 +56,6 @@ const PER_STEP_BUDGET: u32 = 8;
 const SLOTS: usize = 2;
 const QUEUE: usize = 6;
 
-const EMIT_EVERY: u64 = 5000;
-
 #[repr(C)]
 struct SinkState {
     syscalls: *const SyscallTable,
@@ -63,15 +65,16 @@ struct SinkState {
     // ── params ──
     /// Write LINK DOWN after every N acceptances (0 = never).
     linkdown_every: u32,
-    /// Steps the link stays down before LINK UP.
-    linkdown_hold_steps: u32,
+    /// Milliseconds the link stays down before LINK UP.
+    linkdown_hold_ms: u32,
     /// Log every delivered event (`[sink] dlv …`) so an end-to-end
     /// test can assert exact delivery from the boot log. 0 = off.
     log_deliveries: u32,
 
     // ── link-loss script state ──
     acks_since_down: u32,
-    down_steps_left: u32,
+    /// `dev_millis` at which a link that is down is announced up again.
+    link_up_at_ms: u64,
     /// The scripted outage is due once the last answer has left.
     outage_due: bool,
 
@@ -92,10 +95,15 @@ struct SinkState {
     m_violations: u64,
     /// Highest resolved-watermark frontier delivered so far.
     max_resolved: u64,
-    step_ctr: u64,
+    /// `dev_millis` of the last counters emit.
+    counters_ms: u64,
 
     desk: QueryDesk<SLOTS, KEY_MAX, PAYLOAD_MAX, QUEUE>,
     outbox: ExchangeOutbox,
+    /// The answer a record `response_out` can never carry was refused with;
+    /// 0 when none was. Nothing more is placed once it is set, and the step
+    /// fails with it.
+    refused: i32,
     // The request record being read, and the response record being written.
     rec: [u8; RECORD_MAX],
     out: [u8; RECORD_MAX],
@@ -107,10 +115,10 @@ impl SinkState {
         self.request_in = -1;
         self.response_out = -1;
         self.linkdown_every = 0;
-        self.linkdown_hold_steps = 50;
+        self.linkdown_hold_ms = 50;
         self.log_deliveries = 0;
         self.acks_since_down = 0;
-        self.down_steps_left = 0;
+        self.link_up_at_ms = 0;
         self.outage_due = false;
         self.m_delivered = 0;
         self.m_acked = 0;
@@ -121,12 +129,13 @@ impl SinkState {
         self.m_key_hash = 0xcbf2_9ce4_8422_2325;
         self.m_violations = 0;
         self.max_resolved = 0;
-        self.step_ctr = 0;
+        self.counters_ms = 0;
         self.desk.reset(op::PUBLISH, flag::BROADCAST);
         // The backend is the module itself: up from the start, and LINK
         // reports only a change, so nothing is written for it.
         self.desk.link_up();
         self.outbox = ExchangeOutbox::new();
+        self.refused = 0;
     }
 }
 
@@ -138,9 +147,9 @@ fluxor_rt::define_params! {
     1, linkdown_every, u32, 0
         => |s, d, len| { s.linkdown_every = p_u32(d, len, 0, 0); };
 
-    // Steps the link stays down before LINK UP re-opens it.
-    2, linkdown_hold_steps, u32, 50
-        => |s, d, len| { s.linkdown_hold_steps = p_u32(d, len, 0, 50); };
+    // Milliseconds the link stays down before LINK UP re-opens it.
+    2, linkdown_hold_ms, u32, 50
+        => |s, d, len| { s.linkdown_hold_ms = p_u32(d, len, 0, 50); };
 
     // Log every delivered event to the boot log (test witness).
     3, log_deliveries, u32, 0
@@ -271,17 +280,27 @@ pub extern "C" fn module_new(
 }
 
 /// Place owed response records until the port is full or nothing is owed.
+/// One that can never land is recorded in `refused`, and nothing more is
+/// placed.
 unsafe fn flush_answers(s: &mut SinkState, sys: &SyscallTable) {
+    if s.refused == 0 {
+        if let Err(rc) = place_answers(s, sys) {
+            s.refused = rc;
+        }
+    }
+}
+
+unsafe fn place_answers(s: &mut SinkState, sys: &SyscallTable) -> Result<(), i32> {
     loop {
-        if !s.outbox.flush(sys, s.response_out, &s.out) {
-            return;
+        if !s.outbox.flush(sys, s.response_out, &s.out)? {
+            return Ok(());
         }
         // Every answer here carries an empty body.
         let Some(n) = s.desk.next_record(&[], &mut s.out) else {
-            return;
+            return Ok(());
         };
-        if !s.outbox.send(sys, s.response_out, &s.out, n) {
-            return;
+        if !s.outbox.send(sys, s.response_out, &s.out, n)? {
+            return Ok(());
         }
     }
 }
@@ -345,32 +364,34 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
     }
     let sys = unsafe { &*sys_ptr };
 
+    let now = unsafe { dev_millis(sys) };
+    let mut more = false;
     unsafe {
         flush_answers(s, sys);
 
         // Link lifecycle: a due outage starts once the answer before it has
-        // left; an outage counts down and re-opens.
+        // left; an outage lasts `linkdown_hold_ms` and re-opens.
         if s.outage_due && !s.desk.busy() {
             s.outage_due = false;
             if s.desk.link_down() {
-                s.down_steps_left = s.linkdown_hold_steps.max(1);
+                s.link_up_at_ms = now.saturating_add(u64::from(s.linkdown_hold_ms.max(1)));
                 s.m_linkdowns = s.m_linkdowns.wrapping_add(1);
             }
         }
-        if s.desk.link_is_down() {
-            if s.down_steps_left > 0 {
-                s.down_steps_left -= 1;
-            }
-            if s.down_steps_left == 0 {
-                s.desk.link_up();
-                let m = b"[sink] LINK_UP announced";
-                dev_log(sys, 2, m.as_ptr(), m.len());
-            }
+        if s.desk.link_is_down() && now >= s.link_up_at_ms {
+            s.desk.link_up();
+            let m = b"[sink] LINK_UP announced";
+            dev_log(sys, 2, m.as_ptr(), m.len());
         }
         flush_answers(s, sys);
 
         let mut budget = PER_STEP_BUDGET;
-        while budget > 0 {
+        loop {
+            if budget == 0 {
+                // Bounded: what is left is read in the next pass.
+                more = true;
+                break;
+            }
             budget -= 1;
             let discarding = s.desk.discarding();
             if !discarding && (!s.desk.can_take() || s.outage_due) {
@@ -396,9 +417,8 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
         }
     }
 
-    s.step_ctr = s.step_ctr.wrapping_add(1);
-    if s.step_ctr.is_multiple_of(EMIT_EVERY) {
-        unsafe {
+    unsafe {
+        if telemetry::counters_due(sys, now, &mut s.counters_ms) {
             telemetry::emit_counters(
                 sys,
                 &[
@@ -413,6 +433,28 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
                 ],
             );
         }
+        arm_wake(s, sys, now, more);
+    }
+    // A record `response_out` can never carry: holding it would wait for a
+    // drain that cannot help.
+    if s.refused != 0 {
+        return StepReturn::error(s.refused);
     }
     StepReturn::Continue
+}
+
+/// The next step: the next pass when the read budget left records unread or
+/// a due outage can start, the LINK UP while the link is down, the counters'
+/// window while telemetry is collected; requests and drained answers wake the
+/// rest.
+unsafe fn arm_wake(s: &SinkState, sys: &SyscallTable, now: u64, more: bool) {
+    let mut w = Wake::new(now);
+    w.again_if(more || (s.outage_due && !s.desk.busy()));
+    if s.desk.link_is_down() {
+        w.at(s.link_up_at_ms);
+    }
+    if let Some(at) = telemetry::counters_next_ms(sys, s.counters_ms) {
+        w.at(at);
+    }
+    w.arm(sys);
 }

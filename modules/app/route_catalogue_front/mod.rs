@@ -73,6 +73,10 @@ use envelope::{read_envelope, Inbox, ENVELOPE_HDR};
 #[path = "../../common/telemetry.rs"]
 pub mod telemetry;
 
+#[path = "../../../target/fluxor/clustor-common/wake.rs"]
+pub mod wake;
+use wake::Wake;
+
 /// The `MSG_KV_RESPONSE` head: corr, conn, result, revision, body length.
 const KV_RESP_HEAD: usize = 8 + 1 + 1 + 8 + 2;
 /// The `MSG_KV_REQUEST` head: corr, protocol, tenant, conn, consistency,
@@ -114,6 +118,10 @@ struct FrontState {
     in_flight_ms: u64,
     last_metrics_ms: u64,
     outbox: ExchangeOutbox,
+    /// The answer a record `response_out` can never carry was refused with;
+    /// 0 when none was. Nothing more is placed once it is set, and the step
+    /// fails with it.
+    refused: i32,
     front: Front,
     kv_buf: [u8; KV_IN_MAX],
     kv_frame: [u8; KV_OUT_MAX],
@@ -219,6 +227,7 @@ pub extern "C" fn module_new(
         s.in_flight_ms = 0;
         s.last_metrics_ms = 0;
         s.outbox = ExchangeOutbox::new();
+        s.refused = 0;
         s.front.reset();
         parse_tlv(s, params, params_len);
         if s.kv_in < 0 || s.kv_out < 0 {
@@ -250,38 +259,59 @@ pub extern "C" fn module_drain(state: *mut u8) -> i32 {
     }
 }
 
-/// Place the record owed, if the port has room.
-unsafe fn flush_records(s: &mut FrontState) {
-    let sys = &*s.syscalls;
-    if s.response_out < 0 {
-        return;
+/// Place the record owed, if the port has room. True when one was taken
+/// off the front.
+/// One that can never land is recorded in `refused`, and nothing more is
+/// placed.
+unsafe fn flush_records(s: &mut FrontState) -> bool {
+    if s.refused != 0 {
+        return false;
     }
-    if !s.outbox.flush(sys, s.response_out, &s.out) {
-        return;
+    match place_records(s) {
+        Ok(more) => more,
+        Err(rc) => {
+            s.refused = rc;
+            false
+        }
     }
-    let Some(n) = s.front.next_record(&mut s.out) else {
-        return;
-    };
-    let _ = s.outbox.send(sys, s.response_out, &s.out, n);
 }
 
-/// Read request records while the front can take them.
-unsafe fn read_requests(s: &mut FrontState, now: u64) {
+unsafe fn place_records(s: &mut FrontState) -> Result<bool, i32> {
     let sys = &*s.syscalls;
+    if s.response_out < 0 {
+        return Ok(false);
+    }
+    if !s.outbox.flush(sys, s.response_out, &s.out)? {
+        return Ok(false);
+    }
+    let Some(n) = s.front.next_record(&mut s.out) else {
+        return Ok(false);
+    };
+    s.outbox.send(sys, s.response_out, &s.out, n)?;
+    Ok(true)
+}
+
+/// Read request records while the front can take them. True when one was
+/// read.
+unsafe fn read_requests(s: &mut FrontState, now: u64) -> bool {
+    let sys = &*s.syscalls;
+    let mut read = false;
     if s.request_in < 0 {
-        return;
+        return read;
     }
     while s.front.can_take() {
         let poll = (sys.channel_poll)(s.request_in, POLL_IN);
         if poll <= 0 || (poll as u32 & POLL_IN) == 0 {
-            return;
+            return read;
         }
         let n = (sys.channel_read)(s.request_in, s.rec.as_mut_ptr(), RECORD_MAX);
         if n <= 0 {
-            return;
+            return read;
         }
+        read = true;
         s.front.accept(&s.rec[..n as usize], now);
     }
+    read
 }
 
 /// Hand the router's answer to the front: the one in flight, by its
@@ -289,9 +319,12 @@ unsafe fn read_requests(s: &mut FrontState, now: u64) {
 /// the one in flight when the request it was sent for has ended (aborted,
 /// or another taken since): it frees the store slot for the next request
 /// but is never handed to that request's machine.
-unsafe fn read_answers(s: &mut FrontState) {
+/// True when one was read.
+unsafe fn read_answers(s: &mut FrontState) -> bool {
     let sys = &*s.syscalls;
+    let mut read = false;
     while let Some((mt, len)) = read_envelope(&mut s.kv_inbox, sys, s.kv_in, &mut s.kv_buf) {
+        read = true;
         if mt != MSG_KV_RESPONSE || len < KV_RESP_HEAD {
             continue;
         }
@@ -312,6 +345,7 @@ unsafe fn read_answers(s: &mut FrontState) {
         }
         s.front.on_kv_response(result, revision, body);
     }
+    read
 }
 
 /// Stop waiting for an answer past its deadline: the store slot is free
@@ -335,15 +369,16 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
         let now = dev_millis(sys);
 
         // 1. The record owed first.
-        flush_records(s);
+        let mut moved = flush_records(s);
         if s.draining == 1 {
             s.front.drain();
         }
 
         // 2. Requests in, the router's answer in, the next store request out.
-        read_requests(s, now);
-        read_answers(s);
+        moved |= read_requests(s, now);
+        moved |= read_answers(s);
         expire_answer(s, now);
+        let asked = s.in_flight;
         {
             let epoch = s.front.epoch();
             let FrontState {
@@ -371,7 +406,8 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
             };
             front.step(&mut io, now);
         }
-        flush_records(s);
+        moved |= s.in_flight != asked;
+        moved |= flush_records(s);
 
         // 3. Metrics on a wall-clock cadence.
         if now.saturating_sub(s.last_metrics_ms) >= METRICS_EVERY_MS {
@@ -387,10 +423,34 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
             );
         }
 
+        // A record `response_out` can never carry: holding it would wait for
+        // a drain that cannot help.
+        if s.refused != 0 {
+            return StepReturn::error(s.refused);
+        }
+
         // 4. Drain: once nothing is held or owed, report Done.
         if s.draining == 1 && s.front.idle() && !s.outbox.holding() {
             return StepReturn::Done;
         }
+        arm_wake(s, sys, now, moved);
         StepReturn::Continue
     }
+}
+
+/// The next step: the next pass after a step that moved the front (a record
+/// placed, a request or answer read, a store request sent), since one record
+/// leaves per step and the machine may go on from what moved; else the
+/// store answer's deadline, and the metrics' window while telemetry is
+/// collected. Requests, answers and drained outputs wake the rest.
+unsafe fn arm_wake(s: &FrontState, sys: &SyscallTable, now: u64, moved: bool) {
+    let mut w = Wake::new(now);
+    w.again_if(moved);
+    if s.in_flight != 0 {
+        w.after(s.in_flight_ms, STORE_TIMEOUT_MS);
+    }
+    if dev_telemetry_enabled(sys) {
+        w.after(s.last_metrics_ms, METRICS_EVERY_MS);
+    }
+    w.arm(sys);
 }

@@ -86,6 +86,10 @@ pub mod session_anchor;
 
 #[path = "../../common/envelope.rs"]
 pub mod envelope;
+
+#[path = "../../../target/fluxor/clustor-common/wake.rs"]
+pub mod wake;
+use wake::Wake;
 #[path = "../../common/secret_param.rs"]
 pub mod secret_param;
 use envelope::{read_envelope, Inbox, ENVELOPE_HDR};
@@ -307,10 +311,11 @@ struct Slot {
     peer_done: bool,
 
     ring: ReplyRing<RO_DEPTH, RO_ARENA>,
-    /// Steps the next reply owed has been awaited without any release. A
-    /// lost response would otherwise stall the connection for good; past
-    /// [`RO_STALL_LIMIT`] it is closed.
-    ro_stall: u16,
+    /// Since when (`dev_millis`) the next reply owed has been awaited
+    /// without any release (0: it is not awaited). A lost response would
+    /// otherwise stall the connection for good; past [`RO_STALL_MS`] it is
+    /// closed.
+    ro_stall_since_ms: u64,
 }
 
 impl Slot {
@@ -343,7 +348,7 @@ impl Slot {
         self.peer_done = false;
         self.send_len = 0;
         self.ring.reset();
-        self.ro_stall = 0;
+        self.ro_stall_since_ms = 0;
     }
 
     /// The replies owed can no longer be given in order: none is, and the
@@ -353,10 +358,14 @@ impl Slot {
         self.phase = SlotPhase::Closing;
     }
 
-    fn drain(&mut self) {
-        if self.ring.drain(&mut self.send_buf, &mut self.send_len) {
-            self.ro_stall = 0;
+    /// Release the replies ready in order into `send_buf`: true when any
+    /// was.
+    fn drain(&mut self) -> bool {
+        let released = self.ring.drain(&mut self.send_buf, &mut self.send_len);
+        if released {
+            self.ro_stall_since_ms = 0;
         }
+        released
     }
 
     /// A reply already known, behind those of every command before it.
@@ -569,14 +578,15 @@ struct AnchorState {
     _pad2: [u8; 7],
 
     // Monotonic counters emitted on the telemetry ring at
-    // a coarse step cadence; ids follow the manifest `[observability]
+    // `telemetry::COUNTERS_PERIOD_MS`; ids follow the manifest `[observability]
     // metrics` order (0=commands, 1=forwarded, 2=net_errors,
     // 3=auth_failures).
     m_commands: u64,
     m_forwarded: u64,
     m_net_errors: u64,
     m_auth_failures: u64,
-    step_ctr: u64,
+    /// `dev_millis` of the last module-scope counter emit.
+    counters_ms: u64,
 
     slots: [Slot; MAX_CONNS],
     /// Outbound envelopes are built here; an inbound envelope is read
@@ -694,7 +704,7 @@ impl AnchorState {
         self.m_forwarded = 0;
         self.m_net_errors = 0;
         self.m_auth_failures = 0;
-        self.step_ctr = 0;
+        self.counters_ms = 0;
 
         for slot in self.slots.iter_mut() {
             slot.reset();
@@ -1573,13 +1583,17 @@ unsafe fn poll_relocate_in(anchor: &mut AnchorState) -> bool {
     true
 }
 
-/// Drive the session handoff machine one tick.
-fn ps_step(anchor: &mut AnchorState) {
+/// Drive the session handoff machine at the clock `w` measures from, and
+/// report its next deadline.
+fn ps_step(anchor: &mut AnchorState, w: &mut Wake) {
     if ps_worker_count(anchor) == 0 {
         return;
     }
     let mut sink = ps_sink!(anchor);
     let _ = anchor.psa.step(&mut sink);
+    if let Some(at) = anchor.psa.next_due_ms() {
+        w.at(at);
+    }
 }
 
 // ── Router envelope builder ───────────────────────────────────────────
@@ -1806,7 +1820,7 @@ fn scan_page(anchor: &mut AnchorState, i: usize, result: u8, off: usize, len: us
     );
     job.corr = corr;
     // Progress: the reply is awaited afresh.
-    slot.ro_stall = 0;
+    slot.ro_stall_since_ms = 0;
     let Some(total) = head else {
         return;
     };
@@ -1856,12 +1870,12 @@ unsafe fn handle_kv_response(anchor: &mut AnchorState) -> bool {
         return false;
     };
     if msg_type != MSG_KV_RESPONSE {
-        return false; // unknown envelope on kv_in
+        return true; // unknown envelope on kv_in: taken and passed over
     }
     // [corr:8][conn_id:1][result:1][revision:8][body_len:2]
     const RESP_HEAD: usize = 8 + 1 + 1 + 8 + 2;
     if payload_len < RESP_HEAD {
-        return false;
+        return true;
     }
 
     let p = &anchor.scratch[..payload_len];
@@ -1873,7 +1887,7 @@ unsafe fn handle_kv_response(anchor: &mut AnchorState) -> bool {
     let body_len = u16::from_le_bytes([p[18], p[19]]) as usize;
     let body_off = RESP_HEAD;
     if body_off + body_len > payload_len {
-        return false;
+        return true;
     }
 
     // An exchange of a command that takes several.
@@ -2228,10 +2242,9 @@ fn lg_finish(anchor: &mut AnchorState, i: usize, result: u8, body: &[u8]) {
 /// Each step: resend exchanges that found no room, abandon ones that
 /// never came back, give a freed session to a parked answer, then to a
 /// connection waiting for one.
-fn lg_step(anchor: &mut AnchorState) {
+fn lg_step(anchor: &mut AnchorState, now: u64) {
     flush_outq(anchor);
     if anchor.lg.iter().any(|l| l.corr != 0) {
-        let now = unsafe { dev_millis(&*anchor.syscalls) };
         for i in 0..RLG_SESSIONS {
             let l = &anchor.lg[i];
             if l.corr == 0 {
@@ -2535,16 +2548,25 @@ fn resume_paused(anchor: &mut AnchorState) {
 
 /// Flush pending send_buf bytes for each slot as NET_CMD_SEND frames.
 /// A Closing slot is closed once every reply it owes has gone out, and is
-/// kept until the close itself is written.
-unsafe fn flush_slots(anchor: &mut AnchorState) {
+/// kept until the close itself is written. Reports to `w` the next pass
+/// when replies were left to send or a release made room a paused
+/// connection waits for.
+unsafe fn flush_slots(anchor: &mut AnchorState, w: &mut Wake) {
     for i in 0..MAX_CONNS {
         let conn_id = anchor.slots[i].conn_id;
         if conn_id == SLOT_FREE {
             continue;
         }
         // Release replies, then send, while each round sends something.
-        for _ in 0..4 {
-            anchor.slots[i].drain();
+        let mut rounds = 0;
+        let mut released = false;
+        loop {
+            if rounds == 4 {
+                w.again();
+                break;
+            }
+            rounds += 1;
+            released |= anchor.slots[i].drain();
             let n = anchor.slots[i].send_len;
             if n == 0 || !net_send_data_pic(anchor, i) {
                 break;
@@ -2552,6 +2574,7 @@ unsafe fn flush_slots(anchor: &mut AnchorState) {
             anchor.slots[i].send_len = 0;
         }
         let slot = &anchor.slots[i];
+        w.again_if(released && slot.paused);
         if (slot.phase == SlotPhase::Closing || (slot.peer_done && !slot.paused))
             && slot.send_len == 0
             && slot.ring.is_empty()
@@ -2655,29 +2678,43 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
     }
 
     let more = unsafe {
-        // Burst-on-productive-work: if either input loop drained its full
-        // per-tick budget with more still queued, return `StepReturn::Burst` so the
-        // scheduler re-passes and the whole pipeline drains this tick instead
-        // of one frame/tick. This is what lets the graph batch under load.
+        if anchor.syscalls.is_null() {
+            return StepReturn::Continue;
+        }
+        let sys = &*anchor.syscalls;
+        let mut w = Wake::new(dev_millis(sys));
+        // Every handoff deadline the session layer sets this step is
+        // measured from now.
+        anchor.psa.set_now(w.now());
+        // Burst-on-productive-work: if an input loop drained its full
+        // per-step budget with more still queued, return `StepReturn::Burst`
+        // so the scheduler re-passes and the whole pipeline drains this
+        // tick instead of one frame a tick. This is what lets the graph
+        // batch under load.
         let m_net = poll_net_in(anchor);
         let m_kv = poll_kv_in(anchor);
         let m_ps0 = poll_pubsub_worker(anchor, 0);
         let m_ps1 = poll_pubsub_worker(anchor, 1);
         let m_rel = poll_relocate_in(anchor);
-        ps_step(anchor);
-        lg_step(anchor);
+        ps_step(anchor, &mut w);
+        lg_step(anchor, w.now());
         let m_ps = m_ps0 || m_ps1 || m_rel;
         resume_paused(anchor);
-        ro_stall_sweep(anchor);
-        flush_slots(anchor);
+        ro_stall_sweep(anchor, &mut w);
+        flush_slots(anchor, &mut w);
+        // Each large-value exchange's stall deadline.
+        for l in anchor.lg.iter() {
+            if l.corr != 0 {
+                w.after(l.since_ms, LG_STALL_MS + 1);
+            }
+        }
 
-        // Emit module-scope counters on the telemetry ring at a
-        // coarse cadence (no-op until the port is wired). ids follow the
-        // manifest `[observability] metrics` order.
-        anchor.step_ctr = anchor.step_ctr.wrapping_add(1);
-        if anchor.step_ctr.is_multiple_of(5000) && !anchor.syscalls.is_null() {
+        // Emit module-scope counters on the telemetry ring while it is
+        // collected. ids follow the manifest `[observability] metrics`
+        // order.
+        if telemetry::counters_due(sys, w.now(), &mut anchor.counters_ms) {
             telemetry::emit_counters(
-                &*anchor.syscalls,
+                sys,
                 &[
                     anchor.m_commands,
                     anchor.m_forwarded,
@@ -2686,7 +2723,14 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
                 ],
             );
         }
-        m_net || m_kv || m_ps
+        if let Some(at) = telemetry::counters_next_ms(sys, anchor.counters_ms) {
+            w.at(at);
+        }
+        let more = m_net || m_kv || m_ps;
+        if !more {
+            w.arm(sys);
+        }
+        more
     };
     if more {
         StepReturn::Burst
@@ -2695,25 +2739,31 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
     }
 }
 
-/// Steps a connection's next reply may be awaited before the connection is
-/// closed: the response was lost (a router drop, a force-settle). Set well
-/// above the slowest legitimate op (a quorum write + fence is tens of steps
-/// at tick_us=1000); restarted on every release.
-const RO_STALL_LIMIT: u16 = 8192;
+/// Milliseconds a connection's next reply may be awaited before the
+/// connection is closed: the response was lost (a router drop, a
+/// force-settle). Set well above the slowest legitimate op (a quorum write
+/// + fence is tens of milliseconds); restarted on every release.
+const RO_STALL_MS: u64 = 8192;
 
-/// Per-step watchdog over the replies owed. Runs after response draining so
-/// a connection answered this step is not penalised.
-fn ro_stall_sweep(anchor: &mut AnchorState) {
+/// Watchdog over the replies owed, reporting each awaited head's deadline
+/// to `w`. Runs after response draining so a connection answered this step
+/// is not penalised.
+fn ro_stall_sweep(anchor: &mut AnchorState, w: &mut Wake) {
+    let now = w.now();
     for slot in anchor.slots.iter_mut() {
         // A ready head waits only for the network to take its bytes: not a
         // stall.
         if slot.conn_id == SLOT_FREE || !slot.ring.head_waiting() {
-            slot.ro_stall = 0;
+            slot.ro_stall_since_ms = 0;
             continue;
         }
-        slot.ro_stall = slot.ro_stall.saturating_add(1);
-        if slot.ro_stall > RO_STALL_LIMIT {
+        if slot.ro_stall_since_ms == 0 {
+            slot.ro_stall_since_ms = now.max(1);
+        } else if now.saturating_sub(slot.ro_stall_since_ms) > RO_STALL_MS {
             slot.fail();
+            slot.ro_stall_since_ms = 0;
+            continue;
         }
+        w.after(slot.ro_stall_since_ms, RO_STALL_MS + 1);
     }
 }

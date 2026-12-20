@@ -43,7 +43,7 @@ direction = "input"
 content_type = "OctetStream"
 
 # ── Observability ─────────────────────────────────────────────────────
-# Module-scope counters emitted on `metrics` at a coarse step cadence.
+# Module-scope counters emitted on `metrics` every 5 s while telemetry is collected.
 # Declaration order IS the id contract (id N = the Nth name); the emitter
 # in module_step passes values in this exact order.
 [observability]

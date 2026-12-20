@@ -58,7 +58,7 @@ use wire::{
 pub mod compaction_floor;
 use compaction_floor::{
     ClaimTable, FloorBlocked, FloorTable, GcFloorRecord, RetentionClaim, DEFAULT_REQUIRED_SOURCES,
-    GC_FLOOR_WIRE_LEN,
+    GC_FLOOR_WIRE_LEN, REPUBLISH_MS,
 };
 
 #[path = "../../common/telemetry.rs"]
@@ -67,6 +67,10 @@ pub mod telemetry;
 #[path = "../../common/envelope.rs"]
 pub mod envelope;
 use envelope::{read_envelope, Inbox, ENVELOPE_HDR};
+
+#[path = "../../../target/fluxor/clustor-common/wake.rs"]
+pub mod wake;
+use wake::Wake;
 
 /// How often the GC floor is evaluated. A proposal is a consensus round
 /// trip, so one per claim update would buy nothing.
@@ -139,7 +143,8 @@ struct CompState {
     m_proposals: u64,
     m_commits: u64,
     m_blocked: u64,
-    step_ctr: u64,
+    /// `dev_millis` of the last counters emit.
+    counters_ms: u64,
     evaluate_at_ms: u64,
     floors: FloorTable,
     claims: ClaimTable,
@@ -174,7 +179,7 @@ impl CompState {
         self.m_proposals = 0;
         self.m_commits = 0;
         self.m_blocked = 0;
-        self.step_ctr = 0;
+        self.counters_ms = 0;
         self.evaluate_at_ms = 0;
         self.floors = FloorTable::new();
         self.claims.init(DEFAULT_REQUIRED_SOURCES);
@@ -282,17 +287,40 @@ fn log(sys: &SyscallTable, what: &[u8]) {
 
 /// Tell `durability` the next floor that moved or is due. One the channel
 /// refuses stays due.
-unsafe fn tell_floor(s: &mut CompState, sys: &SyscallTable, now_ms: u64) {
-    let Some((kpg_id, floor)) = s.floors.due(now_ms) else {
-        return;
-    };
-    let mut out = [0u8; 10];
-    out[0..2].copy_from_slice(&kpg_id.to_le_bytes());
-    out[2..10].copy_from_slice(&floor.to_le_bytes());
-    if write_envelope(sys, s.out_chan, MSG_COMPACTION_FLOOR, &out) {
+/// Tell every floor that is due. True when all were told; false when the
+/// channel refused one (its drain wakes the module for the rest).
+unsafe fn tell_floor(s: &mut CompState, sys: &SyscallTable, now_ms: u64) -> bool {
+    while let Some((kpg_id, floor)) = s.floors.due(now_ms) {
+        let mut out = [0u8; 10];
+        out[0..2].copy_from_slice(&kpg_id.to_le_bytes());
+        out[2..10].copy_from_slice(&floor.to_le_bytes());
+        if !write_envelope(sys, s.out_chan, MSG_COMPACTION_FLOOR, &out) {
+            return false;
+        }
         s.floors.told(kpg_id, floor, now_ms);
         s.m_floors_emitted += 1;
     }
+    true
+}
+
+/// When a floor told at or before `now_ms` is next due to be told again:
+/// the least time for which [`FloorTable::due`] answers, found by halving
+/// the [`REPUBLISH_MS`] after `now_ms` within which every told floor falls
+/// due. `None` while no floor is held. Asked only once none is due at
+/// `now_ms`.
+fn floor_due_ms(floors: &mut FloorTable, now_ms: u64) -> Option<u64> {
+    let mut hi = now_ms.saturating_add(REPUBLISH_MS);
+    floors.due(hi)?;
+    let mut lo = now_ms;
+    while hi - lo > 1 {
+        let mid = lo + (hi - lo) / 2;
+        if floors.due(mid).is_some() {
+            hi = mid;
+        } else {
+            lo = mid;
+        }
+    }
+    Some(hi)
 }
 
 /// Write one GC floor proposal on `gc_propose_out`, bare or as a gateway
@@ -350,7 +378,9 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
     unsafe {
         let sysr = &*sys;
         // One envelope per wired input per step — bounded work, and no
-        // input can starve another.
+        // input can starve another; a step that read one is stepped again
+        // for what is left.
+        let mut more = false;
         for input in 0..5 {
             let (chan, inbox) = match input {
                 0 => (s.in_chan, &mut s.in_inbox),
@@ -361,19 +391,19 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
             };
             if let Some((mt, len)) = read_envelope(inbox, sysr, chan, &mut scratch) {
                 handle(s, sysr, mt, &scratch[..len]);
+                more = true;
             }
         }
 
-        s.step_ctr = s.step_ctr.wrapping_add(1);
         let now_ms = dev_millis(sysr);
-        tell_floor(s, sysr, now_ms);
+        let told = tell_floor(s, sysr, now_ms);
         if now_ms >= s.evaluate_at_ms {
             s.evaluate_at_ms = now_ms.saturating_add(EVALUATE_MS);
             evaluate(s, sysr, now_ms);
         }
 
         // Counters, at a coarse cadence. Ids follow manifest order.
-        if s.step_ctr.is_multiple_of(5000) {
+        if telemetry::counters_due(sysr, now_ms, &mut s.counters_ms) {
             telemetry::emit_counters(
                 sysr,
                 &[
@@ -386,6 +416,25 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
                 ],
             );
         }
+
+        // The next step: input left unread, the next floor to tell again,
+        // the next evaluation while a claim is held (nothing to plan
+        // without one), and the counters' window while telemetry is
+        // collected.
+        let mut w = Wake::new(now_ms);
+        w.again_if(more);
+        if told {
+            if let Some(at) = floor_due_ms(&mut s.floors, now_ms) {
+                w.at(at);
+            }
+        }
+        if s.claims.len > 0 {
+            w.at(s.evaluate_at_ms);
+        }
+        if let Some(at) = telemetry::counters_next_ms(sysr, s.counters_ms) {
+            w.at(at);
+        }
+        w.arm(sysr);
     }
     StepReturn::Continue
 }

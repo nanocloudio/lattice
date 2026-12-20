@@ -60,6 +60,10 @@ pub mod telemetry;
 pub mod envelope;
 use envelope::{read_envelope, Inbox, ENVELOPE_HDR};
 
+#[path = "../../../target/fluxor/clustor-common/wake.rs"]
+pub mod wake;
+use wake::Wake;
+
 #[path = "../../common/kv_txn.rs"]
 pub mod kv_txn;
 use kv_txn::TxnBody;
@@ -168,7 +172,8 @@ struct BfState {
     m_indexed: u64,
     m_published: u64,
     m_errors: u64,
-    step_ctr: u32,
+    /// `dev_millis` of the last counters emit.
+    counters_ms: u64,
     logged_fault: u8,
 }
 
@@ -196,7 +201,7 @@ impl BfState {
         self.m_indexed = 0;
         self.m_published = 0;
         self.m_errors = 0;
-        self.step_ctr = 0;
+        self.counters_ms = 0;
         self.logged_fault = 0;
     }
 }
@@ -830,11 +835,25 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
         send_catalog_scan(bf, 0);
     }
 
-    bf.step_ctr = bf.step_ctr.wrapping_add(1);
-    if bf.step_ctr.is_multiple_of(5000) {
-        unsafe {
-            telemetry::emit_counters(&*sys_ptr, &[bf.m_indexed, bf.m_published, bf.m_errors]);
+    unsafe {
+        let sys = &*sys_ptr;
+        if telemetry::counters_due(sys, now, &mut bf.counters_ms) {
+            telemetry::emit_counters(sys, &[bf.m_indexed, bf.m_published, bf.m_errors]);
         }
+        // The next step: a reply left unread (one is read per step), the
+        // reply deadline while a request is out, else the next catalog poll;
+        // the counters' window while telemetry is collected.
+        let mut w = Wake::new(now);
+        w.again_if(read.is_some());
+        if bf.state == S_IDLE {
+            w.after(bf.last_poll_ms, POLL_MS);
+        } else {
+            w.after(bf.sent_ms, REPLY_TIMEOUT_MS);
+        }
+        if let Some(at) = telemetry::counters_next_ms(sys, bf.counters_ms) {
+            w.at(at);
+        }
+        w.arm(sys);
     }
     StepReturn::Continue
 }

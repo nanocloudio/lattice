@@ -93,6 +93,10 @@ pub mod wire;
 #[path = "../../common/telemetry.rs"]
 pub mod telemetry;
 
+#[path = "../../../target/fluxor/clustor-common/wake.rs"]
+pub mod wake;
+use wake::Wake;
+
 #[path = "../../common/data_surface.rs"]
 pub mod data_surface;
 
@@ -139,10 +143,10 @@ const RECV_BUF_SIZE: usize = RESPONSE_FRAME_HEADER_LEN + DATA_FRAME_MAX_PAYLOAD 
 
 const SCRATCH_BUF_SIZE: usize = REQUEST_FRAME_MAX_LEN + 256;
 
-/// Steps between dial attempts while disconnected. At `tick_us=1000`
-/// this is about two seconds, matching `peer_router`'s reconnect pace —
-/// slow enough not to spin on a storage graph that is still booting.
-const REDIAL_STEPS: u32 = 2000;
+/// Milliseconds between dial attempts while disconnected: about two
+/// seconds, matching `peer_router`'s reconnect pace — slow enough not to
+/// spin on a storage graph that is still booting.
+const REDIAL_MS: u64 = 2000;
 
 /// u16 conn-id sentinel: the ip stack's ids are monotone u16s, so
 /// 0xFFFF is unreachable long before the tables bind.
@@ -266,8 +270,8 @@ struct ClientState {
     conn_id: u16,
     /// The close `net_out` had no room for.
     owed_close: OwedClose,
-    /// Steps since the last dial attempt.
-    since_dial: u32,
+    /// `dev_millis` at which the next dial is due while disconnected.
+    dial_at_ms: u64,
     next_request_id: u64,
 
     /// Highest fence epoch observed on this connection. A response
@@ -290,7 +294,8 @@ struct ClientState {
     /// Climbing without leader changes means the threshold is too low
     /// or a peer list names a permanently dead node.
     m_rotations: u64,
-    step_ctr: u64,
+    /// `dev_millis` of the last module-scope counters emit.
+    counters_ms: u64,
 
     /// An envelope read whole: header room, then the payload.
     scratch: [u8; ENVELOPE_HDR + SCRATCH_BUF_SIZE],
@@ -318,7 +323,7 @@ impl ClientState {
         self.database_id = 1;
         self.conn_id = NO_CONN;
         // Dial on the first step rather than after a full interval.
-        self.since_dial = REDIAL_STEPS;
+        self.dial_at_ms = 0;
         self.next_request_id = 1;
         self.seen_epoch = 0;
         self.recv_len = 0;
@@ -333,7 +338,7 @@ impl ClientState {
         self.m_stale_fences = 0;
         self.m_refusals = 0;
         self.m_rotations = 0;
-        self.step_ctr = 0;
+        self.counters_ms = 0;
     }
 
     fn next_request_id(&mut self) -> u64 {
@@ -363,7 +368,7 @@ impl ClientState {
     fn next_peer(&mut self) {
         self.peer_idx = (self.peer_idx + 1) % self.peer_count();
         self.authority_refusals = 0;
-        self.since_dial = REDIAL_STEPS;
+        self.dial_at_ms = 0;
     }
 
     fn track(&mut self, request_id: u64, corr_id: u64, conn_id: u8, mutation: bool) -> bool {
@@ -1191,20 +1196,18 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
     }
 
     let more = unsafe {
-        if client.conn_id == NO_CONN {
-            client.since_dial = client.since_dial.saturating_add(1);
-            if client.since_dial >= REDIAL_STEPS {
-                client.since_dial = 0;
-                // A whole redial period with no MSG_CONNECTED: the peer is
-                // unreachable (dead node, refused connect). Move on —
-                // a healthy peer that was skipped comes back round.
-                if client.dial_unanswered && client.peer_count() > 1 {
-                    client.peer_idx = (client.peer_idx + 1) % client.peer_count();
-                    client.authority_refusals = 0;
-                }
-                client.dial_unanswered = true;
-                dial(client);
+        let now = dev_millis(&*client.syscalls);
+        if client.conn_id == NO_CONN && now >= client.dial_at_ms {
+            client.dial_at_ms = now.saturating_add(REDIAL_MS);
+            // A whole redial period with no MSG_CONNECTED: the peer is
+            // unreachable (dead node, refused connect). Move on — a
+            // healthy peer that was skipped comes back round.
+            if client.dial_unanswered && client.peer_count() > 1 {
+                client.peer_idx = (client.peer_idx + 1) % client.peer_count();
+                client.authority_refusals = 0;
             }
+            client.dial_unanswered = true;
+            dial(client);
         }
 
         let m_net = poll_net_in(client);
@@ -1214,8 +1217,7 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
         // decide; a caller that is told nothing cannot.
         let m_kv = poll_kv_in(client);
 
-        client.step_ctr = client.step_ctr.wrapping_add(1);
-        if client.step_ctr.is_multiple_of(5000) {
+        if telemetry::counters_due(&*client.syscalls, now, &mut client.counters_ms) {
             telemetry::emit_counters(
                 &*client.syscalls,
                 &[
@@ -1230,11 +1232,30 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
                 ],
             );
         }
-        m_net || m_kv
+        let more = m_net || m_kv;
+        if !more {
+            arm_wake(client, now);
+        }
+        more
     };
     if more {
         StepReturn::Burst
     } else {
         StepReturn::Continue
     }
+}
+
+/// Arm the next step. Writes to `net_in` / `kv_in` and outputs that drain
+/// after a refused write step the client; this adds the next dial while
+/// disconnected and the counters' period while telemetry is collected.
+unsafe fn arm_wake(client: &ClientState, now: u64) {
+    let sys = &*client.syscalls;
+    let mut w = Wake::new(now);
+    if client.conn_id == NO_CONN {
+        w.at(client.dial_at_ms);
+    }
+    if let Some(at) = telemetry::counters_next_ms(sys, client.counters_ms) {
+        w.at(at);
+    }
+    w.arm(sys);
 }

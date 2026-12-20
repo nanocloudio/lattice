@@ -112,6 +112,10 @@ use doc_upload::{Taken, Uploads};
 #[path = "../../common/telemetry.rs"]
 pub mod telemetry;
 
+#[path = "../../../target/fluxor/clustor-common/wake.rs"]
+pub mod wake;
+use wake::Wake;
+
 #[path = "../../common/envelope.rs"]
 pub mod envelope;
 use envelope::{read_envelope, Inbox, ENVELOPE_HDR};
@@ -222,12 +226,9 @@ const MAX_CAS_RETRIES: usize = 3;
 /// The single database (composition-level, as on the SQL side).
 const DATABASE_ID: u32 = 0;
 
+/// How long the job in flight waits for its KV reply (restarted by every
+/// `MSG_KV_PENDING`) before it is answered `OUT_TIMEOUT`.
 const WEDGE_TIMEOUT_MS: u64 = 10_000;
-const WEDGE_TIMER_MS: u32 = 10_500;
-const TIMER_CONTRACT: u32 = abi::registry::timer::ID as u32;
-const TIMER_CREATE: u32 = abi::registry::timer::CREATE;
-const TIMER_SET: u32 = abi::registry::timer::SET;
-const TIMER_CANCEL: u32 = abi::registry::timer::CANCEL;
 
 // ── Phases: what the in-flight KV reply belongs to ─────────────────────
 
@@ -337,10 +338,10 @@ struct ExecState {
     d_inbox: [Inbox; 2],
     kv_inbox: Inbox,
     changes_inbox: Inbox,
-    timer_handle: i32,
     inflight_since_ms: u64,
     kv_corr: u64,
-    step_ctr: u32,
+    /// `dev_millis` of the last module-scope counters emit.
+    counters_ms: u64,
 
     queue: [Queued; QUEUE_DEPTH],
     queue_len: usize,
@@ -850,7 +851,6 @@ fn store_outcome(result: u8) -> u8 {
 
 fn finish_job(exec: &mut ExecState) {
     exec.phase = P_IDLE;
-    disarm_watchdog(exec);
 }
 
 // ── Followed watches ──────────────────────────────────────────────────
@@ -1012,9 +1012,12 @@ fn log_count(exec: &ExecState, prefix: &[u8], n: u64) {
 
 /// Change notifications mark the followed watches whose span holds the
 /// changed key; every so often all of them are read again. With nothing
-/// else to do, the next marked watch is read from its cursor.
-unsafe fn follow_step(exec: &mut ExecState, sys: &SyscallTable) {
-    for _ in 0..16 {
+/// else to do, the next marked watch is read from its cursor. True when
+/// the next pass has more to do: notifications left past this step's
+/// bound, or marked watches the idle executor reads one at a time.
+unsafe fn follow_step(exec: &mut ExecState, sys: &SyscallTable) -> bool {
+    let mut events = 0;
+    while events < 16 {
         let Some((mt, len)) = read_envelope(
             &mut exec.changes_inbox,
             sys,
@@ -1023,6 +1026,7 @@ unsafe fn follow_step(exec: &mut ExecState, sys: &SyscallTable) {
         ) else {
             break;
         };
+        events += 1;
         if mt != wire::MSG_WATCH_EVENT {
             continue;
         }
@@ -1055,6 +1059,14 @@ unsafe fn follow_step(exec: &mut ExecState, sys: &SyscallTable) {
             f.dirty |= f.live;
         }
     }
+    follow_next(exec);
+    let waiting = exec.queue_len > 0 || exec.uploads.next().is_some();
+    let idle = !(exec.busy() || exec.out_active || waiting);
+    events == 16 || (idle && exec.follows.iter().any(|f| f.live && f.dirty))
+}
+
+/// With nothing else to do, the next marked watch is read from its cursor.
+unsafe fn follow_next(exec: &mut ExecState) {
     let waiting = exec.queue_len > 0 || exec.uploads.next().is_some();
     if exec.busy() || exec.out_active || waiting {
         return;
@@ -1285,7 +1297,6 @@ fn kv_emit(exec: &mut ExecState, op: u8, body_len: usize, next: u8) {
     if sent {
         exec.phase = next;
         exec.inflight_since_ms = now;
-        arm_watchdog(exec);
     } else {
         fail_plain(exec, OUT_UNAVAILABLE);
     }
@@ -1293,7 +1304,7 @@ fn kv_emit(exec: &mut ExecState, op: u8, body_len: usize, next: u8) {
 
 /// The store is still working on the exchange in flight (the router's
 /// `MSG_KV_PENDING`, `[corr_id u64][conn_id u8]` in `exec.scratch`): the
-/// wedge timer starts again. It answers an exchange no one is working on,
+/// wedge deadline starts again. It answers an exchange no one is working on,
 /// not one a loaded store is taking long over — a 1 MiB write's chunks
 /// under load take tens of seconds, and each is answered when decided.
 fn on_kv_pending(exec: &mut ExecState, now: u64) {
@@ -1302,40 +1313,6 @@ fn on_kv_pending(exec: &mut ExecState, now: u64) {
         return;
     }
     exec.inflight_since_ms = now;
-    arm_watchdog(exec);
-}
-
-fn arm_watchdog(exec: &mut ExecState) {
-    if exec.timer_handle < 0 || exec.syscalls.is_null() {
-        return;
-    }
-    unsafe {
-        let mut ms = WEDGE_TIMER_MS.to_le_bytes();
-        ((*exec.syscalls).provider_call)(
-            exec.timer_handle,
-            TIMER_SET,
-            ms.as_mut_ptr(),
-            4,
-            core::ptr::null_mut(),
-            0,
-        );
-    }
-}
-
-fn disarm_watchdog(exec: &mut ExecState) {
-    if exec.timer_handle < 0 || exec.syscalls.is_null() {
-        return;
-    }
-    unsafe {
-        ((*exec.syscalls).provider_call)(
-            exec.timer_handle,
-            TIMER_CANCEL,
-            core::ptr::null_mut(),
-            0,
-            core::ptr::null_mut(),
-            0,
-        );
-    }
 }
 
 /// Stage a `KV_OP_RANGE_META` body: `[start, end)` (etcd spans: `end`
@@ -5536,8 +5513,6 @@ pub extern "C" fn module_new(
         exec.d_out[1] = dev_channel_port(sys, 1, 1);
         exec.kv_out = dev_channel_port(sys, 1, 2);
         exec.changes_in = dev_channel_port(sys, 0, 3);
-        exec.timer_handle =
-            (sys.provider_open)(TIMER_CONTRACT, TIMER_CREATE, core::ptr::null_mut(), 0);
     }
     // Without a KV path nothing can execute; refuse to start rather than
     // accept requests that would hang.
@@ -5605,9 +5580,13 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
         // An answer still leaving goes first; then KV replies, which
         // advance the job in flight.
         flush_answer(exec);
+        // An envelope taken from an input may have another behind it: the
+        // next pass reads it (unread bytes step nothing by themselves).
+        let mut again = false;
         if let Some((mt, len)) =
             read_envelope(&mut exec.kv_inbox, sys, exec.kv_in, &mut exec.scratch)
         {
+            again = true;
             if mt == MSG_KV_RESPONSE {
                 let mut tmp = [0u8; SCRATCH_BUF];
                 tmp[..len].copy_from_slice(&exec.scratch[..len]);
@@ -5629,6 +5608,7 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
                 chan,
                 &mut exec.scratch,
             ) {
+                again = true;
                 if mt == MSG_DOC_REQUEST {
                     let mut tmp = [0u8; DOC_REQUEST_MAX];
                     if len <= tmp.len() {
@@ -5657,9 +5637,9 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
             }
         }
         start_queued(exec);
-        follow_step(exec, sys);
-        exec.step_ctr = exec.step_ctr.wrapping_add(1);
-        if exec.step_ctr.is_multiple_of(5000) {
+        again |= follow_step(exec, sys);
+        let now = dev_millis(sys);
+        if telemetry::counters_due(sys, now, &mut exec.counters_ms) {
             telemetry::emit_counters(
                 sys,
                 &[
@@ -5671,6 +5651,32 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
                 ],
             );
         }
+        arm_wake(exec, sys, now, again);
     }
     StepReturn::Continue
+}
+
+/// Arm the next step. Writes to the inputs and outputs that drain after a
+/// refused write (an answer or refusal leaving) step the executor; this
+/// adds the next pass when `again`, the job in flight's wedge deadline, an
+/// upload's stall, the followed watches' heal while any is followed, and
+/// the counters' period while telemetry is collected.
+unsafe fn arm_wake(exec: &ExecState, sys: &SyscallTable, now: u64, again: bool) {
+    let mut w = Wake::new(now);
+    w.again_if(again);
+    if exec.busy() && exec.inflight_since_ms != 0 {
+        w.after(exec.inflight_since_ms, WEDGE_TIMEOUT_MS + 1);
+    }
+    if !exec.refusal_owed {
+        if let Some(at) = exec.uploads.stall_at() {
+            w.at(at);
+        }
+    }
+    if exec.follows.iter().any(|f| f.live) {
+        w.after(exec.follow_healed_at, exec.follow_heal_every);
+    }
+    if let Some(at) = telemetry::counters_next_ms(sys, exec.counters_ms) {
+        w.at(at);
+    }
+    w.arm(sys);
 }

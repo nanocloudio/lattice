@@ -47,11 +47,17 @@ pub mod telemetry;
 pub mod envelope;
 use envelope::{read_envelope, Inbox, ENVELOPE_HDR};
 
+#[path = "../../../target/fluxor/clustor-common/wake.rs"]
+pub mod wake;
+use wake::Wake;
+
 use cdc_feed::exchange::RECORD_MAX;
 use cdc_feed::{types, wire};
 use cdc_feed::{FeedCore, FeedIo, KEY_MAX};
 
-const EMIT_EVERY: u64 = 2000;
+/// Sink answers read per step; a step that reads this many is stepped
+/// again for the rest.
+const ANSWERS_PER_STEP: u32 = 8;
 
 /// The largest answer read: a worker's whole answer body behind its head,
 /// with the fence tail.
@@ -67,7 +73,8 @@ struct PumpState {
     retention_out: i32,
     /// `kv_in`'s envelope reading (`common/envelope.rs`).
     kv_inbox: Inbox,
-    step_ctr: u64,
+    /// `dev_millis` of the last counters emit.
+    counters_ms: u64,
     /// One response record read from the sink.
     resp: [u8; RECORD_MAX],
     core: FeedCore,
@@ -80,6 +87,9 @@ struct ShellIo<'a> {
     kv_out: i32,
     request_out: i32,
     retention_out: i32,
+    /// A KV request or a publish was refused: the channel's drain wakes the
+    /// pump for it.
+    refused: bool,
 }
 
 impl ShellIo<'_> {
@@ -98,11 +108,15 @@ impl ShellIo<'_> {
 
 impl FeedIo for ShellIo<'_> {
     fn send_kv(&mut self, frame: &[u8]) -> bool {
-        self.write_chan(self.kv_out, frame)
+        let sent = self.write_chan(self.kv_out, frame);
+        self.refused |= !sent;
+        sent
     }
 
     fn ship(&mut self, record: &mut [u8]) -> bool {
-        self.write_chan(self.request_out, record)
+        let sent = self.write_chan(self.request_out, record);
+        self.refused |= !sent;
+        sent
     }
 
     fn send_claim(&mut self, frame: &mut [u8]) -> bool {
@@ -235,7 +249,7 @@ pub extern "C" fn module_new(
         let s = &mut *state.cast::<PumpState>();
         let sys = &*syscalls.cast::<SyscallTable>();
         s.syscalls = sys;
-        s.step_ctr = 0;
+        s.counters_ms = 0;
         s.kv_inbox = Inbox::new();
         s.core.init();
         s.kv_in = in_chan;
@@ -271,10 +285,12 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
         kv_out: s.kv_out,
         request_out: s.request_out,
         retention_out: s.retention_out,
+        refused: false,
     };
 
     // 1. Drain the sink's answers (bounded): one exchange record per read.
-    for _ in 0..8 {
+    let mut more = false;
+    for i in 0..ANSWERS_PER_STEP {
         if s.response_in < 0 {
             break;
         }
@@ -289,6 +305,7 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
             break;
         }
         s.core.on_response(&mut io, now, &s.resp[..n as usize]);
+        more = i + 1 == ANSWERS_PER_STEP;
     }
 
     // 2. Drain the KV response (one outstanding at a time).
@@ -298,37 +315,48 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
             unsafe { read_envelope(&mut s.kv_inbox, sys, s.kv_in, &mut buf) }
         {
             s.core.on_kv_response(&mut io, now, &buf[..len]);
+            // One answer per step: any other waiting is read in the next.
+            more = true;
         }
     }
 
     // 3–5. Progress + resolved watermark + retention claim.
     s.core.step(&mut io, now);
+    let written = !io.refused;
 
-    emit_metrics(s, sys);
+    unsafe {
+        emit_metrics(s, sys, now);
+        let mut w = Wake::new(now);
+        w.again_if(more);
+        if let Some(at) = s.core.next_due_ms(now, written) {
+            w.at(at);
+        }
+        if let Some(at) = telemetry::counters_next_ms(sys, s.counters_ms) {
+            w.at(at);
+        }
+        w.arm(sys);
+    }
     StepReturn::Continue
 }
 
-fn emit_metrics(s: &mut PumpState, sys: &SyscallTable) {
-    s.step_ctr = s.step_ctr.wrapping_add(1);
-    if s.step_ctr.is_multiple_of(EMIT_EVERY) {
-        unsafe {
-            telemetry::emit_counters(
-                sys,
-                &[
-                    s.core.m_published,
-                    s.core.m_acked,
-                    s.core.m_refusals,
-                    s.core.m_replays,
-                    s.core.m_checkpoints,
-                    s.core.m_resolved,
-                    s.core.m_backfill_rows,
-                    s.core.m_compacted,
-                    u64::from(s.core.state),
-                    u64::from(s.core.ring_len()),
-                    s.core.cur_revision,
-                    s.core.frontier,
-                ],
-            );
-        }
+unsafe fn emit_metrics(s: &mut PumpState, sys: &SyscallTable, now: u64) {
+    if telemetry::counters_due(sys, now, &mut s.counters_ms) {
+        telemetry::emit_counters(
+            sys,
+            &[
+                s.core.m_published,
+                s.core.m_acked,
+                s.core.m_refusals,
+                s.core.m_replays,
+                s.core.m_checkpoints,
+                s.core.m_resolved,
+                s.core.m_backfill_rows,
+                s.core.m_compacted,
+                u64::from(s.core.state),
+                u64::from(s.core.ring_len()),
+                s.core.cur_revision,
+                s.core.frontier,
+            ],
+        );
     }
 }

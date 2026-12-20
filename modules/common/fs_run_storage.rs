@@ -130,10 +130,10 @@ const FS_CAP_FSYNC_NAME: u32 = 1 << 11;
 const FS_FSYNC_SUBMIT: u32 = crate::abi::registry::fs::FSYNC_SUBMIT;
 const FS_FSYNC_POLL: u32 = crate::abi::registry::fs::FSYNC_POLL;
 const FS_CAP_FSYNC_ASYNC: u32 = 1 << 10;
-/// `FSYNC_POLL` return codes: 0 = durable, 1 = still pending,
+/// `FSYNC_POLL` answers: 0 = durable, `IN_PROGRESS` (or `RETRY`) = still
+/// pending (the provider wakes the caller when write-back moves), any other
 /// negative = the fenced write FAILED.
 const FS_FENCE_DURABLE: i32 = 0;
-const FS_FENCE_PENDING: i32 = 1;
 
 // The provider's answers this backend decides on, by their registry names.
 // `NO_DEVICE` too: the linux FS provider reports a missing file on `FS_OPEN`
@@ -361,6 +361,8 @@ pub struct FsRunStorage {
     last_fault: Cell<LocalFault>,
     /// `Again` answers given since `init` (monotonic).
     agains: Cell<u64>,
+    /// Of those, the provider's own waits (`RETRY`, `IN_PROGRESS`, `BUSY`).
+    provider_waits: Cell<u64>,
     /// The directory walk part-way, if any.
     walk: Cell<ListWalk>,
     /// `read_at` CALLS and bytes. Every call is a full
@@ -422,6 +424,7 @@ impl FsRunStorage {
         self.last_answer = Cell::new(0);
         self.last_fault = Cell::new(LocalFault::None);
         self.agains = Cell::new(0);
+        self.provider_waits = Cell::new(0);
         self.walk = Cell::new(ListWalk::idle());
         self.reads = Cell::new(0);
         self.read_bytes = Cell::new(0);
@@ -487,10 +490,23 @@ impl FsRunStorage {
         self.agains.get()
     }
 
+    /// `RETRY`, `IN_PROGRESS` and `BUSY` answers the provider gave since
+    /// `init`: each records this module as a waiter, stepped again when the
+    /// provider moves. A rise across a step means the provider wakes the
+    /// module; an `Again` without one (a short write, a full open-file
+    /// table) is asked again by the module itself.
+    pub fn provider_waits(&self) -> u64 {
+        self.provider_waits.get()
+    }
+
     /// Answer `Again` for provider answer `rc`: counted, answer kept.
     fn again<T>(&self, rc: i32) -> Result<T, StorageError> {
         self.note(rc);
         self.agains.set(self.agains.get().wrapping_add(1));
+        if is_wait(rc) || rc == BUSY {
+            self.provider_waits
+                .set(self.provider_waits.get().wrapping_add(1));
+        }
         if rc == TOO_MANY_OPEN {
             // The table may be full of this backend's own cached readers:
             // one goes each time, so the call asked again finds room.
@@ -501,6 +517,15 @@ impl FsRunStorage {
                 self.close_fd(fd);
             }
         }
+        Err(StorageError::Again)
+    }
+
+    /// Answer `Again` for a write the provider took only part of (or none
+    /// of) with a count, not a wait: counted as an `Again`, but the provider
+    /// records no waiter, so the module asks again itself.
+    fn again_short<T>(&self) -> Result<T, StorageError> {
+        self.note(RETRY);
+        self.agains.set(self.agains.get().wrapping_add(1));
         Err(StorageError::Again)
     }
 
@@ -1301,7 +1326,7 @@ impl RunStorage for FsRunStorage {
                 self.note(0);
                 Ok(FsyncState::Durable)
             }
-            FS_FENCE_PENDING | RETRY => Ok(FsyncState::Pending),
+            RETRY | IN_PROGRESS => Ok(FsyncState::Pending),
             _ => {
                 // A fenced write FAILED. Fail closed exactly as a failed
                 // synchronous fsync does — the caller abandons the
@@ -1721,7 +1746,10 @@ impl FsRunStorage {
                 // Nothing more moved now. What did move is the
                 // provider's; the same write asked again continues.
                 self.note_pending(i, start, len, done, print);
-                return self.again(if moved == 0 { RETRY } else { moved });
+                if moved == 0 {
+                    return self.again_short();
+                }
+                return self.again(moved);
             }
             if moved == NO_SPACE {
                 // What did move is kept: asked again, the write goes on
@@ -1749,7 +1777,7 @@ impl FsRunStorage {
                 // Short: backpressure. Not asked again inside this call —
                 // the device moves between steps.
                 self.note_pending(i, start, len, done, print);
-                return self.again(RETRY);
+                return self.again_short();
             }
         }
         if let Some(s) = self.slots.get_mut(i) {

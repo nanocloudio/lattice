@@ -99,6 +99,10 @@ pub mod query_exchange;
 use query_exchange::exchange::{op, outcome, RECORD_MAX};
 use query_exchange::QueryDesk;
 
+#[path = "../../../target/fluxor/clustor-common/wake.rs"]
+pub mod wake;
+use wake::Wake;
+
 use abi::contracts::net::net_proto::{
     conn_id, connected_parts, error_parts, RequesterTag, CMD_CONNECT_TO as NET_CMD_CONNECT_TO,
     CMD_SEND as NET_CMD_SEND, CONNECT_TO_MAX, CONN_ID_LEN, MSG_CLOSED as NET_MSG_CLOSED,
@@ -205,6 +209,10 @@ struct PgState {
 
     desk: QueryDesk<SLOTS, TARGET_MAX, QUERY_MAX, QUEUE>,
     outbox: ExchangeOutbox,
+    /// The answer a record `response_out` can never carry was refused with;
+    /// 0 when none was. Nothing more is placed once it is set, and the step
+    /// fails with it.
+    refused: i32,
     // The request record being read, and the response record being written.
     rec: [u8; RECORD_MAX],
     out: [u8; RECORD_MAX],
@@ -309,6 +317,7 @@ pub extern "C" fn module_new(
         s.errors = 0;
         s.desk.reset(op::CALL, 0);
         s.outbox = ExchangeOutbox::new();
+        s.refused = 0;
         parse_tlv(s, params, params_len);
         if !s.authority.adopt(PORT_PG) {
             let m = b"[pg] refusing to construct: authority (host[:port]) is required";
@@ -580,20 +589,30 @@ unsafe fn finish_query(s: &mut PgState) {
 }
 
 /// Place owed response records until the port is full or nothing is owed.
+/// One that can never land is recorded in `refused`, and nothing more is
+/// placed.
 unsafe fn flush_answers(s: &mut PgState) {
+    if s.refused == 0 {
+        if let Err(rc) = place_answers(s) {
+            s.refused = rc;
+        }
+    }
+}
+
+unsafe fn place_answers(s: &mut PgState) -> Result<(), i32> {
     let sys = &*s.syscalls;
     if s.response_out < 0 {
-        return;
+        return Ok(());
     }
     loop {
-        if !s.outbox.flush(sys, s.response_out, &s.out) {
-            return;
+        if !s.outbox.flush(sys, s.response_out, &s.out)? {
+            return Ok(());
         }
         let Some(n) = s.desk.next_record(&s.result, &mut s.out) else {
-            return;
+            return Ok(());
         };
-        if !s.outbox.send(sys, s.response_out, &s.out, n) {
-            return;
+        if !s.outbox.send(sys, s.response_out, &s.out, n)? {
+            return Ok(());
         }
     }
 }
@@ -838,6 +857,14 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
         }
 
         flush_answers(s);
+        // Requests the answers made room for.
+        read_requests(s);
+
+        // A record `response_out` can never carry: holding it would wait for
+        // a drain that cannot help.
+        if s.refused != 0 {
+            return StepReturn::error(s.refused);
+        }
 
         // 7. Drain: report Done once idle.
         if s.draining == 1
@@ -851,8 +878,34 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
                 return StepReturn::Done;
             }
         }
+        arm_wake(s, sys, now);
         StepReturn::Continue
     }
+}
+
+/// The next step: a request to take or a query to start (the start of a
+/// step does both), the probe redial while the link is down, or the timeout
+/// of the phase awaiting the server; inputs and drained outputs wake the
+/// rest.
+unsafe fn arm_wake(s: &PgState, sys: &SyscallTable, now: u64) {
+    let mut w = Wake::new(now);
+    let startable = if s.has_query == 1 {
+        matches!(s.phase, DISCONNECTED | READY)
+    } else {
+        s.probing == 0 && s.desk.next_request().is_some()
+    };
+    w.again_if(startable);
+    match s.phase {
+        DISCONNECTED => {
+            if s.probing == 1 {
+                w.at(s.probe_at_ms);
+            }
+        }
+        READY => {}
+        CONNECTING => w.after(s.started_ms, CONNECT_TIMEOUT_MS + 1),
+        _ => w.after(s.started_ms, REPLY_TIMEOUT_MS + 1),
+    }
+    w.arm(sys);
 }
 
 /// The server sent more than the accumulator holds: whatever is in flight

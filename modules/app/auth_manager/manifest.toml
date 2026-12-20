@@ -48,7 +48,7 @@ content_type = "OctetStream"
 buffer_size = 16384
 
 # ── Observability ─────────────────────────────────────────────────────
-# Module-scope counters emitted on `metrics` at a coarse step cadence.
+# Module-scope counters emitted on `metrics` every five seconds while telemetry is on.
 # Declaration order IS the id contract (id N = the Nth name).
 [observability]
 metrics = ["requests", "allows", "denies"]

@@ -93,10 +93,9 @@ content_type = "OctetStream"
 buffer_size = 16384
 
 # ── Observability ─────────────────────────────────────────────────────
-# Module-scope counters emitted on `metrics` at a coarse step cadence.
-# Declaration order IS the id contract (id N = the Nth name). Ids 0-4 are
-# counters emitted on the `metrics` port in this exact order; ids 5+ ride
-# the kernel telemetry ring only (the id is still the position here).
+# Module-scope instruments emitted on the kernel telemetry ring every 5 s
+# while telemetry is collected. Declaration order IS the id contract (id N
+# = the Nth name): ids 0-6 are counters, 7 the latency histogram.
 [observability]
 # ids are positional and append-only. 7 is the query-latency histogram
 # (`LAT_HIST_RING_ID` in mod.rs pins the position — count before

@@ -52,8 +52,8 @@ samples_pool = true
 # into the store itself: every store op a read applies answers as the
 # worker's store does while its device makes the op wait, so the
 # provider's own read paths are what answer RETRY.
-# `fault_log_hold_steps: N` (param 22, default 0 = off) keeps the log
-# pending N worker steps after every single-store write, so another
+# `fault_log_hold_ms: N` (param 22, default 0 = off) keeps the log
+# pending N ms after every single-store write, so another
 # caller's write lands between a write and its re-ask (each caller's re-ask
 # must still get its own decision).
 # `fault_slow_write_ms: M` (param 23, every state worker type; default 0 =
@@ -80,7 +80,7 @@ samples_pool = true
 # (272 bytes: a distinct prefix of up to 255) and its index entry (4), in
 # whole pages.
 [capacities]
-heap_per_demand = { pool = "store_subs", bytes_each = 384, base = 8238516 }
+heap_per_demand = { pool = "store_subs", bytes_each = 384, base = 8238532 }
 
 # Capacity profiles (docs/architecture/route_catalogue.md "Profiles"):
 # `store` is the Pi 5 profile and the default (unsuffixed) artefact,

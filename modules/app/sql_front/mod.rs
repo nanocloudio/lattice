@@ -75,6 +75,10 @@ pub mod query_exchange;
 use query_exchange::exchange::{op, outcome, RECORD_MAX};
 use query_exchange::QueryDesk;
 
+#[path = "../../../target/fluxor/clustor-common/wake.rs"]
+pub mod wake;
+use wake::Wake;
+
 /// Longest SQL text one request carries (`pg_client`'s).
 const QUERY_MAX: usize = 4096;
 /// Requests held at once: one performed, the rest queued in arrival order.
@@ -125,6 +129,10 @@ struct FrontState {
 
     desk: QueryDesk<SLOTS, TARGET_MAX, QUERY_MAX, QUEUE>,
     outbox: ExchangeOutbox,
+    /// The answer a record `response_out` can never carry was refused with;
+    /// 0 when none was. Nothing more is placed once it is set, and the step
+    /// fails with it.
+    refused: i32,
     /// The statement envelope being written.
     req: [u8; REQ_ENV_MAX],
     /// The answer body.
@@ -177,6 +185,7 @@ pub extern "C" fn module_new(
         s.errors = 0;
         s.desk.reset(op::CALL, 0);
         s.outbox = ExchangeOutbox::new();
+        s.refused = 0;
         if s.sql_in < 0 || s.sql_out < 0 {
             let m = b"[sql_front] refusing to construct: sql_in and sql_out must both be wired to relational_executor";
             dev_log(sys, 2, m.as_ptr(), m.len());
@@ -203,20 +212,30 @@ pub extern "C" fn module_drain(state: *mut u8) -> i32 {
 }
 
 /// Place owed response records until the port is full or nothing is owed.
+/// One that can never land is recorded in `refused`, and nothing more is
+/// placed.
 unsafe fn flush_answers(s: &mut FrontState) {
+    if s.refused == 0 {
+        if let Err(rc) = place_answers(s) {
+            s.refused = rc;
+        }
+    }
+}
+
+unsafe fn place_answers(s: &mut FrontState) -> Result<(), i32> {
     let sys = &*s.syscalls;
     if s.response_out < 0 {
-        return;
+        return Ok(());
     }
     loop {
-        if !s.outbox.flush(sys, s.response_out, &s.out) {
-            return;
+        if !s.outbox.flush(sys, s.response_out, &s.out)? {
+            return Ok(());
         }
         let Some(n) = s.desk.next_record(&s.result, &mut s.out) else {
-            return;
+            return Ok(());
         };
-        if !s.outbox.send(sys, s.response_out, &s.out, n) {
-            return;
+        if !s.outbox.send(sys, s.response_out, &s.out, n)? {
+            return Ok(());
         }
     }
 }
@@ -312,7 +331,9 @@ unsafe fn send_statement(s: &mut FrontState) {
 /// Read the executor's answers; the one for the statement being performed
 /// answers its request, any other (a statement abandoned at its deadline)
 /// is dropped.
-unsafe fn read_answers(s: &mut FrontState) {
+/// True when one answered the statement: what is still on the channel is
+/// read in the next step.
+unsafe fn read_answers(s: &mut FrontState) -> bool {
     let sys = &*s.syscalls;
     while let Some((mt, len)) = read_envelope(&mut s.sql_inbox, sys, s.sql_in, &mut s.resp) {
         if mt != MSG_SQL_RESPONSE || s.has_query == 0 || s.pending == 1 {
@@ -335,8 +356,9 @@ unsafe fn read_answers(s: &mut FrontState) {
         s.desk.finish(code, n);
         s.has_query = 0;
         s.completed = s.completed.wrapping_add(1);
-        return;
+        return true;
     }
+    false
 }
 
 #[no_mangle]
@@ -357,7 +379,7 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
         read_requests(s);
         take_request(s, now);
         send_statement(s);
-        read_answers(s);
+        let answered = read_answers(s);
 
         // 3. A statement the executor has not answered in time is answered
         //    `TIMEOUT`; its late answer no longer matches and is dropped.
@@ -369,11 +391,32 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
         }
 
         flush_answers(s);
+        // Requests the answers made room for.
+        read_requests(s);
+
+        // A record `response_out` can never carry: holding it would wait for
+        // a drain that cannot help.
+        if s.refused != 0 {
+            return StepReturn::error(s.refused);
+        }
 
         // 4. Drain: once nothing is held or owed, report Done.
         if s.draining == 1 && s.has_query == 0 && s.desk.idle() && !s.outbox.holding() {
             return StepReturn::Done;
         }
+        arm_wake(s, sys, now, answered);
         StepReturn::Continue
     }
+}
+
+/// The next step: the next pass after an answer finished the statement
+/// (more may wait on the channel) or while a request can be taken, else the
+/// statement's reply deadline; inputs and drained outputs wake the rest.
+unsafe fn arm_wake(s: &FrontState, sys: &SyscallTable, now: u64, answered: bool) {
+    let mut w = Wake::new(now);
+    w.again_if(answered || (s.has_query == 0 && s.desk.next_request().is_some()));
+    if s.has_query == 1 {
+        w.after(s.started_ms, REPLY_TIMEOUT_MS + 1);
+    }
+    w.arm(sys);
 }

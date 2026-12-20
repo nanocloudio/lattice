@@ -108,6 +108,10 @@ pub mod models;
 #[path = "../../common/telemetry.rs"]
 pub mod telemetry;
 
+#[path = "../../../target/fluxor/clustor-common/wake.rs"]
+pub mod wake;
+use wake::Wake;
+
 #[path = "../../common/hex_core.rs"]
 pub mod hex_core;
 
@@ -405,7 +409,8 @@ struct AnchorState {
     m_sessions: u64,
     m_commands: u64,
     m_errors: u64,
-    step_ctr: u64,
+    /// `dev_millis` of the last module-scope counters emit.
+    counters_ms: u64,
 }
 
 /// Id extraction mode for scan results.
@@ -546,7 +551,7 @@ impl AnchorState {
         self.m_sessions = 0;
         self.m_commands = 0;
         self.m_errors = 0;
-        self.step_ctr = 0;
+        self.counters_ms = 0;
     }
 
     fn find_slot(&self, conn_id: u16) -> Option<usize> {
@@ -3296,8 +3301,7 @@ fn pump_feed_value(anchor: &mut AnchorState, now: u64) {
     if anchor.value_moved_ms == 0 {
         anchor.value_moved_ms = now;
     }
-    let held = anchor.slots[anchor.d_slot as usize].send_len;
-    if held + anchor.feed_len as usize + kv_chunks::CHUNK_MAX + FEED_TAIL > SEND_BUF {
+    if feed_waits_for_room(anchor) {
         if now.saturating_sub(anchor.value_moved_ms) >= FEED_STALL_MS {
             abandon_feed_value(anchor);
         }
@@ -3309,6 +3313,20 @@ fn pump_feed_value(anchor: &mut AnchorState, now: u64) {
         anchor.value_asked = true;
         anchor.value_moved_ms = now;
     }
+}
+
+/// Whether a large value's next chunk waits for its client to take what
+/// it has been sent: the client's room is short of the chunk and what
+/// follows it.
+fn feed_waits_for_room(anchor: &AnchorState) -> bool {
+    if anchor.d_phase != D_FEED_VALUE || anchor.value_asked || anchor.value_moved_ms == 0 {
+        return false;
+    }
+    let held = anchor
+        .slots
+        .get(anchor.d_slot as usize)
+        .map_or(0, |s| s.send_len);
+    held + anchor.feed_len as usize + kv_chunks::CHUNK_MAX + FEED_TAIL > SEND_BUF
 }
 
 /// The large value's next chunk, or that it cannot be had.
@@ -4837,9 +4855,13 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
         anchor.phase = PHASE_WAIT_BOUND;
     }
 
+    // An input read to its bound this step: the next pass takes the rest
+    // (bytes left unread step nothing by themselves).
+    let mut again = false;
     unsafe {
         let sys = &*sys_ptr;
-        for _ in 0..8 {
+        let mut net_read = 0;
+        while net_read < 8 {
             // Nothing more is read while a close is owed: the channel that
             // has no room for it would have none for the next.
             if !anchor.owed_close.settled(sys, anchor.net_out) {
@@ -4852,9 +4874,12 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
                 break;
             };
             dispatch_net(anchor, msg, &env[..len]);
+            net_read += 1;
         }
+        again |= net_read == 8;
         let mut env = [0u8; ENVELOPE_HDR + SCRATCH_BUF];
         if let Some((msg, len)) = read_envelope(&mut anchor.kv_inbox, sys, anchor.kv_in, &mut env) {
+            again = true;
             let payload = &env[..len];
             if msg == MSG_KV_RESPONSE && payload.len() >= 20 {
                 let corr = u64::from_le_bytes(payload[0..8].try_into().unwrap_or([0; 8]));
@@ -4909,16 +4934,40 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
         }
     }
 
-    anchor.step_ctr = anchor.step_ctr.wrapping_add(1);
-    if anchor.step_ctr.is_multiple_of(5000) {
-        unsafe {
+    // The flushes above may have made the room a large value waits for.
+    // A value given up here closes its connection in the next pass.
+    let feeding = anchor.d_phase == D_FEED_VALUE;
+    pump_feed_value(anchor, now);
+    again |= feeding && anchor.d_phase != D_FEED_VALUE;
+
+    unsafe {
+        let sys = &*sys_ptr;
+        if telemetry::counters_due(sys, now, &mut anchor.counters_ms) {
             telemetry::emit_counters(
-                &*sys_ptr,
+                sys,
                 &[anchor.m_sessions, anchor.m_commands, anchor.m_errors],
             );
         }
+        arm_wake(anchor, sys, now, again);
     }
     StepReturn::Continue
+}
+
+/// Arm the next step. Writes to `net_in` / `kv_in` and outputs that drain
+/// after a refused write step the anchor; this adds the next pass when
+/// `again` (an input may hold more), a large value's stall while its
+/// client has no room for the next chunk, and the counters' period while
+/// telemetry is collected.
+unsafe fn arm_wake(anchor: &AnchorState, sys: &SyscallTable, now: u64, again: bool) {
+    let mut w = Wake::new(now);
+    w.again_if(again);
+    if feed_waits_for_room(anchor) {
+        w.after(anchor.value_moved_ms, FEED_STALL_MS);
+    }
+    if let Some(at) = telemetry::counters_next_ms(sys, anchor.counters_ms) {
+        w.at(at);
+    }
+    w.arm(sys);
 }
 
 unsafe fn write_envelope(

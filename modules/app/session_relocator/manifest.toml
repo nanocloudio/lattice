@@ -10,7 +10,9 @@ hardware_targets = ["bcm2712", "linux"]
 # new worker — each rebind advancing only that session's epoch. Carries
 # no session state of its own.
 
-# Params (TLV): workers (tag 1, u8, default 2) — anchor worker count.
+# Params (TLV): workers (tag 1, u8, default 2) — anchor worker count;
+# fire_after_ms (tag 2, u32, default 0 = off) — bring-up self-trigger: one
+# relocation that many ms after the first step.
 
 # Placement epoch events from substrate control_plane.
 [[ports]]

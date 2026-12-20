@@ -88,6 +88,10 @@ pub mod query_exchange;
 use query_exchange::exchange::{op, outcome, RECORD_MAX};
 use query_exchange::QueryDesk;
 
+#[path = "../../../target/fluxor/clustor-common/wake.rs"]
+pub mod wake;
+use wake::Wake;
+
 use abi::contracts::net::net_proto::{
     conn_id, connected_parts, error_parts, RequesterTag, CMD_CONNECT_TO as NET_CMD_CONNECT_TO,
     CMD_SEND as NET_CMD_SEND, CONNECT_TO_MAX, CONN_ID_LEN, MSG_CLOSED as NET_MSG_CLOSED,
@@ -174,6 +178,10 @@ struct MongoState {
 
     desk: QueryDesk<SLOTS, TARGET_MAX, VALUE_MAX, QUEUE>,
     outbox: ExchangeOutbox,
+    /// The answer a record `response_out` can never carry was refused with;
+    /// 0 when none was. Nothing more is placed once it is set, and the step
+    /// fails with it.
+    refused: i32,
     result: [u8; RESULT_MAX],
     // The request record being read, and the response record being written.
     rec: [u8; RECORD_MAX],
@@ -289,6 +297,7 @@ pub extern "C" fn module_new(
         s.backoff_ms = RETRY_MIN_MS;
         s.desk.reset(op::CALL, 0);
         s.outbox = ExchangeOutbox::new();
+        s.refused = 0;
         parse_tlv(s, params, params_len);
         if !s.authority.adopt(PORT_MONGO) {
             let m = b"[mongo] refusing to construct: authority (host[:port]) is required";
@@ -636,35 +645,7 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
             }
         }
 
-        // Send pump.
-        if s.conn_id != NO_CONN && s.req_sent < s.req_len {
-            let max_chunk = NET_BUF - NET_FRAME_HDR - CONN_ID_LEN;
-            while s.req_sent < s.req_len {
-                let poll = (sys.channel_poll)(s.net_out, 0x02);
-                if poll <= 0 || (poll as u32 & 0x02) == 0 {
-                    break;
-                }
-                let remaining = (s.req_len - s.req_sent) as usize;
-                let chunk = if remaining < max_chunk {
-                    remaining
-                } else {
-                    max_chunk
-                };
-                let total_payload = chunk + CONN_ID_LEN;
-                s.nbuf[0] = NET_CMD_SEND;
-                s.nbuf[1] = (total_payload & 0xff) as u8;
-                s.nbuf[2] = (total_payload >> 8) as u8;
-                s.nbuf[NET_FRAME_HDR..NET_FRAME_HDR + CONN_ID_LEN]
-                    .copy_from_slice(&s.conn_id.to_le_bytes());
-                core::ptr::copy_nonoverlapping(
-                    s.req.as_ptr().add(s.req_sent as usize),
-                    s.nbuf.as_mut_ptr().add(NET_FRAME_HDR + CONN_ID_LEN),
-                    chunk,
-                );
-                (sys.channel_write)(s.net_out, s.nbuf.as_ptr(), NET_FRAME_HDR + total_payload);
-                s.req_sent += chunk as u16;
-            }
-        }
+        send_pump(s, sys);
 
         // Timeouts. An insert the server has not acknowledged is answered
         // `TIMEOUT` and its connection reopened; any other stalled phase is a
@@ -695,6 +676,17 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
         }
 
         flush_answers(s);
+        // What the answers made room for: requests read, the next insert
+        // taken and sent in this step.
+        read_requests(s);
+        take_request(s, now);
+        send_pump(s, sys);
+
+        // A record `response_out` can never carry: holding it would wait for
+        // a drain that cannot help.
+        if s.refused != 0 {
+            return StepReturn::error(s.refused);
+        }
 
         // Drain.
         if s.draining == 1
@@ -713,25 +705,91 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
                 return StepReturn::Done;
             }
         }
+        arm_wake(s, sys, now);
         StepReturn::Continue
     }
 }
 
+/// The next step: a request the session can take now (one per step is
+/// refused or started), the redial after a failure's wait, or the timeout
+/// of the phase awaiting the server; inputs and drained outputs wake the
+/// rest.
+unsafe fn arm_wake(s: &MongoState, sys: &SyscallTable, now: u64) {
+    let mut w = Wake::new(now);
+    w.again_if(
+        s.desk.next_request().is_some() && (s.inserting == 0 || s.phase == MPhase::InsertIdle),
+    );
+    match s.phase {
+        MPhase::Disconnected => {
+            if s.draining == 0 && s.user_len > 0 {
+                w.at(s.retry_at_ms);
+            }
+        }
+        MPhase::Ready | MPhase::InsertIdle => {}
+        MPhase::Connecting => w.after(s.started_ms, CONNECT_TIMEOUT_MS + 1),
+        _ => w.after(s.started_ms, REPLY_TIMEOUT_MS + 1),
+    }
+    w.arm(sys);
+}
+
+/// Send what is staged while the transport takes it; a refused poll arms
+/// the wake for when it drains.
+unsafe fn send_pump(s: &mut MongoState, sys: &SyscallTable) {
+    if s.conn_id != NO_CONN && s.req_sent < s.req_len {
+        let max_chunk = NET_BUF - NET_FRAME_HDR - CONN_ID_LEN;
+        while s.req_sent < s.req_len {
+            let poll = (sys.channel_poll)(s.net_out, 0x02);
+            if poll <= 0 || (poll as u32 & 0x02) == 0 {
+                break;
+            }
+            let remaining = (s.req_len - s.req_sent) as usize;
+            let chunk = if remaining < max_chunk {
+                remaining
+            } else {
+                max_chunk
+            };
+            let total_payload = chunk + CONN_ID_LEN;
+            s.nbuf[0] = NET_CMD_SEND;
+            s.nbuf[1] = (total_payload & 0xff) as u8;
+            s.nbuf[2] = (total_payload >> 8) as u8;
+            s.nbuf[NET_FRAME_HDR..NET_FRAME_HDR + CONN_ID_LEN]
+                .copy_from_slice(&s.conn_id.to_le_bytes());
+            core::ptr::copy_nonoverlapping(
+                s.req.as_ptr().add(s.req_sent as usize),
+                s.nbuf.as_mut_ptr().add(NET_FRAME_HDR + CONN_ID_LEN),
+                chunk,
+            );
+            (sys.channel_write)(s.net_out, s.nbuf.as_ptr(), NET_FRAME_HDR + total_payload);
+            s.req_sent += chunk as u16;
+        }
+    }
+}
+
 /// Place owed response records until the port is full or nothing is owed.
+/// One that can never land is recorded in `refused`, and nothing more is
+/// placed.
 unsafe fn flush_answers(s: &mut MongoState) {
+    if s.refused == 0 {
+        if let Err(rc) = place_answers(s) {
+            s.refused = rc;
+        }
+    }
+}
+
+unsafe fn place_answers(s: &mut MongoState) -> Result<(), i32> {
     let sys = &*s.syscalls;
     if s.response_out < 0 {
-        return;
+        return Ok(());
     }
     loop {
-        if !s.outbox.flush(sys, s.response_out, &s.out) {
-            return;
+        if !s.outbox.flush(sys, s.response_out, &s.out)? {
+            return Ok(());
         }
         let Some(n) = s.desk.next_record(&s.result, &mut s.out) else {
-            return;
+            return Ok(());
         };
-        if !s.outbox.send(sys, s.response_out, &s.out, n) {
-            return;
+        if !s.outbox.send(sys, s.response_out, &s.out, n)? {
+            return Ok(());
         }
     }
 }

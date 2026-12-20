@@ -262,7 +262,7 @@ impl<const N: usize> TtlQueue<N> {
     ///   a full buffer and discarded.
     /// - `deliver` returning `false` (its output refused the event)
     ///   stops the drain with that entry still at the head, so the next
-    ///   call — the next tick — offers it again.
+    ///   call offers it again.
     ///
     /// The head is always the earliest deadline, so stopping early
     /// never skips over an entry that was due.

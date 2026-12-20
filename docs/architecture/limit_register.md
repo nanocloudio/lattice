@@ -81,7 +81,7 @@ row fails.
 | Events of one command | Shape | `EVENTS_OF_ONE_COMMAND` | modules/app/kv_state_worker/mod.rs | — | Derived as 2 × `JOURNAL_BYTES`: the most the events one command journals can take once framed. |
 | Held change events | Capacity | `EVENTS_OUT_BYTES` | modules/app/kv_state_worker/mod.rs | — | Derived as `EVENTS_OF_ONE_COMMAND + JOURNAL_BYTES`: change events waiting for the log sync or for room on `mutations_out`. While less than one command's worth is free, no command that could journal is taken; an event is never dropped. |
 | Imported host-log record | Shape | `IMPORT_RECORD_MAX` | modules/app/kv_state_worker/mod.rs | 3149824 | One record of a fluxor host `store.log` being imported (`kv_state_worker_store`): the largest object (3 MiB) and its key. A larger record stops the import and quarantines the store rather than skip it. |
-| Held single-store write answers | Format bound | `LOCAL_ANSWERS` | modules/common/store_provider.rs | 1024 | The most single-store write answers (and request identities) the provider can index: each is a record made from the worker's heap as a caller's write waits on its log record, kept under `(caller, request bytes)` until collected, until that caller's next different write is taken, or for `IDLE_STEPS` steps unasked. The heap, not this figure, is the working ceiling: spent, a new write is not taken (`IN_PROGRESS`, taken when asked again once one goes) — another caller's answer is never dropped — and a new caller's identity replaces the least recently asked (an identity let go costs one hash on its next ask). |
+| Held single-store write answers | Format bound | `LOCAL_ANSWERS` | modules/common/store_provider.rs | 1024 | The most single-store write answers (and request identities) the provider can index: each is a record made from the worker's heap as a caller's write waits on its log record, kept under `(caller, request bytes)` until collected, until that caller's next different write is taken, or for `IDLE_MS` (60 s) unasked. The heap, not this figure, is the working ceiling: spent, a new write is not taken (`IN_PROGRESS`, taken when asked again once one goes) — another caller's answer is never dropped — and a new caller's identity replaces the least recently asked (an identity let go costs one hash on its next ask). |
 | Store read slots | Format bound | `SLOTS` | modules/common/store_provider.rs | 4096 | The most `GET`-opened read slots the provider can index (a slot's index is what the provider answers, below `SUB_BAND`). Each slot is made from the worker's heap as a read opens and reused once closed; spent heap refuses the open `NO_MEMORY`. |
 | Subscription index band | Format bound | `SUB_BAND` | modules/common/store_provider.rs | — | Where subscription indices start in the index a kernel handle carries (`handle::INDEX_LIMIT / 2`, above every read slot): `SUB_BAND + ordinal`, the subscription's place among the registry's subscription pages, so a fence query or `CLOSE` names one thing. Subscriptions whose ordinal passes the index field are refused `NO_MEMORY`. |
 | Workload subscription quota | Policy | `DEFAULT_SUB_QUOTA` | modules/common/store_provider.rs | — | Typed `u32`: 256 (`pi5`), 32 (`rp2350`), 4,096 (`server`) — a route-catalogue director holds one subscription per catalogue shard it serves (256 shards a tenant): one tenant's on `pi5`, sixteen tenants' on `server`. Subscriptions one workload owner may hold unless the `store_sub_quota` param says otherwise; the system owner (the node's own controllers) is not held to it. Past it SUBSCRIBE is `NO_MEMORY`, counted and reported to the kernel ledger against `store_subs`, after the owner's dead subscriptions are swept. |
@@ -106,9 +106,9 @@ row fails.
 | Store fence buffer | Shape | `FENCE_WIRE_MAX` | modules/common/store_provider.rs | 62 | fluxor's `fence::WIRE_MAX_LEN` (asserted equal): a fence query's buffer holds any fence, and a one-shot op's fence trailer is `[fence_len u16]` and this. A shorter fence query is refused `INVALID`, never answered with a partial fence. |
 | Store walk re-drives | Pacing | `REDRIVE_MAX` | modules/common/store_provider.rs | — | `1 << 20` re-drives of one paused store walk in a call. Spent, the read answers `RETRY` (nothing moved; the store keeps its place and the re-ask continues it). |
 | Replica proposal body | Shape | `ENTRY_BODY_MAX` | modules/common/store_provider.rs | — | Derived: `kv_large::ENTRY_BODY_MAX`, the largest origin entry body a replicated write proposes (a chunk entry fills it). A larger body is never built: values past it go as chunks. |
-| Replica writes held | Capacity | `PENDING_WRITES` | modules/common/store_provider.rs | 32 | Writes a replica holds for its callers at once: queued, uploading chunks, in the group's log, or decided and not yet collected. Only `WINDOW` of them are in the log undecided at once, because the origin record keeps outcomes for `origin::RING` (16) writes per origin and a write past what it keeps cannot be decided from it (it is refused); the rest wait queued for a seq. Past 32 a new write is not taken (`IN_PROGRESS`, taken when asked again once one is collected, or let go after `IDLE_STEPS` unasked); a held write is never dropped to make room. |
-| Replica writes in the log | Capacity | `WINDOW` | modules/common/store_provider.rs | 8 | Writes a replica has offered to the group's log, undecided, at once; asserted no more than `origin::RING`, so every write in the log can be decided from the origin record. Past it a write waits queued for its seq (its caller answered `IN_PROGRESS`). It also keeps a replica within its share of what a leader takes uncommitted: a leader past that drops what it is relayed, and the window makes such a loss cost one offer again after `REOFFER_STEPS`. |
-| Replica chunks in flight | Capacity | `CHUNK_WINDOW` | modules/common/store_provider.rs | 4 | A large value's chunks offered and not yet applied here, for the one upload a replica runs at a time. Full, the upload cuts no more until one applies (its caller answered `IN_PROGRESS`); none applying for `REOFFER_STEPS`, they are offered again in upload order. The manifest is offered only once every chunk has applied. |
+| Replica writes held | Capacity | `PENDING_WRITES` | modules/common/store_provider.rs | 32 | Writes a replica holds for its callers at once: queued, uploading chunks, in the group's log, or decided and not yet collected. Only `WINDOW` of them are in the log undecided at once, because the origin record keeps outcomes for `origin::RING` (16) writes per origin and a write past what it keeps cannot be decided from it (it is refused); the rest wait queued for a seq. Past 32 a new write is not taken (`IN_PROGRESS`, taken when asked again once one is collected, or let go after `IDLE_MS` unasked); a held write is never dropped to make room. |
+| Replica writes in the log | Capacity | `WINDOW` | modules/common/store_provider.rs | 8 | Writes a replica has offered to the group's log, undecided, at once; asserted no more than `origin::RING`, so every write in the log can be decided from the origin record. Past it a write waits queued for its seq (its caller answered `IN_PROGRESS`). It also keeps a replica within its share of what a leader takes uncommitted: a leader past that drops what it is relayed, and the window makes such a loss cost one offer again after `REOFFER_MS` (2 s). |
+| Replica chunks in flight | Capacity | `CHUNK_WINDOW` | modules/common/store_provider.rs | 4 | A large value's chunks offered and not yet applied here, for the one upload a replica runs at a time (one whose write goes `REOFFER_MS` unasked gives it up to another waiting). Full, the upload cuts no more until one applies (its caller answered `IN_PROGRESS`); none applying for `REOFFER_MS`, they are offered again in upload order. The manifest is offered only once every chunk has applied. |
 | Scope name | Shape | `SCOPE_NAME_MAX` | modules/common/store_provider.rs | 63 | The `scope` param's node name; longer, the scope is refused and the worker registers no contract (logged). |
 | Scoped prefixes | Shape | `SCOPED_MAX` | modules/common/store_provider.rs | 512 | The `scoped` param's comma-separated prefixes; longer, the scope is refused as `SCOPE_NAME_MAX` is. |
 | Scope key head | Shape | `SCOPE_HEAD_MAX` | modules/common/store_provider.rs | — | Derived: `/~node/` and `SCOPE_NAME_MAX`, the most a scope adds in front of a key. |
@@ -322,7 +322,7 @@ hold are `MAX_PARTICIPANTS` (the record's own) and `PARTICIPANTS`.
 | Memcached session answer | Shape | `LG_OUT` | modules/app/memcached_stream_anchor/mod.rs | — | Derived as `kv_large::VALUE_MAX + 256`: one expanded value at the bound. |
 | Memcached reply rendering | Shape | `RENDER_MAX` | modules/app/memcached_stream_anchor/mod.rs | — | Derived as `LG_OUT + MEMCACHED_KEY_MAX + GET_ANSWER_OVERHEAD`: the longest `VALUE` block and its `END`. |
 | Memcached pipeline depth | Capacity | `RING_DEPTH` | modules/app/memcached_stream_anchor/mod.rs | 64 | Commands one connection has in flight, one per key of a `get`. With no room the commands behind wait in `recv_buf`, unrun; a storage command's place is kept in order. |
-| Memcached reply stall | Pacing | `STALL_LIMIT` | modules/app/memcached_stream_anchor/mod.rs | — | Typed `u16`, 8,192 steps a connection's next reply may be awaited; past it the reply was lost and the connection is closed. |
+| Memcached reply stall | Pacing | `STALL_MS` | modules/app/memcached_stream_anchor/mod.rs | — | 8,192 ms a connection's next reply may be awaited; past it the reply was lost and the connection is closed. |
 | Memcached session stall | Pacing | `LG_STALL_MS` | modules/app/memcached_stream_anchor/mod.rs | — | Typed `u64`, 30 s. A session with no answer in this long is abandoned; its command answers `SERVER_ERROR`. |
 | Replicated write deadline | Pacing | `CONSENSUS_TIMEOUT_MS` | modules/app/kv_request_router/mod.rs | — | Typed `u64`, 12 s. A replicated write with no answer from the gateway in this long is answered `KV_RESULT_OUTCOME_UNKNOWN` (it may still commit). Past clustor's longest answer — the no-leader hold, 8 s — so the caller hears clustor's "not appended" when it is. |
 | Read-fence deadline | Pacing | `FENCE_TIMEOUT_MS` | modules/app/kv_request_router/mod.rs | — | Typed `u64`, 6.5 s. A linearizable read whose fence has no grant in this long is answered `KV_RESULT_LIN_BOUND` (ask again) and frees its slot. |
@@ -579,8 +579,8 @@ counts injected waits on its store heartbeat (`fault=`).
 the store itself (every store op a read applies answers `KV_RESULT_INTERNAL`
 with the backend busy, as the worker's store does while its device makes it
 wait), so the provider's own read paths must answer `RETRY`.
-`fault_log_hold_steps: N` (id 22, default 0 = off) keeps the log pending N
-worker steps after every single-store write, so another caller's write lands
+`fault_log_hold_ms: N` (id 22, default 0 = off) keeps the log pending N
+ms after every single-store write, so another caller's write lands
 between a write and its re-ask.
 `fault_slow_write_ms: M` (id 23, any state worker; default 0 = off) is a slow
 device: one write command in `fault_slow_write_every` (id 24, default 1)
@@ -724,26 +724,26 @@ checked.
 | Limit | Kind | Symbol | Source | Value | Exhaustion behaviour |
 |---|---|---|---|---:|---|
 | Disk Compact Step Cap | Pacing | `DISK_COMPACT_STEP_CAP` | modules/common/kv_store.rs | — | Compaction steps one cycle may take; past it the cycle fails closed as a provider bug. |
-| Disk Fence Stall Budget | Pacing | `DISK_FENCE_STALL_BUDGET` | modules/app/kv_state_worker/mod.rs | — | Steps a disk fence (snapshot, install, compaction) may keep writes waiting before it is aborted and retried; writes are never starved. |
+| Disk Fence Stall | Pacing | `DISK_FENCE_STALL_MS` | modules/app/kv_state_worker/mod.rs | — | Milliseconds (2 s) a disk fence (snapshot, install, compaction) may keep writes waiting before it is aborted and retried; writes are never starved. |
 | Disk Hard Fault Budget | Pacing | `DISK_HARD_FAULT_BUDGET` | modules/app/kv_state_worker/mod.rs | — | Hard flush or compaction faults retried before the store quarantines; a recovery fault quarantines at once. |
-| Max Per Sweep | Pacing | `MAX_PER_SWEEP` | modules/app/kv_request_router/mod.rs | 32 | Bounds work per step; the held remainder is re-driven on the next tick. |
-| Page Limit | Pacing | `PAGE_LIMIT` | modules/app/backup_coordinator/mod.rs | — | Bounds work per step; the held remainder is re-driven on the next tick. |
-| Page Limit | Pacing | `PAGE_LIMIT` | modules/app/rebalancer/mod.rs | — | Bounds work per step; the held remainder is re-driven on the next tick. |
-| Per Tick Anchor Budget | Pacing | `PER_TICK_ANCHOR_BUDGET` | modules/app/etcd_edge_anchor/mod.rs | — | Bounds work per step; the held remainder is re-driven on the next tick. |
-| Per Tick Budget | Pacing | `PER_TICK_BUDGET` | modules/app/lattice_data_client/mod.rs | — | Bounds work per step; the held remainder is re-driven on the next tick. |
-| Per Tick Drain Budget | Pacing | `PER_TICK_DRAIN_BUDGET` | modules/app/kv_state_worker/mod.rs | — | Bounds work per step; the held remainder is re-driven on the next tick. |
-| Per Tick Kv Budget | Pacing | `PER_TICK_KV_BUDGET` | modules/app/lattice_data_anchor/mod.rs | — | Bounds work per step; the held remainder is re-driven on the next tick. |
-| Per Tick Kv Budget | Pacing | `PER_TICK_KV_BUDGET` | modules/app/memcached_stream_anchor/mod.rs | — | Bounds work per step; the held remainder is re-driven on the next tick. |
-| Per Tick Kv Budget | Pacing | `PER_TICK_KV_BUDGET` | modules/app/redis_edge_anchor/mod.rs | — | Bounds work per step; the held remainder is re-driven on the next tick. |
-| Per Tick Net Budget | Pacing | `PER_TICK_NET_BUDGET` | modules/app/lattice_data_anchor/mod.rs | — | Bounds work per step; the held remainder is re-driven on the next tick. |
-| Per Tick Net Budget | Pacing | `PER_TICK_NET_BUDGET` | modules/app/memcached_stream_anchor/mod.rs | — | Bounds work per step; the held remainder is re-driven on the next tick. |
-| Per Tick Net Budget | Pacing | `PER_TICK_NET_BUDGET` | modules/app/redis_edge_anchor/mod.rs | — | Bounds work per step; the held remainder is re-driven on the next tick. |
-| Per Tick Router Budget | Pacing | `PER_TICK_ROUTER_BUDGET` | modules/app/kv_request_router/mod.rs | — | Bounds work per step; the held remainder is re-driven on the next tick. |
+| Max Per Sweep | Pacing | `MAX_PER_SWEEP` | modules/app/kv_request_router/mod.rs | 32 | Bounds work per step; a step that hits the bound wakes itself for the held remainder. |
+| Page Limit | Pacing | `PAGE_LIMIT` | modules/app/backup_coordinator/mod.rs | — | Bounds work per step; a step that hits the bound wakes itself for the held remainder. |
+| Page Limit | Pacing | `PAGE_LIMIT` | modules/app/rebalancer/mod.rs | — | Bounds work per step; a step that hits the bound wakes itself for the held remainder. |
+| Per Tick Anchor Budget | Pacing | `PER_TICK_ANCHOR_BUDGET` | modules/app/etcd_edge_anchor/mod.rs | — | Bounds work per step; a step that hits the bound wakes itself for the held remainder. |
+| Per Tick Budget | Pacing | `PER_TICK_BUDGET` | modules/app/lattice_data_client/mod.rs | — | Bounds work per step; a step that hits the bound wakes itself for the held remainder. |
+| Per Tick Drain Budget | Pacing | `PER_TICK_DRAIN_BUDGET` | modules/app/kv_state_worker/mod.rs | — | Bounds work per step; a step that hits the bound wakes itself for the held remainder. |
+| Per Tick Kv Budget | Pacing | `PER_TICK_KV_BUDGET` | modules/app/lattice_data_anchor/mod.rs | — | Bounds work per step; a step that hits the bound wakes itself for the held remainder. |
+| Per Tick Kv Budget | Pacing | `PER_TICK_KV_BUDGET` | modules/app/memcached_stream_anchor/mod.rs | — | Bounds work per step; a step that hits the bound wakes itself for the held remainder. |
+| Per Tick Kv Budget | Pacing | `PER_TICK_KV_BUDGET` | modules/app/redis_edge_anchor/mod.rs | — | Bounds work per step; a step that hits the bound wakes itself for the held remainder. |
+| Per Tick Net Budget | Pacing | `PER_TICK_NET_BUDGET` | modules/app/lattice_data_anchor/mod.rs | — | Bounds work per step; a step that hits the bound wakes itself for the held remainder. |
+| Per Tick Net Budget | Pacing | `PER_TICK_NET_BUDGET` | modules/app/memcached_stream_anchor/mod.rs | — | Bounds work per step; a step that hits the bound wakes itself for the held remainder. |
+| Per Tick Net Budget | Pacing | `PER_TICK_NET_BUDGET` | modules/app/redis_edge_anchor/mod.rs | — | Bounds work per step; a step that hits the bound wakes itself for the held remainder. |
+| Per Tick Router Budget | Pacing | `PER_TICK_ROUTER_BUDGET` | modules/app/kv_request_router/mod.rs | — | Bounds work per step; a step that hits the bound wakes itself for the held remainder. |
 | Datagram drain rounds | Pacing | `BUDGET` | modules/app/memcached_datagram_anchor/mod.rs | — | Typed `u32`, 32 rounds per step, each taking at most one request datagram and one routed reply (`memcached_stream_anchor`'s shape); the rest wait on their channels for the next step. |
-| Reap Budget | Pacing | `REAP_BUDGET` | modules/app/kv_state_worker/mod.rs | 64 | Bounds work per step; the held remainder is re-driven on the next tick. |
-| Replay Page Limit | Pacing | `REPLAY_PAGE_LIMIT` | modules/app/watch_fanout/mod.rs | — | Bounds work per step; the held remainder is re-driven on the next tick. |
-| Ro Stall Limit | Pacing | `RO_STALL_LIMIT` | modules/app/redis_edge_anchor/mod.rs | — | Steps a connection's reply-reorder head may wait un-ready (a lost reply) before the connection's pending replies are dropped and it is closed (fail closed). |
-| Ttl Resume Budget | Pacing | `TTL_RESUME_BUDGET` | modules/app/kv_state_worker/mod.rs | 32 | Bounds work per step; the held remainder is re-driven on the next tick. |
+| Reap Budget | Pacing | `REAP_BUDGET` | modules/app/kv_state_worker/mod.rs | 64 | Bounds work per step; a step that hits the bound wakes itself for the held remainder. |
+| Replay Page Limit | Pacing | `REPLAY_PAGE_LIMIT` | modules/app/watch_fanout/mod.rs | — | Bounds work per step; a step that hits the bound wakes itself for the held remainder. |
+| Ro Stall | Pacing | `RO_STALL_MS` | modules/app/redis_edge_anchor/mod.rs | — | Milliseconds (8,192) a connection's reply-reorder head may wait un-ready (a lost reply) before the connection's pending replies are dropped and it is closed (fail closed). |
+| Ttl Resume Budget | Pacing | `TTL_RESUME_BUDGET` | modules/app/kv_state_worker/mod.rs | 32 | Bounds work per step; a step that hits the bound wakes itself for the held remainder. |
 | Wedge Budget | Pacing | `WEDGE_BUDGET` | modules/common/cdc_feed.rs | — | 16 failures in a row of the store's reads, or of the checkpoint's writes, 100 ms to 5 s apart, before the feed goes WEDGED (terminal; distinct from STALLED). A refusal that means "not now" is not counted. |
 | Held read range ask | Pacing | `RANGE_ASK_MAX` | modules/common/held_read.rs | — | The most one `RANGE_GET` of a held whole-value read asks for; the read asks again for the rest, in the same step unless the store answers `RETRY` (then on a later one, same handle, same offset). |
 | Held read key | Shape | `KEY_MAX` | modules/common/held_read.rs | 255 | The longest key a held read's `GET` names: `handle::STORAGE_KEY_MAX`. A longer key is refused `INVALID` before anything is asked. |
@@ -1124,7 +1124,7 @@ SCAN_CURSOR_PROVIDER_MAX | modules/common/partition_map.rs | -
 KV_BODY_MAX | modules/common/kv_txn.rs | 4142
 REGION_MAX | modules/common/kv_txn.rs | -
 DISK_COMPACT_STEP_CAP | modules/common/kv_store.rs | -
-DISK_FENCE_STALL_BUDGET | modules/app/kv_state_worker/mod.rs | -
+DISK_FENCE_STALL_MS | modules/app/kv_state_worker/mod.rs | -
 DISK_HARD_FAULT_BUDGET | modules/app/kv_state_worker/mod.rs | -
 MAX_PER_SWEEP | modules/app/kv_request_router/mod.rs | 32
 PAGE_LIMIT | modules/app/backup_coordinator/mod.rs | -
@@ -1142,7 +1142,7 @@ PER_TICK_ROUTER_BUDGET | modules/app/kv_request_router/mod.rs | -
 BUDGET | modules/app/memcached_datagram_anchor/mod.rs | 32
 REAP_BUDGET | modules/app/kv_state_worker/mod.rs | 64
 REPLAY_PAGE_LIMIT | modules/app/watch_fanout/mod.rs | -
-RO_STALL_LIMIT | modules/app/redis_edge_anchor/mod.rs | -
+RO_STALL_MS | modules/app/redis_edge_anchor/mod.rs | -
 TTL_RESUME_BUDGET | modules/app/kv_state_worker/mod.rs | 32
 WEDGE_BUDGET | modules/common/cdc_feed.rs | -
 MAX_PLACEMENT_REPLICAS | modules/common/data_surface.rs | -
@@ -1271,7 +1271,7 @@ BODY_MAX | modules/app/memcached_stream_anchor/mod.rs | -
 LG_OUT | modules/app/memcached_stream_anchor/mod.rs | -
 RENDER_MAX | modules/app/memcached_stream_anchor/mod.rs | -
 RING_DEPTH | modules/app/memcached_stream_anchor/mod.rs | 64
-STALL_LIMIT | modules/app/memcached_stream_anchor/mod.rs | -
+STALL_MS | modules/app/memcached_stream_anchor/mod.rs | -
 LG_STALL_MS | modules/app/memcached_stream_anchor/mod.rs | 30_000
 CONSENSUS_TIMEOUT_MS | modules/app/kv_request_router/mod.rs | 12_000
 FENCE_TIMEOUT_MS | modules/app/kv_request_router/mod.rs | 6_500

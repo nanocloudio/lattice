@@ -70,6 +70,10 @@ pub mod mysql_core;
 #[path = "../../common/telemetry.rs"]
 pub mod telemetry;
 
+#[path = "../../../target/fluxor/clustor-common/wake.rs"]
+pub mod wake;
+use wake::Wake;
+
 #[path = "../../common/conn_close.rs"]
 pub mod conn_close;
 use conn_close::{peer_finished, send_close, OwedClose};
@@ -243,7 +247,8 @@ struct AnchorState {
     m_rows_sent: u64,
     m_errors: u64,
     m_net_errors: u64,
-    step_ctr: u64,
+    /// `dev_millis` of the last module-scope counters emit.
+    counters_ms: u64,
 
     /// An envelope read whole: header room, then the payload.
     scratch: [u8; ENVELOPE_HDR + SCRATCH_BUF],
@@ -295,7 +300,7 @@ impl AnchorState {
         self.m_rows_sent = 0;
         self.m_errors = 0;
         self.m_net_errors = 0;
-        self.step_ctr = 0;
+        self.counters_ms = 0;
     }
 
     fn alloc_slot(&mut self, conn_id: u16) -> Option<usize> {
@@ -1133,12 +1138,16 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
             return StepReturn::Continue;
         }
 
+        // An envelope taken from either input may have another behind it:
+        // the next pass reads it (unread bytes step nothing by themselves).
+        let mut again = false;
         if let Some((mt, len)) = read_envelope(
             &mut anchor.sql_inbox,
             sys,
             anchor.sql_in,
             &mut anchor.scratch,
         ) {
+            again = true;
             if mt == MSG_SQL_RESPONSE {
                 let mut tmp = [0u8; SCRATCH_BUF];
                 tmp[..len].copy_from_slice(&anchor.scratch[..len]);
@@ -1163,6 +1172,7 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
                 anchor.net_in,
                 &mut anchor.scratch[..SCRATCH_BUF],
             ) {
+                again = true;
                 let mut tmp = [0u8; SCRATCH_BUF];
                 tmp[..len].copy_from_slice(&anchor.scratch[..len]);
                 dispatch_net(anchor, msg_type, &tmp[..len]);
@@ -1172,8 +1182,8 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
         flush_slots(anchor);
         flush_ended(anchor);
 
-        anchor.step_ctr = anchor.step_ctr.wrapping_add(1);
-        if anchor.step_ctr.is_multiple_of(5000) {
+        let now = dev_millis(sys);
+        if telemetry::counters_due(sys, now, &mut anchor.counters_ms) {
             telemetry::emit_counters(
                 sys,
                 &[
@@ -1185,6 +1195,20 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
                 ],
             );
         }
+        arm_wake(anchor, sys, now, again);
     }
     StepReturn::Continue
+}
+
+/// Arm the next step. Writes to the inputs and outputs that drain after a
+/// refused write step the anchor; this adds the next pass when `again`
+/// (an input may hold another envelope) and the counters' period while
+/// telemetry is collected.
+unsafe fn arm_wake(anchor: &AnchorState, sys: &SyscallTable, now: u64, again: bool) {
+    let mut w = Wake::new(now);
+    w.again_if(again);
+    if let Some(at) = telemetry::counters_next_ms(sys, anchor.counters_ms) {
+        w.at(at);
+    }
+    w.arm(sys);
 }

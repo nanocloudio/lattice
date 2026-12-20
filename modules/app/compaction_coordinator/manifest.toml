@@ -56,7 +56,7 @@ content_type = "OctetStream"
 buffer_size = 16384
 
 # ── Observability ──────────────────────────────────────────────────────
-# Module-scope counters emitted on `metrics` at a coarse step cadence.
+# Module-scope counters emitted on `metrics` every five seconds while telemetry is on.
 # Declaration order IS the id contract (id N = the Nth name).
 # APPEND ONLY — never renumber.
 #   2 gc_claims     accepted MSG_RETENTION_CLAIM records

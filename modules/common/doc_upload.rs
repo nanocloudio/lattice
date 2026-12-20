@@ -156,6 +156,15 @@ impl<const N: usize> Uploads<N> {
         Some((s.src, s.head))
     }
 
+    /// When [`Self::stalled`] next gives an upload up, on the clock its
+    /// parts were stamped with: `None` while no upload is part-way.
+    pub fn stall_at(&self) -> Option<u64> {
+        let active = self.slots.iter().filter(|s| s.parts.active());
+        active
+            .map(|s| s.at_ms.saturating_add(UPLOAD_STALL_MS + 1))
+            .min()
+    }
+
     /// Connection `conn` of channel `src` is gone, and its uploads with it.
     pub fn end(&mut self, src: u8, conn: u32) {
         for s in &mut self.slots {

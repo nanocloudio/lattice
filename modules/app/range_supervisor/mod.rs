@@ -50,6 +50,10 @@ pub mod span_wire;
 #[path = "../../common/range_move.rs"]
 pub mod range_move;
 
+#[path = "../../../target/fluxor/clustor-common/wake.rs"]
+pub mod wake;
+use wake::Wake;
+
 /// Clustor's own wire contract: its group state and its admin commands.
 #[allow(
     unfulfilled_lint_expectations,
@@ -191,7 +195,8 @@ struct SupState {
     reloc_published: bool,
 
     m_relocated: u64,
-    step_ctr: u32,
+    /// `dev_millis` of the last counters emit.
+    counters_ms: u64,
 }
 
 impl SupState {
@@ -225,7 +230,7 @@ impl SupState {
         self.admin_at = 0;
         self.reloc_published = false;
         self.m_relocated = 0;
-        self.step_ctr = 0;
+        self.counters_ms = 0;
     }
 }
 
@@ -266,13 +271,14 @@ fn publish(sup: &SupState, frame: &[u8]) -> bool {
 // ── Relocation ───────────────────────────────────────────────────────
 
 /// Keep each group's configuration as clustor publishes it.
-fn read_groups(sup: &mut SupState, sys: &SyscallTable) {
+/// True when the bound of four stopped it with more perhaps unread.
+fn read_groups(sup: &mut SupState, sys: &SyscallTable) -> bool {
     let mut env = [0u8; 256];
     for _ in 0..4 {
         // SAFETY: `sys` is live; the buffer is this frame's.
         let read = unsafe { read_envelope(&mut sup.leader_inbox, sys, sup.leader_state, &mut env) };
         let Some((msg, len)) = read else {
-            return;
+            return false;
         };
         if msg != clustor_wire::MSG_MEMBERSHIP_STATE {
             continue;
@@ -286,17 +292,19 @@ fn read_groups(sup: &mut SupState, sys: &SyscallTable) {
             }
         }
     }
+    true
 }
 
-fn relocate(sup: &mut SupState, now: u64) {
-    let Some(r) = sup.reloc else {
-        return;
-    };
+/// Returns when the relocation next wants a step on the clock (its command
+/// sent again, a publish not yet taken), else `None`: it waits for the
+/// group's next configuration, or a refused write's drain.
+fn relocate(sup: &mut SupState, now: u64) -> Option<u64> {
+    let r = sup.reloc?;
     let Some(Some(group)) = sup.groups.get(usize::from(r.partition)) else {
-        return;
+        return None;
     };
     match relocation_driver::next(&r, group) {
-        Action::Wait => {}
+        Action::Wait => None,
         Action::Admin { op, replica } if now >= sup.admin_at => {
             let body = relocation_driver::encode_admin_command(0, r.partition, op, replica);
             let mut env = [0u8; ENVELOPE_HDR + 6];
@@ -317,10 +325,16 @@ fn relocate(sup: &mut SupState, now: u64) {
                 };
             if sent {
                 sup.admin_at = now.saturating_add(ADMIN_AGAIN_MS);
+                Some(sup.admin_at)
+            } else {
+                None
             }
         }
-        Action::Admin { .. } => {}
-        Action::Publish => publish_relocated(sup, &r),
+        Action::Admin { .. } => Some(sup.admin_at),
+        Action::Publish => {
+            publish_relocated(sup, &r);
+            sup.reloc.map(|_| now.saturating_add(ADMIN_AGAIN_MS))
+        }
     }
 }
 
@@ -357,17 +371,25 @@ fn publish_relocated(sup: &mut SupState, r: &Relocation) {
 
 /// One command off `cmd_in`, while nothing is under way. The channel keeps
 /// the rest.
-fn read_command(sup: &mut SupState, sys: &SyscallTable, now: u64) {
+/// Whether a command may be taken now.
+fn takes_command(sup: &SupState) -> bool {
     let splits = sup.op_kind == OP_SPLIT_ON_COMMAND && sup.mover.at_rest();
     let moves = sup.op_kind == OP_RELOCATE && sup.reloc.is_none();
-    if sup.cmd_in < 0 || !(splits || moves) {
-        return;
+    sup.cmd_in >= 0 && (splits || moves)
+}
+
+/// True when a command was read: another may wait behind it.
+fn read_command(sup: &mut SupState, sys: &SyscallTable, now: u64) -> bool {
+    let splits = sup.op_kind == OP_SPLIT_ON_COMMAND && sup.mover.at_rest();
+    let moves = sup.op_kind == OP_RELOCATE && sup.reloc.is_none();
+    if !takes_command(sup) {
+        return false;
     }
     let mut env = [0u8; ENVELOPE_HDR + 2 + SPLIT_KEY_MAX];
     // SAFETY: `sys` is live; the buffer is this frame's.
     let read = unsafe { read_envelope(&mut sup.cmd_inbox, sys, sup.cmd_in, &mut env) };
     let Some((msg, len)) = read else {
-        return;
+        return false;
     };
     match (msg, env.get(..len)) {
         // `[key_len:u16][key]`.
@@ -394,6 +416,7 @@ fn read_command(sup: &mut SupState, sys: &SyscallTable, now: u64) {
         }
         _ => {}
     }
+    true
 }
 
 fn begin_relocation(sup: &mut SupState, r: Relocation) {
@@ -557,10 +580,12 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
         }
     }
 
+    let answered;
     {
         let mut env = [0u8; ENVELOPE_HDR + IN_BUF];
         // SAFETY: `sys` is live; the buffer is this frame's.
         let read = unsafe { read_envelope(&mut sup.kv_inbox, sys, sup.kv_in, &mut env) };
+        answered = read.is_some();
         if let Some((MSG_KV_RESPONSE, len)) = read {
             sup.mover.answered(env.get(..len).unwrap_or(&[]), now);
         }
@@ -570,6 +595,7 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
     if unsafe { kv_call::pump(sup.mover.call(), sys, sup.kv_out, now) } {
         sup.mover.failed();
     }
+    let refused = sup.mover.call().write_refused(now);
     if let Some(event) = sup.mover.take_event() {
         report(sup, event);
     }
@@ -579,12 +605,15 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
             sup.mover.published();
         }
     }
-    read_command(sup, sys, now);
-    read_groups(sup, sys);
-    relocate(sup, now);
+    let commanded = read_command(sup, sys, now);
+    let more_groups = read_groups(sup, sys);
+    let relocating = sup.reloc.is_some();
+    let reloc_at = relocate(sup, now);
+    // A relocation that ended here makes room for the next command.
+    let ended = relocating && sup.reloc.is_none();
 
-    sup.step_ctr = sup.step_ctr.wrapping_add(1);
-    if sup.step_ctr.is_multiple_of(5000) {
+    // SAFETY: `sys` is live.
+    if unsafe { telemetry::counters_due(sys, now, &mut sup.counters_ms) } {
         let counters = [
             sup.mover.phase() as u64,
             sup.mover.copied,
@@ -594,6 +623,25 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
         ];
         // SAFETY: `sys` is live.
         unsafe { telemetry::emit_counters(sys, &counters) };
+    }
+
+    // The next step: an answer, group state or command left unread (one
+    // command is read per step), the mover's and the relocation's deadlines,
+    // and the counters' window while telemetry is collected.
+    let mut w = Wake::new(now);
+    w.again_if(answered || more_groups || ((commanded || ended) && takes_command(sup)));
+    if let Some(at) = sup.mover.next_due_ms(!refused) {
+        w.at(at);
+    }
+    if let Some(at) = reloc_at {
+        w.at(at);
+    }
+    // SAFETY: `sys` is live.
+    unsafe {
+        if let Some(at) = telemetry::counters_next_ms(sys, sup.counters_ms) {
+            w.at(at);
+        }
+        w.arm(sys);
     }
     StepReturn::Continue
 }

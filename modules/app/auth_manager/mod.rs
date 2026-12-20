@@ -44,6 +44,14 @@ pub mod telemetry;
 pub mod envelope;
 use envelope::{read_envelope, Inbox, ENVELOPE_HDR};
 
+#[path = "../../../target/fluxor/clustor-common/wake.rs"]
+pub mod wake;
+use wake::Wake;
+
+/// Requests answered in one step; a step that answers this many is
+/// stepped again for the rest.
+const REQUESTS_PER_STEP: u32 = 16;
+
 #[repr(C)]
 struct AuthState {
     syscalls: *const SyscallTable,
@@ -58,7 +66,8 @@ struct AuthState {
     m_requests: u64,
     m_allows: u64,
     m_denies: u64,
-    step_ctr: u64,
+    /// `dev_millis` of the last counters emit.
+    counters_ms: u64,
     table: AuthTable,
 }
 
@@ -72,7 +81,7 @@ impl AuthState {
         self.m_requests = 0;
         self.m_allows = 0;
         self.m_denies = 0;
-        self.step_ctr = 0;
+        self.counters_ms = 0;
         self.table.init();
     }
 }
@@ -134,8 +143,14 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
         return StepReturn::Continue;
     }
     let mut scratch = [0u8; ENVELOPE_HDR + 256];
+    let mut taken = 0u32;
     unsafe {
-        if let Some((mt, len)) = read_envelope(&mut s.in_inbox, &*sys, s.in_chan, &mut scratch) {
+        while taken < REQUESTS_PER_STEP {
+            let Some((mt, len)) = read_envelope(&mut s.in_inbox, &*sys, s.in_chan, &mut scratch)
+            else {
+                break;
+            };
+            taken += 1;
             if mt == MSG_AUTH_REQUEST && len >= 7 {
                 let protocol = scratch[0];
                 let _tenant = u32::from_le_bytes([scratch[1], scratch[2], scratch[3], scratch[4]]);
@@ -158,10 +173,16 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
 
         // Observability: emit module-scope counters on the metrics port at a
         // coarse cadence (no-op until wired). ids follow manifest order.
-        s.step_ctr = s.step_ctr.wrapping_add(1);
-        if s.step_ctr.is_multiple_of(5000) {
+        let now = dev_millis(&*sys);
+        if telemetry::counters_due(&*sys, now, &mut s.counters_ms) {
             telemetry::emit_counters(&*sys, &[s.m_requests, s.m_allows, s.m_denies]);
         }
+        let mut w = Wake::new(now);
+        w.again_if(taken == REQUESTS_PER_STEP);
+        if let Some(at) = telemetry::counters_next_ms(&*sys, s.counters_ms) {
+            w.at(at);
+        }
+        w.arm(&*sys);
     }
     StepReturn::Continue
 }

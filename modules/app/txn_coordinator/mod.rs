@@ -111,6 +111,10 @@ pub mod telemetry;
 pub mod envelope;
 use envelope::{read_envelope, Inbox, ENVELOPE_HDR};
 
+#[path = "../../../target/fluxor/clustor-common/wake.rs"]
+pub mod wake;
+use wake::Wake;
+
 use coord::{Coordinator, Participant, Phase, Step, TransactionRecord, TxnOutcome, TxnStatus};
 use sweep::Sweeper;
 use types::{
@@ -273,7 +277,8 @@ struct CoordState {
     commit_lost: bool,
     /// No request goes before this.
     retry_at_ms: u64,
-    step_ctr: u32,
+    /// When the module-scope counters last went out (`dev_millis`).
+    counters_ms: u64,
     env: [u8; ENV_BUF],
 
     // ── Upkeep of the records, beside the transaction ────────────────
@@ -356,7 +361,7 @@ impl CoordState {
         self.upkeep_sent_ms = 0;
         self.upkeep_settles = false;
         self.retry_at_ms = 0;
-        self.step_ctr = 0;
+        self.counters_ms = 0;
         self.m_phase = 0;
         self.m_committed = 0;
         self.m_aborted = 0;
@@ -456,15 +461,17 @@ fn range_id(partition: u16) -> [u8; 16] {
 
 /// Take what the allocator answered, and ask for the next lease when this
 /// one runs low. A refusal is asked again at the same pace as a lost
-/// request; an idle coordinator asks for nothing.
-fn pump_lease(s: &mut CoordState, now: u64) {
+/// request; an idle coordinator asks for nothing. Whether an answer was
+/// read: another may wait behind it.
+fn pump_lease(s: &mut CoordState, now: u64) -> bool {
     let left = s.ts_end.saturating_sub(s.ts_next);
     let mut frame = [0u8; ENVELOPE_HDR + LEASE_GRANT_WIRE_LEN];
     // SAFETY: `syscalls` is non-null (checked each step), and `frame` is
     // writable for its length.
     let got = unsafe { read_envelope(&mut s.lease_inbox, &*s.syscalls, s.lease_in, &mut frame) };
+    let read = got.is_some();
     if left >= LEASE_LOW {
-        return;
+        return read;
     }
     if let Some((MSG_TS_LEASE_GRANT, len)) = got {
         // Only forward: a late answer to a request sent twice is a lease
@@ -479,12 +486,12 @@ fn pump_lease(s: &mut CoordState, now: u64) {
                 // Zero says "no timestamp".
                 s.ts_next = lease.interval_start.max(1);
                 s.ts_end = lease.interval_end;
-                return;
+                return read;
             }
         }
     }
     if s.lease_asked_ms != 0 && now.saturating_sub(s.lease_asked_ms) < LEASE_RETRY_MS {
-        return;
+        return read;
     }
     s.lease_corr = s.lease_corr.wrapping_add(1);
     s.lease_asked_ms = now.max(1);
@@ -507,6 +514,7 @@ fn pump_lease(s: &mut CoordState, now: u64) {
             )
         };
     }
+    read
 }
 
 /// Cut one timestamp from the lease.
@@ -1373,11 +1381,15 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
         s.sweep_at_ms = now.saturating_add(SWEEP_EVERY_MS);
     }
 
-    // Drain one KV response per step (single in-flight correlation).
+    let state_was = s.state;
+    // Drain one KV response per step (single in-flight correlation); one
+    // read asks for another pass, as another may wait behind it.
+    let mut read = false;
     // SAFETY: sys_ptr non-null; `env` is module-owned storage.
     unsafe {
         let sys = &*sys_ptr;
         if let Some((msg, len)) = read_envelope(&mut s.kv_inbox, sys, s.kv_in, &mut s.rx) {
+            read = true;
             let payload = s.rx.get(..len).unwrap_or(&[]);
             // Log EVERY envelope, matched or not. "No reply arrived" and
             // "a reply arrived that we discarded" are different bugs and
@@ -1428,8 +1440,8 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
         }
     }
 
-    if s.mode != 0 {
-        pump_lease(s, now);
+    if s.mode != 0 && pump_lease(s, now) {
+        read = true;
     }
 
     // Dynamic mode: accept one submitted cross-range transaction when
@@ -1442,6 +1454,7 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
             let mut env = [0u8; ENVELOPE_HDR + ENV_BUF];
             if let Some((msg, len)) = read_envelope(&mut s.submit_inbox, sys, s.submit_in, &mut env)
             {
+                read = true;
                 let payload = &env[..len];
                 if msg == MSG_TXN_SUBMIT {
                     start_dynamic_txn(s, payload, now);
@@ -1489,17 +1502,58 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
         pump_upkeep(s, now);
     }
 
-    s.step_ctr = s.step_ctr.wrapping_add(1);
-    if s.step_ctr.is_multiple_of(5000) {
-        // SAFETY: sys_ptr non-null.
-        unsafe {
-            telemetry::emit_counters(
-                &*sys_ptr,
-                &[s.m_phase, s.m_committed, s.m_aborted, s.m_errors],
-            );
+    // SAFETY: sys_ptr non-null.
+    unsafe {
+        let sys = &*sys_ptr;
+        if telemetry::counters_due(sys, now, &mut s.counters_ms) {
+            telemetry::emit_counters(sys, &[s.m_phase, s.m_committed, s.m_aborted, s.m_errors]);
         }
+        arm_wake(s, sys, now, read || s.state != state_was);
     }
     StepReturn::Continue
+}
+
+/// Arm the next step: another pass when this one read an envelope or moved
+/// the transaction on, and otherwise the earliest deadline still owed.
+/// Answers, grants and submits wake the module as they arrive; a refused
+/// write waits for its channel to drain.
+unsafe fn arm_wake(s: &CoordState, sys: &SyscallTable, now: u64, again: bool) {
+    let mut w = Wake::new(now);
+    w.again_if(again);
+    if s.mode != 0 && s.ts_end.saturating_sub(s.ts_next) < LEASE_LOW {
+        w.after(s.lease_asked_ms, LEASE_RETRY_MS);
+    }
+    match s.state {
+        S_WAIT_DELAY => w.after(s.boot_ms, s.start_delay_ms as u64),
+        S_WAIT_LEASE if s.dynamic => w.after(s.begun_ms, LEASE_WAIT_MS),
+        S_RUNNING => {
+            if s.inflight != Step::Wait {
+                w.after(s.sent_ms, ATTEMPT_TIMEOUT_MS);
+            } else {
+                if s.retry_at_ms > now {
+                    w.at(s.retry_at_ms);
+                }
+                if matches!(
+                    s.machine.phase(),
+                    Phase::OpeningRecord | Phase::Preparing | Phase::Staging
+                ) {
+                    w.after(s.begun_ms, DECISION_TIMEOUT_MS);
+                }
+            }
+        }
+        _ => {}
+    }
+    if s.mode != 0 {
+        if s.upkeep_corr != 0 {
+            w.after(s.upkeep_sent_ms, ATTEMPT_TIMEOUT_MS);
+        } else if s.settle_n == 0 && s.sweeper.at_rest() {
+            w.at(s.sweep_at_ms);
+        }
+    }
+    if let Some(at) = telemetry::counters_next_ms(sys, s.counters_ms) {
+        w.at(at);
+    }
+    w.arm(sys);
 }
 
 /// Stamp the 3-byte envelope header over a payload already staged at

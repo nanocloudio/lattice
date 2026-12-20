@@ -752,6 +752,11 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
             s.req_credit -= len as u32;
             s.items_at = next as u16;
         }
+        // One answer line leaves per step: a line staged since the flush
+        // above, or answer records still unread, are the next pass's.
+        if s.line_len > 0 || readable(sys, s.response_in) {
+            dev_wake_self(sys);
+        }
     }
     StepReturn::Continue
 }

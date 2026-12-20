@@ -82,6 +82,10 @@ use edge_queue::{Fill, FrameQueue, ReplyRing};
 pub mod envelope;
 use envelope::{read_envelope, Inbox, ENVELOPE_HDR};
 
+#[path = "../../../target/fluxor/clustor-common/wake.rs"]
+pub mod wake;
+use wake::Wake;
+
 use memcached_codec::{
     append, append_decimal_u64, encode_get_answer, encode_reply, eq_ascii_ci, expiry_ms, find_crlf,
     is_noreply, next_token, parse_line, parse_storage, parse_u64_dec, storage_body, storage_op,
@@ -203,9 +207,10 @@ struct Slot {
     send_buf: [u8; SEND_BUF_SIZE],
     send_len: usize,
     ring: ReplyRing<RING_DEPTH, RING_ARENA>,
-    /// Steps the next reply owed has been awaited without any release; past
-    /// [`STALL_LIMIT`] (its response was lost) the connection is closed.
-    stall: u16,
+    /// Since when (`dev_millis`) the next reply owed has been awaited
+    /// without any release (0: it is not awaited); past [`STALL_MS`] (its
+    /// response was lost) the connection is closed.
+    stall_since_ms: u64,
 }
 
 impl Slot {
@@ -228,7 +233,7 @@ impl Slot {
         self.peer_done = false;
         self.send_len = 0;
         self.ring.reset();
-        self.stall = 0;
+        self.stall_since_ms = 0;
     }
 
     /// The replies owed can no longer be given in order: none is, and the
@@ -238,10 +243,14 @@ impl Slot {
         self.phase = SlotPhase::Closing;
     }
 
-    fn drain(&mut self) {
-        if self.ring.drain(&mut self.send_buf, &mut self.send_len) {
-            self.stall = 0;
+    /// Release the replies ready in order into `send_buf`: true when any
+    /// was.
+    fn drain(&mut self) -> bool {
+        let released = self.ring.drain(&mut self.send_buf, &mut self.send_len);
+        if released {
+            self.stall_since_ms = 0;
         }
+        released
     }
 
     /// A reply already known, behind those of every command before it.
@@ -330,8 +339,8 @@ struct AnchorState {
     cmd_get: u64,
     cmd_set: u64,
     total_connections: u64,
-    /// Paces the coarse emit cadence.
-    step_ctr: u64,
+    /// `dev_millis` of the last module-scope counter emit.
+    counters_ms: u64,
     keys: InflightTable<GetKey, MAX_INFLIGHT>,
     slots: [Slot; MAX_CONNS],
     /// An inbound envelope is read whole into it, and outbound ones are
@@ -370,7 +379,7 @@ impl AnchorState {
         self.cmd_get = 0;
         self.cmd_set = 0;
         self.total_connections = 0;
-        self.step_ctr = 0;
+        self.counters_ms = 0;
         self.keys = InflightTable::new();
         for s in self.slots.iter_mut() {
             s.reset();
@@ -907,18 +916,21 @@ fn run_stats(anchor: &mut AnchorState, slot_idx: usize) {
 
 // ── Responses ─────────────────────────────────────────────────────────
 
-unsafe fn poll_kv_in(anchor: &mut AnchorState) {
+/// Take the responses waiting on `routed_in`: true when the budget, not an
+/// empty channel, stopped it.
+unsafe fn poll_kv_in(anchor: &mut AnchorState) -> bool {
     let sys = anchor.syscalls;
     if anchor.routed_in < 0 || sys.is_null() {
-        return;
+        return false;
     }
     const PER_TICK_KV_BUDGET: u32 = 32;
     for _ in 0..PER_TICK_KV_BUDGET {
         let poll = ((*sys).channel_poll)(anchor.routed_in, POLL_IN);
         if poll <= 0 || (poll as u32) & POLL_IN == 0 || !handle_kv_response(anchor) {
-            return;
+            return false;
         }
     }
+    true
 }
 
 unsafe fn handle_kv_response(anchor: &mut AnchorState) -> bool {
@@ -934,7 +946,8 @@ unsafe fn handle_kv_response(anchor: &mut AnchorState) -> bool {
     // [corr:8][conn:1][result:1][revision:8][body_len:2][body…]
     const RESP_HEAD: usize = 8 + 1 + 1 + 8 + 2;
     if msg_type != MSG_KV_RESPONSE || payload_len < RESP_HEAD {
-        return false;
+        // Taken and passed over: the next one is read.
+        return true;
     }
     let p = &anchor.scratch[..payload_len];
     let corr = u64::from_le_bytes([p[0], p[1], p[2], p[3], p[4], p[5], p[6], p[7]]);
@@ -943,7 +956,7 @@ unsafe fn handle_kv_response(anchor: &mut AnchorState) -> bool {
     let revision = u64::from_le_bytes([p[10], p[11], p[12], p[13], p[14], p[15], p[16], p[17]]);
     let body_len = u16::from_le_bytes([p[18], p[19]]) as usize;
     if RESP_HEAD + body_len > payload_len {
-        return false;
+        return true;
     }
     // Out of `scratch`, which the handlers below build frames in.
     let mut body = [0u8; wire::KV_RESPONSE_BODY_MAX];
@@ -1122,11 +1135,12 @@ fn lg_finish(anchor: &mut AnchorState, i: usize, result: u8, n: usize) {
 }
 
 /// Each step: send what waited for room, abandon reads that never came
-/// back, and give freed sessions to parked answers.
-fn lg_step(anchor: &mut AnchorState) {
+/// back, and give freed sessions to parked answers. Reports each read's
+/// stall deadline to `w`.
+fn lg_step(anchor: &mut AnchorState, w: &mut Wake) {
     flush_outq(anchor);
     if anchor.lg.iter().any(|l| l.corr != 0) {
-        let now = unsafe { dev_millis(&*anchor.syscalls) };
+        let now = w.now();
         for i in 0..LG_SESSIONS {
             let l = &anchor.lg[i];
             if l.corr == 0 {
@@ -1137,6 +1151,11 @@ fn lg_step(anchor: &mut AnchorState) {
             } else if l.corr == LG_UNSENT {
                 let (op, n) = (l.unsent_op, l.unsent_len);
                 lg_send(anchor, i, op, n);
+            }
+        }
+        for l in anchor.lg.iter() {
+            if l.corr != 0 {
+                w.after(l.since_ms, LG_STALL_MS + 1);
             }
         }
     }
@@ -1163,15 +1182,18 @@ fn lg_step(anchor: &mut AnchorState) {
 
 // ── NET-side handling ─────────────────────────────────────────────────
 
-unsafe fn poll_net_in(anchor: &mut AnchorState) {
+/// Take the frames waiting on `net_in`: true when the budget, not an empty
+/// channel or an owed close, stopped it.
+unsafe fn poll_net_in(anchor: &mut AnchorState) -> bool {
     let sys = anchor.syscalls;
     if anchor.net_in < 0 || sys.is_null() {
-        return;
+        return false;
     }
     // Nothing more is read while a close is owed: the channel that has no
-    // room for it would have none for the next.
+    // room for it would have none for the next (its drain steps the
+    // module again).
     if !anchor.owed_close.settled(&*sys, anchor.net_out) {
-        return;
+        return false;
     }
     // Several frames a step: a client emits multiple TCP segments per
     // logical command (header line, value, trailing CRLF).
@@ -1179,7 +1201,7 @@ unsafe fn poll_net_in(anchor: &mut AnchorState) {
     for _ in 0..PER_TICK_NET_BUDGET {
         let poll = ((*sys).channel_poll)(anchor.net_in, POLL_IN);
         if poll <= 0 || (poll as u32) & POLL_IN == 0 {
-            return;
+            return false;
         }
         let Some((msg_type, payload_len)) = read_envelope(
             &mut anchor.net_inbox,
@@ -1187,16 +1209,17 @@ unsafe fn poll_net_in(anchor: &mut AnchorState) {
             anchor.net_in,
             &mut anchor.scratch[..SCRATCH_BUF_SIZE],
         ) else {
-            return;
+            return false;
         };
         // Out of `scratch`, which the handlers below build frames in.
         let mut tmp = [0u8; SCRATCH_BUF_SIZE];
         tmp[..payload_len].copy_from_slice(&anchor.scratch[..payload_len]);
         dispatch_net_frame(anchor, msg_type, &tmp[..payload_len]);
         if !anchor.owed_close.settled(&*sys, anchor.net_out) {
-            return;
+            return false;
         }
     }
+    true
 }
 
 /// One frame from the network. `net_in` is broadcast to every anchor, so a
@@ -1353,36 +1376,53 @@ fn resume_paused(anchor: &mut AnchorState) {
     anchor.resume_at = (anchor.resume_at + 1) % MAX_CONNS;
 }
 
-/// Steps a connection's next reply may be awaited before the connection is
-/// closed: the response was lost (a router drop, a force-settle). Set well
-/// above the slowest legitimate op; restarted on every release.
-const STALL_LIMIT: u16 = 8192;
+/// Milliseconds a connection's next reply may be awaited before the
+/// connection is closed: the response was lost (a router drop, a
+/// force-settle). Set well above the slowest legitimate op; restarted on
+/// every release.
+const STALL_MS: u64 = 8192;
 
 /// Send each connection's replies, and close the ones that are done. A
 /// Closing slot is closed once every reply it owes has gone out, and is
-/// kept until the close itself is written.
-unsafe fn flush_slots(anchor: &mut AnchorState) {
+/// kept until the close itself is written. Reports to `w` a stall's
+/// deadline, and the next pass when replies were left to send or a
+/// release made room a paused connection waits for.
+unsafe fn flush_slots(anchor: &mut AnchorState, w: &mut Wake) {
+    let now = w.now();
     for i in 0..MAX_CONNS {
         let conn_id = anchor.slots[i].conn_id;
         if conn_id == SLOT_FREE {
             continue;
         }
         // Release replies, then send, while each round sends something.
-        for _ in 0..4 {
-            anchor.slots[i].drain();
+        let mut rounds = 0;
+        let mut released = false;
+        loop {
+            if rounds == 4 {
+                w.again();
+                break;
+            }
+            rounds += 1;
+            released |= anchor.slots[i].drain();
             if anchor.slots[i].send_len == 0 || !net_send_data(anchor, i) {
                 break;
             }
             anchor.slots[i].send_len = 0;
         }
         let slot = &mut anchor.slots[i];
+        w.again_if(released && slot.paused);
         if slot.ring.head_waiting() {
-            slot.stall = slot.stall.saturating_add(1);
-            if slot.stall > STALL_LIMIT {
+            if slot.stall_since_ms == 0 {
+                slot.stall_since_ms = now.max(1);
+            } else if now.saturating_sub(slot.stall_since_ms) > STALL_MS {
                 slot.fail();
+                slot.stall_since_ms = 0;
+            }
+            if slot.stall_since_ms != 0 {
+                w.after(slot.stall_since_ms, STALL_MS + 1);
             }
         } else {
-            slot.stall = 0;
+            slot.stall_since_ms = 0;
         }
         if (slot.phase == SlotPhase::Closing || (slot.peer_done && !slot.paused))
             && slot.send_len == 0
@@ -1445,24 +1485,32 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
     }
     let anchor = unsafe { &mut *state.cast::<AnchorState>() };
     unsafe {
+        if anchor.syscalls.is_null() {
+            return StepReturn::Continue;
+        }
+        let sys = &*anchor.syscalls;
+        let mut w = Wake::new(dev_millis(sys));
         if anchor.phase == AnchorPhase::Init && net_send_bind(anchor) {
             anchor.phase = AnchorPhase::WaitBound;
         }
-        poll_net_in(anchor);
-        poll_kv_in(anchor);
-        lg_step(anchor);
+        w.again_if(poll_net_in(anchor));
+        w.again_if(poll_kv_in(anchor));
+        lg_step(anchor, &mut w);
         resume_paused(anchor);
-        flush_slots(anchor);
+        flush_slots(anchor, &mut w);
 
-        // Emit module-scope counters on the telemetry ring at a coarse
-        // cadence.
-        anchor.step_ctr = anchor.step_ctr.wrapping_add(1);
-        if anchor.step_ctr.is_multiple_of(5000) && !anchor.syscalls.is_null() {
+        // Emit module-scope counters on the telemetry ring while it is
+        // collected.
+        if telemetry::counters_due(sys, w.now(), &mut anchor.counters_ms) {
             telemetry::emit_counters(
-                &*anchor.syscalls,
+                sys,
                 &[anchor.cmd_get, anchor.cmd_set, anchor.total_connections],
             );
         }
+        if let Some(at) = telemetry::counters_next_ms(sys, anchor.counters_ms) {
+            w.at(at);
+        }
+        w.arm(sys);
     }
     StepReturn::Continue
 }

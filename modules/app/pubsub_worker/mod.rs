@@ -56,7 +56,11 @@ pub mod edge_queue;
 
 #[path = "../../common/envelope.rs"]
 pub mod envelope;
+
+#[path = "../../../target/fluxor/clustor-common/wake.rs"]
+pub mod wake;
 use envelope::{read_envelope, Inbox, ENVELOPE_HDR};
+use wake::Wake;
 
 use edge_queue::FrameQueue;
 use pubsub_core::{SubTable, SUB_REFUSED};
@@ -76,6 +80,9 @@ const MAX_SESSIONS: usize = 128;
 /// while any waits, so this holds what one input answers at most: an
 /// acknowledgement for each name a SUBSCRIBE carries, or an export.
 const OUTQ_BYTES: usize = 8192;
+/// Envelopes taken off `ctrl_in` in one step; more waiting step the
+/// module again in the next pass.
+const FRAMES_PER_STEP: u32 = 64;
 
 /// A PUBLISH part way through its fan-out: `ctrl_out` had no room for the
 /// delivery to session `next`. Its payload stays in `publish` and the
@@ -108,7 +115,8 @@ struct PubsubState {
     m_subs: u64,
     m_published: u64,
     m_delivered: u64,
-    step_ctr: u64,
+    /// `dev_millis` of the last module-scope counter emit.
+    counters_ms: u64,
 
     subs: [SubTable; MAX_SESSIONS],
     sw: SessionWorker<MAX_SESSIONS>,
@@ -140,7 +148,7 @@ impl PubsubState {
         self.m_subs = 0;
         self.m_published = 0;
         self.m_delivered = 0;
-        self.step_ctr = 0;
+        self.counters_ms = 0;
         let mut i = 0;
         while i < MAX_SESSIONS {
             self.subs[i] = SubTable::new();
@@ -500,16 +508,28 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
             return StepReturn::Continue;
         }
         let sys = &*sys_ptr;
-        // What the anchor has not taken yet goes before anything new is read.
-        let clear = flush_outq(st);
-        if clear {
-            step_fanout(st);
-        }
-        let idle = clear && !st.fanout.active;
-        if let Some((mt, len)) = idle
-            .then(|| read_envelope(&mut st.ctrl_inbox, sys, st.ctrl_in, &mut st.scratch))
-            .flatten()
-        {
+        // What the anchor has not taken yet goes before anything new is
+        // read. A refused write stops the loop: the drain steps it again.
+        let mut w = Wake::new(dev_millis(sys));
+        let mut budget = FRAMES_PER_STEP;
+        loop {
+            let clear = flush_outq(st);
+            if clear {
+                step_fanout(st);
+            }
+            if !clear || st.fanout.active {
+                break;
+            }
+            if budget == 0 {
+                w.again();
+                break;
+            }
+            let Some((mt, len)) =
+                read_envelope(&mut st.ctrl_inbox, sys, st.ctrl_in, &mut st.scratch)
+            else {
+                break;
+            };
+            budget -= 1;
             let mut tmp = [0u8; SCRATCH_BUF_SIZE];
             tmp[..len].copy_from_slice(&st.scratch[..len]);
             if (0x70..=0x9F).contains(&mt) {
@@ -521,10 +541,13 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
             }
         }
 
-        st.step_ctr = st.step_ctr.wrapping_add(1);
-        if st.step_ctr.is_multiple_of(5000) && !st.syscalls.is_null() {
-            telemetry::emit_counters(&*st.syscalls, &[st.m_subs, st.m_published, st.m_delivered]);
+        if telemetry::counters_due(sys, w.now(), &mut st.counters_ms) {
+            telemetry::emit_counters(sys, &[st.m_subs, st.m_published, st.m_delivered]);
         }
+        if let Some(at) = telemetry::counters_next_ms(sys, st.counters_ms) {
+            w.at(at);
+        }
+        w.arm(sys);
     }
     StepReturn::Continue
 }

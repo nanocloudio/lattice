@@ -89,6 +89,10 @@ pub mod memcached_codec;
 pub mod envelope;
 use envelope::{read_envelope, Inbox, ENVELOPE_HDR};
 
+#[path = "../../../target/fluxor/clustor-common/wake.rs"]
+pub mod wake;
+use wake::Wake;
+
 use collections::InflightTable;
 use memcached_codec::{
     encode_get_answer, encode_reply, eq_ascii_ci, expiry_ms, parse_line, parse_storage,
@@ -252,7 +256,7 @@ struct AnchorState {
     corr_seq: u64,
 
     // Telemetry. Monotonic counters emitted on the telemetry ring at
-    // a coarse step cadence; ids follow the manifest `[observability]
+    // `telemetry::COUNTERS_PERIOD_MS`; ids follow the manifest `[observability]
     // metrics` order (0=requests, 1=forwarded, 2=errors,
     // 3=reply_datagrams, 4=reply_dropped).
     m_requests: u64,
@@ -260,7 +264,8 @@ struct AnchorState {
     m_errors: u64,
     m_datagrams: u64,
     m_dropped: u64,
-    step_ctr: u64,
+    /// `dev_millis` of the last module-scope counter emit.
+    counters_ms: u64,
 
     inflight: InflightTable<InflightVal, MAX_INFLIGHT>,
 
@@ -297,7 +302,7 @@ impl AnchorState {
         self.m_errors = 0;
         self.m_datagrams = 0;
         self.m_dropped = 0;
-        self.step_ctr = 0;
+        self.counters_ms = 0;
         self.inflight = InflightTable::new();
         for t in self.tx.iter_mut() {
             t.live = false;
@@ -1166,7 +1171,8 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
         flush_tx(anchor);
         lg_step(anchor);
 
-        // Bounded per-tick drain — same shape as memcached_stream_anchor.
+        // Bounded drain — same shape as memcached_stream_anchor; what the
+        // budget leaves goes on in the next pass.
         const BUDGET: u32 = 32;
         let mut budget = BUDGET;
         while budget > 0 {
@@ -1178,13 +1184,18 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
             budget -= 1;
         }
 
-        // Emit module-scope counters on the telemetry ring at a
-        // coarse cadence (no-op until the port is wired). ids follow the
-        // manifest `[observability] metrics` order.
-        anchor.step_ctr = anchor.step_ctr.wrapping_add(1);
-        if anchor.step_ctr.is_multiple_of(5000) && !anchor.syscalls.is_null() {
+        if anchor.syscalls.is_null() {
+            return StepReturn::Continue;
+        }
+        let sys = &*anchor.syscalls;
+        let mut w = Wake::new(dev_millis(sys));
+        w.again_if(budget == 0);
+        // Emit module-scope counters on the telemetry ring while it is
+        // collected. ids follow the manifest `[observability] metrics`
+        // order.
+        if telemetry::counters_due(sys, w.now(), &mut anchor.counters_ms) {
             telemetry::emit_counters(
-                &*anchor.syscalls,
+                sys,
                 &[
                     anchor.m_requests,
                     anchor.m_forwarded,
@@ -1194,6 +1205,23 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
                 ],
             );
         }
+        arm_wake(anchor, sys, &mut w);
     }
     StepReturn::Continue
+}
+
+/// Arm the next step: each large read's stall deadline, and the counter
+/// line while telemetry is collected. Inputs, and the drain of an output
+/// that refused a bind, a reply datagram or a large read's exchange, wake
+/// the rest.
+unsafe fn arm_wake(anchor: &AnchorState, sys: &SyscallTable, w: &mut Wake) {
+    for l in anchor.lg.iter() {
+        if l.corr != 0 {
+            w.after(l.since_ms, LG_STALL_MS + 1);
+        }
+    }
+    if let Some(at) = telemetry::counters_next_ms(sys, anchor.counters_ms) {
+        w.at(at);
+    }
+    w.arm(sys);
 }

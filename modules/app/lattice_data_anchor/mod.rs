@@ -97,6 +97,10 @@ pub mod wire;
 #[path = "../../common/telemetry.rs"]
 pub mod telemetry;
 
+#[path = "../../../target/fluxor/clustor-common/wake.rs"]
+pub mod wake;
+use wake::Wake;
+
 #[path = "../../common/data_surface.rs"]
 pub mod data_surface;
 
@@ -242,7 +246,8 @@ struct AnchorState {
     m_unsupported_refusals: u64,
     m_net_errors: u64,
     m_inflight_full: u64,
-    step_ctr: u64,
+    /// `dev_millis` of the last module-scope counters emit.
+    counters_ms: u64,
 
     /// An envelope read whole: header room, then the payload.
     scratch: [u8; ENVELOPE_HDR + SCRATCH_BUF_SIZE],
@@ -279,7 +284,7 @@ impl AnchorState {
         self.m_unsupported_refusals = 0;
         self.m_net_errors = 0;
         self.m_inflight_full = 0;
-        self.step_ctr = 0;
+        self.counters_ms = 0;
     }
 
     fn next_corr(&mut self) -> u64 {
@@ -1324,11 +1329,22 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
 
     let more = unsafe {
         let m_net = poll_net_in(anchor);
-        let m_kv = poll_kv_in(anchor);
+        let mut m_kv = poll_kv_in(anchor);
         flush_slots(anchor);
+        // A reply held for a peer with no room: the flush above may have
+        // made it, and nothing else steps the anchor for it.
+        if anchor.kv_blocked_ms != 0 {
+            m_kv |= poll_kv_in(anchor);
+        }
 
-        anchor.step_ctr = anchor.step_ctr.wrapping_add(1);
-        if anchor.step_ctr.is_multiple_of(5000) && !anchor.syscalls.is_null() {
+        let now = if anchor.syscalls.is_null() {
+            0
+        } else {
+            dev_millis(&*anchor.syscalls)
+        };
+        if !anchor.syscalls.is_null()
+            && telemetry::counters_due(&*anchor.syscalls, now, &mut anchor.counters_ms)
+        {
             telemetry::emit_counters(
                 &*anchor.syscalls,
                 &[
@@ -1341,11 +1357,30 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
                 ],
             );
         }
-        m_net || m_kv
+        let more = m_net || m_kv;
+        if !more && !anchor.syscalls.is_null() {
+            arm_wake(anchor, &*anchor.syscalls, now);
+        }
+        more
     };
     if more {
         StepReturn::Burst
     } else {
         StepReturn::Continue
     }
+}
+
+/// Arm the next step. Writes to `net_in` / `kv_in` and outputs that drain
+/// after a refused write step the anchor; this adds the end of a held
+/// reply's wait for its peer (`PEER_STUCK_MS`, then the peer is given up)
+/// and the counters' period while telemetry is collected.
+unsafe fn arm_wake(anchor: &AnchorState, sys: &SyscallTable, now: u64) {
+    let mut w = Wake::new(now);
+    if anchor.kv_blocked_ms != 0 {
+        w.after(anchor.kv_blocked_ms, PEER_STUCK_MS);
+    }
+    if let Some(at) = telemetry::counters_next_ms(sys, anchor.counters_ms) {
+        w.at(at);
+    }
+    w.arm(sys);
 }

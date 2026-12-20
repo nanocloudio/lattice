@@ -556,6 +556,40 @@ impl Subscriptions {
         }
     }
 
+    /// When [`Self::step`] next has work on the clock (`dev_millis`): a
+    /// subscription's open deadline, the KV read's retry deadline, or, with
+    /// `reads` (the transport took the last read sent), the next read a
+    /// subscription waits for. `None` while nothing waits on the clock:
+    /// records owed wait on the output, answers on the input.
+    pub fn next_due_ms(&self, reads: bool) -> Option<u64> {
+        let mut at = u64::MAX;
+        for s in &self.subs {
+            if s.live() && !s.head_owed && !s.head_sent {
+                at = at.min(s.opened_ms.saturating_add(OPEN_TIMEOUT_MS + 1));
+            }
+        }
+        if self.kv_busy {
+            let gone = !self.subs[self.kv_sub].live()
+                || self.subs[self.kv_sub].generation != self.kv_generation;
+            if gone {
+                return Some(0);
+            }
+            at = at.min(self.kv_sent_ms.saturating_add(KV_RETRY_MS + 1));
+        } else if reads {
+            for s in &self.subs {
+                let wants = match s.phase {
+                    PH_HEAD | PH_OPEN => true,
+                    PH_LIVE => !s.staged(),
+                    _ => false,
+                };
+                if wants {
+                    at = at.min(s.next_read_ms);
+                }
+            }
+        }
+        (at != u64::MAX).then_some(at)
+    }
+
     /// Build subscription `i`'s next read into `frame`: its length.
     fn build_read(&mut self, i: usize) -> Option<usize> {
         self.kv_seq = (self.kv_seq.wrapping_add(1)) & 0x0FFF_FFFF_FFFF_FFFF;

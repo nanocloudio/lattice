@@ -86,6 +86,10 @@ use kv_txn::TxnBody;
 #[path = "../../common/telemetry.rs"]
 pub mod telemetry;
 
+#[path = "../../../target/fluxor/clustor-common/wake.rs"]
+pub mod wake;
+use wake::Wake;
+
 #[path = "../../common/envelope.rs"]
 pub mod envelope;
 use envelope::{read_envelope, Inbox, ENVELOPE_HDR};
@@ -243,21 +247,6 @@ const DATABASE_ID: u32 = 0;
 /// Kept under a well-behaved client's read timeout so the client receives
 /// the abort as an ordinary `57014` error rather than a socket timeout.
 const WEDGE_TIMEOUT_MS: u64 = 10_000;
-
-/// The watchdog timer is armed for a shade longer than the deadline so
-/// that when its wake lands, `now - inflight_since_ms` is unambiguously
-/// past `WEDGE_TIMEOUT_MS` and the check in `module_step` fires on that
-/// very wake rather than waiting for a later, traffic-driven step.
-const WEDGE_TIMER_MS: u32 = 10_500;
-
-/// Timer provider (`provider::contract::TIMER`) and its opcodes, mirrored
-/// from the kernel ABI: `CREATE` mints a one-shot fd, `SET` arms it for
-/// `arg[0..4]` ms. A fired timer fd makes this module runnable, which is
-/// how the watchdog is reached without incoming SQL.
-const TIMER_CONTRACT: u32 = abi::registry::timer::ID as u32;
-const TIMER_CREATE: u32 = abi::registry::timer::CREATE;
-const TIMER_SET: u32 = abi::registry::timer::SET;
-const TIMER_CANCEL: u32 = abi::registry::timer::CANCEL;
 
 const P_IDLE: u8 = 0;
 
@@ -718,17 +707,10 @@ struct ExecState {
     lat_hist: [[u64; 16]; 5],
     /// Throttle (`dev_millis` of the last kernel-ring emit round).
     last_ring_tlm_ms: u64,
-    step_ctr: u64,
     /// `dev_millis` when the in-flight statement issued its outstanding KV
     /// request. The watchdog measures `now - inflight_since_ms` against
     /// `WEDGE_TIMEOUT_MS`; meaningful only while `busy()`.
     inflight_since_ms: u64,
-    /// One-shot timer fd (or `-1` if the platform refused one). Armed for
-    /// `WEDGE_TIMEOUT_MS` at every KV hop so the scheduler wakes this
-    /// module to check the deadline even when no SQL traffic is arriving —
-    /// without it, a wedged, input-starved executor is never stepped and
-    /// the watchdog can never fire.
-    timer_handle: i32,
 
     /// A finished statement's response envelope, `env[..out_held]`, that
     /// its connector channel has not yet taken (0: none), and the channel.
@@ -861,9 +843,7 @@ impl ExecState {
         self.last_revision = 0;
         self.m_queue_rejects = 0;
         self.m_stmt_timeouts = 0;
-        self.step_ctr = 0;
         self.inflight_since_ms = 0;
-        self.timer_handle = -1;
         self.out_held = 0;
         self.out_held_dest = -1;
         self.rej_held = 0;
@@ -1112,9 +1092,6 @@ fn ship(exec: &mut ExecState, payload_len: Option<usize>, from_mysql: bool) {
         {
             exec.out_held = wire::ENVELOPE_HDR + len;
             exec.out_held_dest = dest;
-            // Level-triggered once expired: the module stays runnable
-            // until the response is written and the timer cancelled.
-            arm_timer(exec, 1);
         }
     }
 }
@@ -1134,9 +1111,6 @@ fn flush_held(exec: &mut ExecState) -> bool {
         return false;
     }
     exec.out_held = 0;
-    if !exec.busy() && exec.rej_held == 0 {
-        disarm_watchdog(exec);
-    }
     true
 }
 
@@ -1158,13 +1132,6 @@ fn finish_job(exec: &mut ExecState) {
     exec.stmt_kind = 0xFF;
     exec.stmt_start_us = 0;
     exec.phase = P_IDLE;
-    // The statement is done; stop the wake timer so its (level-triggered)
-    // expiry does not keep re-stepping an idle executor. A dequeued
-    // statement that issues a KV op re-arms it in `kv_send`. A held
-    // response keeps it: the timer is what steps the executor to write it.
-    if exec.out_held == 0 && exec.rej_held == 0 {
-        disarm_watchdog(exec);
-    }
     exec.rows_len = 0;
     exec.row_count = 0;
     exec.proj_len = 0;
@@ -1263,12 +1230,11 @@ fn kv_send(exec: &mut ExecState, op: u8, body_len: usize, next_phase: u8) {
     };
     if sent {
         exec.phase = next_phase;
-        // Arm the watchdog: this is the instant we begin waiting for a
-        // reply that may never come. Refreshed at every KV hop so a
+        // The watchdog starts: this is the instant we begin waiting for a
+        // reply that may never come. Restarted at every KV hop so a
         // legitimately multi-hop statement is judged per-hop, not by its
-        // whole-statement wall time.
+        // whole-statement wall time (`arm_wake` arms its window).
         exec.inflight_since_ms = now;
-        arm_watchdog(exec);
     } else {
         reply_simple(exec, ERR_STORE, TAG_EMPTY, 0);
     }
@@ -1284,60 +1250,6 @@ fn on_kv_pending(exec: &mut ExecState, now: u64) {
         return;
     }
     exec.inflight_since_ms = now;
-    arm_watchdog(exec);
-}
-
-/// Arm the one-shot wake timer for `WEDGE_TIMER_MS`. Its firing makes the
-/// module runnable, so `module_step` runs the watchdog check even if no
-/// SQL is arriving to step it. A no-op when the platform gave no timer.
-fn arm_watchdog(exec: &mut ExecState) {
-    arm_timer(exec, WEDGE_TIMER_MS);
-}
-
-/// Arm the wake timer for `ms`.
-fn arm_timer(exec: &mut ExecState, ms: u32) {
-    if exec.timer_handle < 0 {
-        return;
-    }
-    unsafe {
-        let sys = exec.syscalls;
-        if sys.is_null() {
-            return;
-        }
-        let mut ms = ms.to_le_bytes();
-        ((*sys).provider_call)(
-            exec.timer_handle,
-            TIMER_SET,
-            ms.as_mut_ptr(),
-            4,
-            core::ptr::null_mut(),
-            0,
-        );
-    }
-}
-
-/// Disarm the wake timer once a statement leaves flight. The timer is
-/// level-triggered — an expired-but-active timer keeps the module
-/// runnable — so cancelling on completion is what stops a fired watchdog
-/// from hot-spinning the executor while it is idle.
-fn disarm_watchdog(exec: &mut ExecState) {
-    if exec.timer_handle < 0 {
-        return;
-    }
-    unsafe {
-        let sys = exec.syscalls;
-        if sys.is_null() {
-            return;
-        }
-        ((*sys).provider_call)(
-            exec.timer_handle,
-            TIMER_CANCEL,
-            core::ptr::null_mut(),
-            0,
-            core::ptr::null_mut(),
-            0,
-        );
-    }
 }
 
 /// Fixed head of a `MSG_KV_REQUEST` payload, up to its body.
@@ -1647,7 +1559,6 @@ fn reject_now(exec: &mut ExecState, from_mysql: bool, payload: &[u8], code: u8) 
         {
             exec.rej_held = total;
             exec.rej_held_dest = dest;
-            arm_timer(exec, 1);
         }
     }
 }
@@ -1667,12 +1578,6 @@ fn flush_rej(exec: &mut ExecState) -> bool {
         return false;
     }
     exec.rej_held = 0;
-    if exec.busy() {
-        // The statement in flight is judged by its own deadline again.
-        arm_watchdog(exec);
-    } else if exec.out_held == 0 {
-        disarm_watchdog(exec);
-    }
     true
 }
 
@@ -2761,7 +2666,6 @@ fn forward_cross_range_txn(exec: &mut ExecState) {
     // Wait for the coordinator, judged by a deadline of its own.
     exec.phase = P_TXN_COORD;
     exec.inflight_since_ms = now;
-    arm_watchdog(exec);
 }
 
 /// Handle `MSG_TXN_SUBMIT_RESULT` from the coordinator: the outcome of a
@@ -5387,15 +5291,6 @@ pub extern "C" fn module_new(
     if exec.kv_out < 0 || exec.kv_in < 0 {
         return -1;
     }
-    // Mint the watchdog's wake timer. A platform that refuses one leaves
-    // `timer_handle = -1`; the watchdog then degrades to firing only on
-    // scheduler-/traffic-driven steps rather than being unreachable-safe,
-    // so a missing timer is a soft loss, not a startup failure.
-    unsafe {
-        let sys = &*sys_ptr;
-        exec.timer_handle =
-            (sys.provider_open)(TIMER_CONTRACT, TIMER_CREATE, core::ptr::null_mut(), 0);
-    }
     0
 }
 
@@ -5418,10 +5313,9 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
         // manifest position; the latency histogram emits one hist16 record
         // per operation kind that has samples, kind = the declared-dimension
         // index.
-        if dev_telemetry_enabled(sys) {
+        {
             let now_ms = dev_millis(sys);
-            if now_ms.wrapping_sub(exec.last_ring_tlm_ms) >= 5000 {
-                exec.last_ring_tlm_ms = now_ms;
+            if telemetry::counters_due(sys, now_ms, &mut exec.last_ring_tlm_ms) {
                 let me = dev_self_index(sys);
                 if me >= 0 {
                     let midx = me as u16;
@@ -5474,9 +5368,13 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
         // KV replies first: they advance the statement in flight, and
         // draining them before accepting new work keeps the queue from
         // filling behind a job that was ready to finish.
+        // An envelope taken from an input may have another behind it: the
+        // next pass reads it (unread bytes step nothing by themselves).
+        let mut again = false;
         if let Some((mt, len)) =
             read_envelope(&mut exec.kv_inbox, sys, exec.kv_in, &mut exec.scratch)
         {
+            again = true;
             if mt == MSG_KV_RESPONSE {
                 let mut tmp = [0u8; KV_IN_BUF];
                 tmp[..len].copy_from_slice(&exec.scratch[..len]);
@@ -5494,6 +5392,7 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
                 exec.txn_result_in,
                 &mut exec.scratch[..ENVELOPE_HDR + SCRATCH_BUF],
             ) {
+                again = true;
                 if mt == MSG_TXN_SUBMIT_RESULT {
                     let mut tmp = [0u8; SCRATCH_BUF];
                     tmp[..len].copy_from_slice(&exec.scratch[..len]);
@@ -5514,6 +5413,7 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
             None
         };
         if let Some((mt, len)) = pg_req {
+            again = true;
             if mt == MSG_SQL_REQUEST {
                 let mut tmp = [0u8; SCRATCH_BUF];
                 tmp[..len].copy_from_slice(&exec.scratch[..len]);
@@ -5531,6 +5431,7 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
             None
         };
         if let Some((mt, len)) = mysql_req {
+            again = true;
             if mt == MSG_SQL_REQUEST {
                 let mut tmp = [0u8; SCRATCH_BUF];
                 tmp[..len].copy_from_slice(&exec.scratch[..len]);
@@ -5559,19 +5460,24 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
             }
         }
 
-        exec.step_ctr = exec.step_ctr.wrapping_add(1);
-        if exec.step_ctr.is_multiple_of(5000) {
-            telemetry::emit_counters(
-                sys,
-                &[
-                    exec.m_statements,
-                    exec.m_rows_returned,
-                    exec.m_rows_written,
-                    exec.m_errors,
-                    exec.m_queue_rejects,
-                ],
-            );
-        }
+        arm_wake(exec, sys, again);
     }
     StepReturn::Continue
+}
+
+/// Arm the next step. Writes to the inputs and outputs that drain after a
+/// refused write (a held response or refusal) step the executor; this adds
+/// the next pass when `again` (an input may hold another envelope), the
+/// watchdog of the statement in flight, and the kernel-ring telemetry's
+/// period while telemetry is collected.
+unsafe fn arm_wake(exec: &ExecState, sys: &SyscallTable, again: bool) {
+    let mut w = Wake::new(dev_millis(sys));
+    w.again_if(again);
+    if exec.busy() && exec.inflight_since_ms != 0 {
+        w.after(exec.inflight_since_ms, WEDGE_TIMEOUT_MS + 1);
+    }
+    if let Some(at) = telemetry::counters_next_ms(sys, exec.last_ring_tlm_ms) {
+        w.at(at);
+    }
+    w.arm(sys);
 }

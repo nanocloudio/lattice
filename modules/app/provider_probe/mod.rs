@@ -23,6 +23,10 @@ use fluxor_rt::*;
 pub mod held_read;
 use held_read::{HeldRead, Read};
 
+#[path = "../../../target/fluxor/clustor-common/wake.rs"]
+pub mod wake;
+use wake::Wake;
+
 use abi::contracts::storage::object::{write_answer, WriteAnswer};
 use abi::contracts::storage::{namespace, object};
 
@@ -44,8 +48,8 @@ const VAL_CAP: usize = 32;
 /// LIST and CHANGES answers, and one large value read back.
 const PAGE: usize = 256 * 1024;
 const BIG_MAX: usize = 4 << 20;
-/// Steps between checks of the store.
-const VERIFY_EVERY: u64 = 500;
+/// Milliseconds between checks of the store.
+const VERIFY_MS: u64 = 500;
 
 /// The page for a large value of `big` bytes: a LIST or CHANGES answer, and
 /// any node's large value read back whole.
@@ -95,7 +99,8 @@ struct ProbeState {
     /// Heap: the large value written, and a page / read-back buffer.
     big_buf: *mut u8,
     page: *mut u8,
-    step: u64,
+    /// `dev_millis` at which the next check of the store is due.
+    verify_at_ms: u64,
     /// The last check's `(keys, changes, large values whole)`, logged
     /// only when it changes.
     last: u64,
@@ -111,9 +116,9 @@ struct ProbeState {
     /// (`UNCOUNTED` while the keys move).
     keys_seen: i32,
     changes_seen: i32,
-    /// A check a read made wait, resumed next step rather than at the next
-    /// `VERIFY_EVERY`: what it has read so far, and the large value read it
-    /// holds (for node `read_node`).
+    /// A check a read made wait, resumed when the store answers rather than
+    /// at the next `VERIFY_MS`: what it has read so far, and the large value
+    /// read it holds (for node `read_node`).
     resume: bool,
     pass_keys: i32,
     keys_done: bool,
@@ -396,7 +401,10 @@ unsafe fn decided(s: &mut ProbeState, sys: &SyscallTable, rc: i32) {
     }
 }
 
-unsafe fn step_write(s: &mut ProbeState, sys: &SyscallTable) {
+/// True when it moved on (a write decided, or the phase ended): the next
+/// goes in the next pass. A write answered `IN_PROGRESS` waits for the
+/// store's wake.
+unsafe fn step_write(s: &mut ProbeState, sys: &SyscallTable) -> bool {
     if s.at >= s.writes {
         let mut m = [0u8; 64];
         let mut n = put_bytes(&mut m, 0, b"[probe] n");
@@ -407,7 +415,7 @@ unsafe fn step_write(s: &mut ProbeState, sys: &SyscallTable) {
         n = put_dec(&mut m, n, u64::from(s.failed));
         log(sys, &m, n);
         s.phase = if s.big > 0 { PHASE_BIG } else { PHASE_VERIFY };
-        return;
+        return true;
     }
     if !s.built {
         build(s);
@@ -415,28 +423,32 @@ unsafe fn step_write(s: &mut ProbeState, sys: &SyscallTable) {
     let key = core::slice::from_raw_parts(s.key.as_ptr(), s.key_len as usize);
     let val = core::slice::from_raw_parts(s.val.as_ptr(), s.val_len as usize);
     match put(sys, key, val, &mut s.fence) {
-        WriteAnswer::Pending => {}
+        WriteAnswer::Pending => false,
         WriteAnswer::Decided(rc) => {
             decided(s, sys, rc);
             s.at += 1;
             s.built = false;
+            true
         }
     }
 }
 
-unsafe fn step_big(s: &mut ProbeState, sys: &SyscallTable) {
+/// True when the phase ended; the large write answered `IN_PROGRESS` waits
+/// for the store's wake.
+unsafe fn step_big(s: &mut ProbeState, sys: &SyscallTable) -> bool {
     if s.big_buf.is_null() {
         s.phase = PHASE_VERIFY;
-        return;
+        return true;
     }
     let mut key = [0u8; KEY_CAP];
     let kn = big_key(&mut key, s.node);
     let val = core::slice::from_raw_parts(s.big_buf, s.big as usize);
     match put(sys, &key[..kn], val, &mut s.fence) {
-        WriteAnswer::Pending => {}
+        WriteAnswer::Pending => false,
         WriteAnswer::Decided(rc) => {
             decided(s, sys, rc);
             s.phase = PHASE_VERIFY;
+            true
         }
     }
 }
@@ -482,12 +494,13 @@ unsafe fn big_values_whole(s: &mut ProbeState, sys: &SyscallTable, page: &mut [u
     Some((s.whole & ((1u16 << nodes) - 1) as u8).count_ones())
 }
 
-unsafe fn step_verify(s: &mut ProbeState, sys: &SyscallTable) {
-    if (!s.resume && !s.step.is_multiple_of(VERIFY_EVERY)) || s.page.is_null() {
+unsafe fn step_verify(s: &mut ProbeState, sys: &SyscallTable, now: u64) {
+    if (!s.resume && now < s.verify_at_ms) || s.page.is_null() {
         return;
     }
     // A read that answers RETRY decides nothing: the check is held where
-    // it stopped (what it has read kept) and resumed next step.
+    // it stopped (what it has read kept) and resumed when the store wakes
+    // the probe.
     s.resume = true;
     let page = core::slice::from_raw_parts_mut(s.page, page_bytes(s.big as usize));
     if !s.keys_done {
@@ -522,8 +535,9 @@ unsafe fn step_verify(s: &mut ProbeState, sys: &SyscallTable) {
     } else {
         0
     };
-    // The check is whole: the next starts afresh.
+    // The check is whole: the next starts afresh, `VERIFY_MS` on.
     s.resume = false;
+    s.verify_at_ms = now.saturating_add(VERIFY_MS);
     s.keys_done = false;
     s.changes_done = false;
     s.keys_seen = keys;
@@ -634,15 +648,26 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
         return StepReturn::Continue;
     }
     let sys = unsafe { &*s.syscalls };
-    s.step = s.step.wrapping_add(1);
     unsafe {
-        if s.phase == PHASE_WRITE {
-            step_write(s, sys);
+        let now = dev_millis(sys);
+        let moved = if s.phase == PHASE_WRITE {
+            step_write(s, sys)
         } else if s.phase == PHASE_BIG {
-            step_big(s, sys);
+            step_big(s, sys)
         } else {
-            step_verify(s, sys);
+            step_verify(s, sys, now);
+            false
+        };
+        // The next step: the next write once one is decided (an
+        // `IN_PROGRESS` answer waits for the store's wake), the next check
+        // of the store once one is whole (a check a read made wait resumes
+        // at the store's wake).
+        let mut w = Wake::new(now);
+        w.again_if(moved);
+        if s.phase == PHASE_VERIFY && !s.resume {
+            w.at(s.verify_at_ms);
         }
+        w.arm(sys);
     }
     StepReturn::Continue
 }

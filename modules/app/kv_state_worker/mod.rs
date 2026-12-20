@@ -112,6 +112,8 @@ pub mod chan_seam;
 pub mod committed_core;
 #[path = "../../../target/fluxor/clustor-common/replica_facade.rs"]
 pub mod replica_facade;
+#[path = "../../../target/fluxor/clustor-common/wake.rs"]
+pub mod wake;
 #[allow(
     unfulfilled_lint_expectations,
     reason = "the committed stream's codec is clustor's file: its `type_complexity` expectation is for clustor's own clippy.toml"
@@ -121,6 +123,7 @@ pub mod wire;
 #[path = "../../../target/fluxor/clustor-common/wire_channels.rs"]
 pub mod wire_channels;
 use committed_core::{Capture, CommittedCore, Install, Next};
+use wake::Wake;
 
 #[path = "../../common/kv_store.rs"]
 pub mod kv_store;
@@ -283,8 +286,8 @@ const DISK_PHASE_QUARANTINED: u8 = 2;
 /// there the fault means the on-disk state did not validate.
 const DISK_HARD_FAULT_BUDGET: u32 = 64;
 
-/// Consecutive steps an exclusion fence may hold off the write path
-/// **without any storage progress** before the worker force-releases it.
+/// Milliseconds an exclusion fence may hold off the write path **without
+/// any storage progress** before the worker force-releases it.
 ///
 /// "Without progress" is load-bearing, not decoration. A legitimate
 /// compaction holds `compact.active` continuously across every one of
@@ -294,11 +297,11 @@ const DISK_HARD_FAULT_BUDGET: u32 = 64;
 /// those healthy compactions, the worker would restart them from
 /// scratch, and the run set would never drain — a livelock strictly
 /// worse than the wedge the deadline exists to end. So every successful
-/// storage action (recover, compact step, flush) resets the counter, and
+/// storage action (recover, compact step, flush) restarts the clock, and
 /// only a fence that is held while NOTHING advances can trip it.
 ///
 /// **The invariant: no snapshot, install or compaction activity may
-/// block the write path for more than a bounded number of steps.**
+/// block the write path for more than a bounded time.**
 ///
 /// The disk provider excludes concurrent apply from a capture/install/
 /// compaction by refusing `apply`/`flush` with `Backpressure`. That is
@@ -314,10 +317,12 @@ const DISK_HARD_FAULT_BUDGET: u32 = 64;
 /// compaction are all retryable; serving writes is not optional. When
 /// those conflict the fence yields — see `DiskStore::abort_fences`.
 ///
-/// 2000 steps is ~2 s at `tick_us: 1000`: far longer than any healthy
-/// capture (which completes within a single step) or bounded
-/// compaction step sequence, and far shorter than a human notices.
-const DISK_FENCE_STALL_BUDGET: u32 = 2000;
+/// 2 s: far longer than any healthy capture (which completes within a
+/// single step) or bounded compaction step, and far shorter than a human
+/// notices.
+const DISK_FENCE_STALL_MS: u64 = 2000;
+/// `disk_fence_since_ms` while no fence is held without progress.
+const NO_FENCE: u64 = u64::MAX;
 
 /// Disk-store observability cadence, in MILLISECONDS of wall clock.
 ///
@@ -545,11 +550,11 @@ fluxor_rt::define_params! {
     21, fault_busy_reaches_store, u8, 0
         => |s, d, len| { s.fault_busy_reaches_store = p_u8(d, len, 0, 0); };
     // TEST ONLY: every single-store write the provider applies keeps the
-    // log pending this many further worker steps, so another caller's
-    // write lands between a write and its re-ask (the board's device
-    // holding the record). 0 (default): off.
-    22, fault_log_hold_steps, u32, 0
-        => |s, d, len| { s.fault_log_hold_steps = p_u32(d, len, 0, 0); };
+    // log pending this many further ms, so another caller's write lands
+    // between a write and its re-ask (the board's device holding the
+    // record). 0 (default): off.
+    22, fault_log_hold_ms, u32, 0
+        => |s, d, len| { s.fault_log_hold_ms = p_u32(d, len, 0, 0); };
     // TEST ONLY: a slow device. One write command in
     // `fault_slow_write_every` (default 1: every one) waits this many ms at
     // the head of the command channel before it is applied, as a loaded
@@ -575,23 +580,23 @@ fluxor_rt::define_params! {
         => |s, d, len| { s.store_sub_quota = p_u32(d, len, 0, 0); };
 }
 
-/// Steps between chunk sweeps while writes may have queued chunk work.
-/// A sweep with nothing due takes no revision; it costs one ordered
+/// Milliseconds between chunk sweeps while writes may have queued chunk
+/// work. A sweep with nothing due takes no revision; it costs one ordered
 /// entry.
-const SWEEP_INTERVAL_STEPS: u64 = 1000;
-/// Steps between chunk sweeps while the queues hold only entries that
-/// wait for the floor or their grace.
-const SWEEP_WAIT_STEPS: u64 = 10_000;
-/// Steps after which a proposed sweep that never came back is proposed
-/// again (consensus may drop a proposal: a lost leadership, a full
-/// queue).
-const SWEEP_RETRY_STEPS: u64 = 5000;
+const SWEEP_INTERVAL_MS: u64 = 1000;
+/// Milliseconds between chunk sweeps while the queues hold only entries
+/// that wait for the floor or their grace.
+const SWEEP_WAIT_MS: u64 = 10_000;
+/// Milliseconds after which a proposed sweep that never came back is
+/// proposed again (consensus may drop a proposal: a lost leadership, a
+/// full queue).
+const SWEEP_RETRY_MS: u64 = 5000;
 
-/// Steps between retention-claim republications. The claim carries a
-/// freshness bound, so it must be refreshed faster than that bound
+/// Milliseconds between retention-claim republications. The claim carries
+/// a freshness bound, so it must be refreshed faster than that bound
 /// expires or the coordinator will (correctly) treat this worker as a
 /// stale source and refuse to advance the floor.
-const GC_CLAIM_INTERVAL_STEPS: u64 = 1000;
+const GC_CLAIM_INTERVAL_MS: u64 = 1000;
 
 /// Freshness bound stamped on published claims, in ms. Generous
 /// relative to the republication cadence: a claim going stale must mean
@@ -613,9 +618,9 @@ const CAPTURE_STEP_RECORDS: u32 = 64;
 /// must not outlive the peer it was for.
 const CAPTURE_IDLE_MS: u64 = 30_000;
 const CAPTURE_IDLE_MEMORY_MS: u64 = 5_000;
-/// Steps between two asks for how far the committed GC floor may be
-/// enforced here, while something holds it back.
-const FLOOR_ASK_STEPS: u64 = 1000;
+/// Milliseconds between two asks for how far the committed GC floor may
+/// be enforced here, while something holds it back.
+const FLOOR_ASK_MS: u64 = 1000;
 
 /// A copy of the state on its way out on `snapshot_export`.
 #[derive(Clone, Copy)]
@@ -675,8 +680,8 @@ struct WorkerState {
     sweep_flags: u8,
     /// A proposed sweep has not come back yet.
     sweep_inflight: bool,
-    /// The step the last sweep was proposed at.
-    sweep_step: u64,
+    /// When (`dev_millis`) the last sweep was proposed.
+    sweep_at_ms: u64,
     /// The floor the last sweep named.
     sweep_floor: u64,
     /// Sweeps proposed / applied.
@@ -832,10 +837,12 @@ struct WorkerState {
     /// Output port for demand-driven lease requests to the allocator
     /// (unreplicated hint; the grant comes back replicated, in-band).
     lease_request_out: i32,
-    /// Step stamp of the last request sent, for bounded retry.
-    ts_request_step: u64,
-    /// Free-running step counter (drives the retry cadence).
-    step_ctr_ts: u64,
+    /// When (`dev_millis`) the last request was sent, for bounded retry,
+    /// and whether one has been.
+    ts_request_ms: u64,
+    ts_requested: bool,
+    /// Requests sent: each one's correlation.
+    ts_request_seq: u64,
     /// The highest commit timestamp bound to any applied write. Every
     /// later write is stamped above it ([`next_timestamp`]), except a
     /// staged one, whose transaction's floor says how far below it may be
@@ -878,10 +885,11 @@ struct WorkerState {
     /// In-command `DiskMaterializer::make_room` flush faults. A wholly
     /// separate flush path from `disk_maintenance` — see its docs.
     disk_cmd_flush_faults: u64,
-    /// Consecutive steps an exclusion fence has held off the write path
-    /// WITHOUT any storage progress. Reset when no fence is active, and
-    /// by every successful recover/compact-step/flush.
-    disk_fence_steps: u32,
+    /// Since when (`dev_millis`) an exclusion fence has held off the write
+    /// path WITHOUT any storage progress ([`NO_FENCE`]: none). Cleared when
+    /// no fence is active, and by every successful
+    /// recover/compact-step/flush.
+    disk_fence_since_ms: u64,
     /// Fences force-released by the watchdog (manifest id 14).
     disk_fence_aborts: u64,
     /// `dev_millis` of the last metric emit / heartbeat log.
@@ -977,8 +985,9 @@ struct WorkerState {
     ts_alloc: [u8; LEASE_WIRE_LEN],
     ts_alloc_owed: bool,
     gc_floor_owed: bool,
-    /// The step the enforceable floor was last asked for, and what for.
-    floor_asked_step: u64,
+    /// When (`dev_millis`) the enforceable floor was last asked for, and
+    /// what for.
+    floor_asked_ms: u64,
     floor_asked: u64,
     m_xfer_exports: u64,
     m_xfer_installs: u64,
@@ -995,7 +1004,22 @@ struct WorkerState {
     /// is the accounted capacity denial that makes the refusal visible
     /// (durability's side sees only a capture timeout).
     m_snapshot_refusals: u64,
-    step_ctr: u64,
+    /// `dev_millis` of the last memory-mode counters, `[kvw] holding no
+    /// state` line, retention claim (and whether one has gone) and store
+    /// heartbeat.
+    counters_ms: u64,
+    waiting_log_ms: u64,
+    gc_claim_ms: u64,
+    gc_claimed: bool,
+    provider_hb_ms: u64,
+    /// This step: a proposal the log's channel refused (its drain steps the
+    /// worker again), and work left for the next pass.
+    propose_refused: bool,
+    offer_refused: bool,
+    again: bool,
+    /// A command waits at a channel's head or in the hold slot, so the
+    /// router is told it is worked on every `KV_WORKING_INTERVAL_MS`.
+    working_owed: bool,
 
     import_buf: [u8; APP_SNAPSHOT_CHUNK_BODY],
     capture_buf: [u8; kv_store::IMAGE_STEP_MIN],
@@ -1032,7 +1056,7 @@ struct WorkerState {
     /// where they meet a read (21), and its held log records (22).
     fault_read_eagain_every: u32,
     fault_busy_reaches_store: u8,
-    fault_log_hold_steps: u32,
+    fault_log_hold_ms: u32,
     /// TEST ONLY: the slow device (params 23, 24), and the write at the
     /// channel head it is holding: its correlation, the writes counted, and
     /// until when it waits.
@@ -1070,9 +1094,9 @@ struct WorkerState {
     /// `history_revisions` param, and the revision last compacted to.
     history_revisions: u32,
     compacted_to: u64,
-    /// The step a history Compact was last proposed at (a store
+    /// When (`dev_millis`) a history Compact was last proposed (a store
     /// consensus orders, `sweep_wrap` 1), and whether one was.
-    compact_step: u64,
+    compact_at_ms: u64,
     compact_proposed: bool,
     /// A bulk load is running (the store.log import): its ops are logged
     /// without a sync each, and synced once, before its end is recorded.
@@ -1188,7 +1212,7 @@ impl WorkerState {
         self.ts_alloc = [0; LEASE_WIRE_LEN];
         self.ts_alloc_owed = false;
         self.gc_floor_owed = false;
-        self.floor_asked_step = 0;
+        self.floor_asked_ms = 0;
         self.floor_asked = 0;
         self.commands_inbox = Inbox::new();
         self.expire_inbox = Inbox::new();
@@ -1212,8 +1236,8 @@ impl WorkerState {
         self.sweep_armed = false;
         self.sweep_flags = 0;
         self.sweep_inflight = false;
-        self.sweep_step = 0;
-        self.compact_step = 0;
+        self.sweep_at_ms = 0;
+        self.compact_at_ms = 0;
         self.compact_proposed = false;
         self.sweep_floor = 0;
         self.sweeps_proposed = 0;
@@ -1241,7 +1265,15 @@ impl WorkerState {
         self.m_reads = 0;
         self.m_snapshot_chunks = 0;
         self.m_snapshot_refusals = 0;
-        self.step_ctr = 0;
+        self.counters_ms = 0;
+        self.waiting_log_ms = 0;
+        self.gc_claim_ms = 0;
+        self.gc_claimed = false;
+        self.provider_hb_ms = 0;
+        self.propose_refused = false;
+        self.offer_refused = false;
+        self.again = false;
+        self.working_owed = false;
         self.state_store = STATE_STORE_MEMORY;
         self.root_path = 0;
         self.store_id = 0;
@@ -1283,15 +1315,16 @@ impl WorkerState {
         self.disk_flush_failures = 0;
         self.disk_flush_backpressure = 0;
         self.disk_cmd_flush_faults = 0;
-        self.disk_fence_steps = 0;
+        self.disk_fence_since_ms = NO_FENCE;
         self.disk_fence_aborts = 0;
         self.disk_observe_ms = 0;
         self.disk_heartbeat_ms = 0;
         self.ts_lease_next = 0;
         self.ts_lease_end = 0;
         self.lease_request_out = -1;
-        self.ts_request_step = 0;
-        self.step_ctr_ts = 0;
+        self.ts_request_ms = 0;
+        self.ts_requested = false;
+        self.ts_request_seq = 0;
         self.ts_frontier = 0;
         self.txn_floor = 0;
         self.scan_closed = (0, 0);
@@ -2183,22 +2216,11 @@ unsafe fn propose_chunk_sweep(worker: &mut WorkerState) {
     if worker.sweep_out < 0 || worker.syscalls.is_null() {
         return;
     }
-    let floor = if worker.state_store == STATE_STORE_DISK {
-        worker.gc_committed_floor
-    } else {
-        u64::MAX
-    };
-    let since = worker.step_ctr.wrapping_sub(worker.sweep_step);
-    if worker.sweep_inflight && since < SWEEP_RETRY_STEPS {
+    let now = now_ms(worker);
+    if sweep_due_ms(worker, now).is_none_or(|at| at > now) {
         return;
     }
-    let due = worker.sweep_flags & kv_store::SWEEP_MORE != 0
-        || (worker.sweep_armed && since >= SWEEP_INTERVAL_STEPS)
-        || (worker.sweep_flags & kv_store::SWEEP_WAITING != 0
-            && (since >= SWEEP_WAIT_STEPS || floor > worker.sweep_floor));
-    if !due {
-        return;
-    }
+    let floor = sweep_floor(worker);
     // Unreferenced chunks queued before the grace began. A clock that has
     // not started names 0, which takes none.
     let queued_before_ms = worker
@@ -2212,12 +2234,75 @@ unsafe fn propose_chunk_sweep(worker: &mut WorkerState) {
     body[16..].copy_from_slice(&budget.to_le_bytes());
     if propose(worker, types::KV_OP_CHUNK_SWEEP, &body) {
         worker.sweep_inflight = true;
-        worker.sweep_step = worker.step_ctr;
+        worker.sweep_at_ms = now;
         worker.sweep_floor = floor;
         worker.sweep_armed = false;
         worker.sweep_flags = 0;
         worker.sweeps_proposed = worker.sweeps_proposed.wrapping_add(1);
     }
+}
+
+/// The floor a chunk sweep names: the committed GC floor on the disk store,
+/// everything on the memory store.
+fn sweep_floor(worker: &WorkerState) -> u64 {
+    if worker.state_store == STATE_STORE_DISK {
+        worker.gc_committed_floor
+    } else {
+        u64::MAX
+    }
+}
+
+/// When (`dev_millis`, `now` if already) the next chunk sweep is due:
+/// at once while the last left more, an interval after the last while
+/// writes may have queued work, and a longer one while the queues only
+/// wait (at once if the floor has risen since) — never before a sweep
+/// still in flight is given up on. `None` while none is wanted.
+fn sweep_due_ms(worker: &WorkerState, now: u64) -> Option<u64> {
+    let at = worker.sweep_at_ms;
+    let mut due = u64::MAX;
+    if worker.sweep_flags & kv_store::SWEEP_MORE != 0 {
+        due = now;
+    }
+    if worker.sweep_armed {
+        due = due.min(at.saturating_add(SWEEP_INTERVAL_MS));
+    }
+    if worker.sweep_flags & kv_store::SWEEP_WAITING != 0 {
+        due = due.min(if sweep_floor(worker) > worker.sweep_floor {
+            now
+        } else {
+            at.saturating_add(SWEEP_WAIT_MS)
+        });
+    }
+    if due == u64::MAX {
+        return None;
+    }
+    if worker.sweep_inflight {
+        due = due.max(at.saturating_add(SWEEP_RETRY_MS));
+    }
+    Some(due)
+}
+
+/// When (`dev_millis`) a history Compact is next due on a store consensus
+/// orders, or `None` while none is wanted (see [`propose_history_compact`]).
+fn compact_due_ms(worker: &WorkerState, now: u64) -> Option<u64> {
+    let keep = u64::from(worker.history_revisions);
+    if keep == 0
+        || worker.sweep_wrap == 0
+        || worker.state_store != STATE_STORE_DISK
+        || worker.sweep_out < 0
+        || worker.disk_revision
+            <= worker
+                .disk_state
+                .compact_revision
+                .saturating_add(keep + keep / 8)
+    {
+        return None;
+    }
+    Some(if worker.compact_proposed {
+        worker.compact_at_ms.saturating_add(SWEEP_RETRY_MS)
+    } else {
+        now
+    })
 }
 
 /// Keep `history_revisions` of history on a store consensus orders
@@ -2226,7 +2311,7 @@ unsafe fn propose_chunk_sweep(worker: &mut WorkerState) {
 /// names (a follower's is forwarded to the leader too; a second Compact
 /// at or below the first answers COMPACTED and changes nothing). Proposed once the store passes the last
 /// Compact by the window and an eighth more, and again after
-/// `SWEEP_RETRY_STEPS` if none has applied. A store with its own command
+/// `SWEEP_RETRY_MS` if none has applied. A store with its own command
 /// log compacts through it instead ([`retain_history`]).
 unsafe fn propose_history_compact(worker: &mut WorkerState) {
     let keep = u64::from(worker.history_revisions);
@@ -2248,15 +2333,14 @@ unsafe fn propose_history_compact(worker: &mut WorkerState) {
         worker.compact_proposed = false;
         return;
     }
-    if worker.compact_proposed
-        && worker.step_ctr.wrapping_sub(worker.compact_step) < SWEEP_RETRY_STEPS
-    {
+    let now = now_ms(worker);
+    if worker.compact_proposed && now < worker.compact_at_ms.saturating_add(SWEEP_RETRY_MS) {
         return;
     }
     let target = rev - keep;
     if propose(worker, types::KV_OP_COMPACT, &target.to_le_bytes()) {
         worker.compact_proposed = true;
-        worker.compact_step = worker.step_ctr;
+        worker.compact_at_ms = now;
     }
 }
 
@@ -2301,7 +2385,10 @@ unsafe fn propose(worker: &mut WorkerState, op: u8, body: &[u8]) -> bool {
     frame[pre + lwire::KvCommandHead::LEN..pre + cmd_len].copy_from_slice(body);
     let total = pre + cmd_len;
     let sys = &*worker.syscalls;
-    (sys.channel_write)(worker.sweep_out, frame.as_mut_ptr(), total) == total as i32
+    let taken = (sys.channel_write)(worker.sweep_out, frame.as_mut_ptr(), total) == total as i32;
+    // A refusal waits for the channel to drain, which steps the worker.
+    worker.propose_refused |= !taken;
+    taken
 }
 
 /// What applying one `MSG_KV_COMMAND` frame came to.
@@ -3386,9 +3473,12 @@ unsafe fn say_working(worker: &mut WorkerState) {
     }
     let sys = &*sys_ptr;
     let now = dev_millis(sys);
+    // Until the interval has passed, whether a command still waits is
+    // known only from the last time it was looked at.
     if now.wrapping_sub(worker.working_said_ms) < lwire::KV_WORKING_INTERVAL_MS {
         return;
     }
+    worker.working_owed = false;
     let mut frame = [0u8; ENVELOPE_HDR + SCRATCH_BUF_SIZE];
     let handle = worker.commands_in;
     let mut head = match worker
@@ -3424,6 +3514,7 @@ unsafe fn say_working(worker: &mut WorkerState) {
         Some(cmd) => (cmd.kpg_id, cmd.corr_id),
         None => return,
     };
+    worker.working_owed = true;
     let mut env = [0u8; ENVELOPE_HDR + lwire::KV_WORKING_LEN];
     env[0] = MSG_KV_WORKING;
     env[1] = lwire::KV_WORKING_LEN as u8;
@@ -4126,6 +4217,10 @@ struct ProviderHeap {
     m_refused: u64,
     /// `Ready` has been signalled to the scheduler (once, see `module_step`).
     signalled: bool,
+    /// A call was answered `RETRY` or `IN_PROGRESS` since the worker last
+    /// told its waiters to ask again (`dev_notify_waiters`, at the end of
+    /// its step).
+    waiters: bool,
 }
 
 /// The worker's store, as the provider applies to it: every op under the
@@ -4443,7 +4538,10 @@ unsafe fn propose_entry(worker: &mut WorkerState, op: u8, corr: u64, parts: &[&[
         at += p.len();
     }
     let sys = &*worker.syscalls;
-    (sys.channel_write)(worker.prov_out, frame.as_mut_ptr(), at) == at as i32
+    let taken = (sys.channel_write)(worker.prov_out, frame.as_mut_ptr(), at) == at as i32;
+    // A refusal waits for the channel to drain, which steps the worker.
+    worker.offer_refused |= !taken;
+    taken
 }
 
 /// Take the provider's heap and decide the role, at construction.
@@ -4545,14 +4643,14 @@ unsafe fn provider_new(worker: &mut WorkerState) {
         if p.provides {
             (*p.state).fault_busy_reaches_store(worker.fault_busy_reaches_store != 0);
         }
-        if p.provides && worker.fault_log_hold_steps != 0 {
-            let hold = worker.fault_log_hold_steps;
-            (*p.state).fault_log_hold_steps(hold);
+        if p.provides && worker.fault_log_hold_ms != 0 {
+            let hold = worker.fault_log_hold_ms;
+            (*p.state).fault_log_hold_ms(hold);
             let mut m = [0u8; 96];
             let mut k = write_prefix(
                 &mut m,
                 0,
-                b"[kvw] FAULT INJECTION ON (test only): each write's log record held, steps=",
+                b"[kvw] FAULT INJECTION ON (test only): each write's log record held, ms=",
             );
             k = write_dec(&mut m, k, u64::from(hold));
             dev_log(sys, 1, m.as_ptr(), k);
@@ -4638,14 +4736,18 @@ unsafe fn provider_step(worker: &mut WorkerState) {
     };
     store_provider::pump(pv, &mut b, &mut bufs);
     store_provider::origin_step(pv, &mut b);
-    if worker.step_ctr.is_multiple_of(PROVIDER_HB_STEPS) {
+    let sys = &*worker.syscalls;
+    let now = dev_millis(sys);
+    if dev_telemetry_enabled(sys) && now.wrapping_sub(worker.provider_hb_ms) >= PROVIDER_HB_MS {
+        worker.provider_hb_ms = now;
         provider_heartbeat(worker);
     }
 }
 
-/// Steps between store provider heartbeats.
+/// Milliseconds between store provider heartbeats, while telemetry is
+/// collected.
 #[cfg(feature = "store_provider")]
-const PROVIDER_HB_STEPS: u64 = 5000;
+const PROVIDER_HB_MS: u64 = 5000;
 
 /// `[kvw] store hb`: the calls served, and where a replica's writes stand.
 #[cfg(feature = "store_provider")]
@@ -4717,8 +4819,12 @@ unsafe fn provider_heartbeat(worker: &WorkerState) {
         n = write_dec(&mut buf, n, u64::from(r.in_log));
         n = write_prefix(&mut buf, n, b" uploaded=");
         n = write_dec(&mut buf, n, r.uploaded);
-        n = write_prefix(&mut buf, n, b" ostep=");
-        n = write_dec(&mut buf, n, u64::from(r.step));
+        n = write_prefix(&mut buf, n, b" upage=");
+        n = write_dec(&mut buf, n, u64::from(r.upload_age));
+        n = write_prefix(&mut buf, n, b" handover=");
+        n = write_dec(&mut buf, n, u64::from(r.handovers));
+        n = write_prefix(&mut buf, n, b" oclock=");
+        n = write_dec(&mut buf, n, u64::from(r.now_ms));
         n = write_prefix(&mut buf, n, b" rtry=");
         n = write_dec(&mut buf, n, u64::from(r.reg_tries));
         n = write_prefix(&mut buf, n, b" rsent=");
@@ -5320,9 +5426,13 @@ pub extern "C" fn module_provider_dispatch(
         worker.prov.m_ops[class] = worker.prov.m_ops[class].wrapping_add(1);
         if !provider_ready(worker) && store_provider::needs_store(op, arg, arg_len) {
             worker.prov.m_not_serving = worker.prov.m_not_serving.wrapping_add(1);
-            return if worker.disk_phase == DISK_PHASE_QUARANTINED {
-                answer::FAILED
-            } else if matches!(op, store_provider::OBJ_PUT | store_provider::OBJ_DELETE) {
+            if worker.disk_phase == DISK_PHASE_QUARANTINED {
+                return answer::FAILED;
+            }
+            // The caller waits for the store to serve; the step it does in
+            // tells it to ask again.
+            worker.prov.waiters = true;
+            return if matches!(op, store_provider::OBJ_PUT | store_provider::OBJ_DELETE) {
                 // Not taken yet: asked again, it is taken once the store
                 // serves (`RETRY` would say an etag was lost).
                 answer::IN_PROGRESS
@@ -5331,6 +5441,7 @@ pub extern "C" fn module_provider_dispatch(
             };
         }
         let pv = &mut *worker.prov.state;
+        pv.set_clock(dev_millis(&*worker.syscalls) as u32);
         let mut bufs = provider_bufs(&worker.prov);
         worker.prov.in_call = true;
         let rc = store_provider::dispatch(
@@ -5347,6 +5458,16 @@ pub extern "C" fn module_provider_dispatch(
             data_len,
         );
         worker.prov.in_call = false;
+        if matches!(rc, answer::RETRY | answer::IN_PROGRESS | answer::BUSY) {
+            worker.prov.waiters = true;
+        }
+        // Work the call took that only the worker's step moves on (a write's
+        // record to settle, its answer to collect): stepped for it.
+        let pv = &mut *worker.prov.state;
+        if pv.owed_step {
+            pv.owed_step = false;
+            dev_wake_self(&*worker.syscalls);
+        }
         // A call refused for a reason other than the contract's own answers
         // (absent, exists, moved, no such op) is the store failing a
         // consumer, which the consumer sees only as a failure of its own:
@@ -5707,12 +5828,14 @@ unsafe fn drive_expiry_resume(worker: &mut WorkerState) {
             if (sys.channel_write)(worker.expiry_out, frame.as_mut_ptr(), frame.len())
                 != frame.len() as i32
             {
-                return; // retry this slot next step
+                return; // this slot again once the channel drains
             }
             budget -= 1;
         }
         worker.ttl_resume_cursor += 1;
     }
+    // The budget stopped it short of the table's end: on in the next pass.
+    worker.again |= worker.ttl_resume_cursor < MAX_KEYS as u32;
 }
 
 /// Consume expiry events from `ttl_scheduler` and release the slots
@@ -5731,13 +5854,13 @@ unsafe fn drain_expire(worker: &mut WorkerState) {
     let sys = &*worker.syscalls;
     if worker.expire_in >= 0 {
         let mut env = [0u8; ENVELOPE_HDR + 32];
-        if let Some((_, payload_len)) =
+        while let Some((_, payload_len)) =
             read_envelope(&mut worker.expire_inbox, sys, worker.expire_in, &mut env)
         {
             let body = &env[..payload_len];
             if worker.state_store == STATE_STORE_DISK {
                 // The disk provider reclaims through compaction.
-                return;
+                continue;
             }
             // `[kind:1][payload:8]`. For a KV expiry the payload is the
             // key's `fnv1a64` hash — the identity the record is stored
@@ -5771,6 +5894,28 @@ unsafe fn drain_expire(worker: &mut WorkerState) {
             .reap_expired(worker.committed_now_ms, worker.reap_cursor as usize, budget);
     worker.reap_cursor = cursor as u32;
     worker.reap_remaining = worker.reap_remaining.saturating_sub(budget as u32);
+    // A sweep spends its visits a budget a step: on in the next pass.
+    worker.again |= worker.reap_remaining > 0;
+}
+
+/// Ask for a timestamp lease when fewer than this many timestamps remain.
+const TS_LOW_WATER: u64 = 16384;
+/// Milliseconds between lease requests while low.
+const TS_REQUEST_RETRY_MS: u64 = 500;
+
+/// When (`dev_millis`) the next timestamp lease request is due, `None`
+/// while the lease holds enough (or no allocator is wired).
+fn ts_request_due_ms(worker: &WorkerState) -> Option<u64> {
+    if worker.lease_request_out < 0
+        || worker.ts_lease_end.saturating_sub(worker.ts_lease_next) >= TS_LOW_WATER
+    {
+        return None;
+    }
+    Some(if worker.ts_requested {
+        worker.ts_request_ms.saturating_add(TS_REQUEST_RETRY_MS)
+    } else {
+        0
+    })
 }
 
 /// Demand-driven commit-timestamp lease refill. When the
@@ -5781,34 +5926,25 @@ unsafe fn drain_expire(worker: &mut WorkerState) {
 /// An idle worker with reserve left sends nothing, which is what keeps
 /// an idle graph's log quiet.
 unsafe fn maybe_request_ts_lease(worker: &mut WorkerState) {
-    /// Ask when fewer than this many timestamps remain.
-    const TS_LOW_WATER: u64 = 16384;
     /// Lease size requested (allocator clamps to its own bounds).
     const TS_REQUEST_SIZE: u32 = 65536;
-    /// Steps between retries while low (~0.5 s at the 1 ms tick).
-    const TS_REQUEST_RETRY_STEPS: u64 = 500;
-
-    worker.step_ctr_ts = worker.step_ctr_ts.wrapping_add(1);
-    if worker.lease_request_out < 0 || worker.syscalls.is_null() {
+    if worker.syscalls.is_null() {
         return;
     }
-    let remaining = worker.ts_lease_end.saturating_sub(worker.ts_lease_next);
-    if remaining >= TS_LOW_WATER {
+    let now = now_ms(worker);
+    if ts_request_due_ms(worker).is_none_or(|at| at > now) {
         return;
     }
-    if worker.ts_request_step != 0
-        && worker.step_ctr_ts.wrapping_sub(worker.ts_request_step) < TS_REQUEST_RETRY_STEPS
-    {
-        return;
-    }
-    worker.ts_request_step = worker.step_ctr_ts;
+    worker.ts_requested = true;
+    worker.ts_request_ms = now;
+    worker.ts_request_seq = worker.ts_request_seq.wrapping_add(1);
     let sys = &*worker.syscalls;
     // MSG_TS_LEASE_REQUEST [corr_id:u64][requester:u32][size:u32].
     let mut frame = [0u8; 3 + 16];
     frame[0] = MSG_TS_LEASE_REQUEST;
     frame[1] = 16;
     frame[2] = 0;
-    frame[3..11].copy_from_slice(&worker.step_ctr_ts.to_le_bytes());
+    frame[3..11].copy_from_slice(&worker.ts_request_seq.to_le_bytes());
     frame[11..15].copy_from_slice(&1u32.to_le_bytes());
     frame[15..19].copy_from_slice(&TS_REQUEST_SIZE.to_le_bytes());
     let _ = (sys.channel_write)(worker.lease_request_out, frame.as_mut_ptr(), frame.len());
@@ -5821,13 +5957,29 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
     if !state.is_null() {
         // SAFETY: the kernel passes this module's own state.
         let worker = unsafe { &mut *state.cast::<WorkerState>() };
-        if worker.prov.provides && !worker.prov.state.is_null() {
+        if worker.prov.provides && !worker.prov.state.is_null() && !worker.syscalls.is_null() {
             // A step for the provider: held write answers age, and an
             // injected wait (test only) lasts until this step.
-            unsafe { (*worker.prov.state).step() };
+            unsafe {
+                let now = dev_millis(&*worker.syscalls) as u32;
+                (*worker.prov.state).set_clock(now);
+                (*worker.prov.state).step();
+            }
         }
     }
     let rc = step(state);
+    #[cfg(feature = "store_provider")]
+    if !state.is_null() {
+        // SAFETY: the kernel passes this module's own state.
+        let worker = unsafe { &mut *state.cast::<WorkerState>() };
+        // What a caller was told to wait for may have moved this step (the
+        // store serving, a log record durable, a busy step over): it asks
+        // again, and is told to wait again if it has not.
+        if worker.prov.waiters && !worker.syscalls.is_null() {
+            worker.prov.waiters = false;
+            unsafe { dev_notify_waiters(&*worker.syscalls) };
+        }
+    }
     #[cfg(feature = "store_provider")]
     if rc == StepReturn::Continue && !state.is_null() {
         // SAFETY: the kernel passes this module's own state.
@@ -5861,6 +6013,10 @@ fn step(state: *mut u8) -> StepReturn {
         return StepReturn::error(-1);
     }
     let worker = unsafe { &mut *state.cast::<WorkerState>() };
+    worker.again = false;
+    worker.propose_refused = false;
+    worker.offer_refused = false;
+    let waits0 = worker.fs_storage.provider_waits();
     unsafe {
         if worker.state_store == STATE_STORE_DISK {
             // Observe FIRST, before any storage action. If
@@ -6045,16 +6201,23 @@ fn step(state: *mut u8) -> StepReturn {
     unsafe {
         provider_step(worker);
     }
+    // The drain's budget or time ran out with commands left on the channel:
+    // they wait for the next pass, not for the next write.
+    worker.again |= spilled || (budget == 0 && drained > 0);
+    if worker.syscalls.is_null() {
+        return StepReturn::Continue;
+    }
     unsafe {
-        worker.step_ctr = worker.step_ctr.wrapping_add(1);
-        if worker.step_ctr.is_multiple_of(WAITING_LOG_STEPS) {
+        let sys = &*worker.syscalls;
+        let now = dev_millis(sys);
+        if waits_for_image(worker) && now.wrapping_sub(worker.waiting_log_ms) >= WAITING_LOG_MS {
+            worker.waiting_log_ms = now;
             log_waiting(worker);
         }
         // Memory mode only — in disk mode `disk_observe` already emits
         // ids 0-2 on the wall-clock cadence at the top of the step.
         if worker.state_store != STATE_STORE_DISK
-            && worker.step_ctr.is_multiple_of(5000)
-            && !worker.syscalls.is_null()
+            && telemetry::counters_due(sys, now, &mut worker.counters_ms)
         {
             telemetry::emit_counters(
                 &*worker.syscalls,
@@ -6072,8 +6235,147 @@ fn step(state: *mut u8) -> StepReturn {
                 worker.store_id,
             );
         }
+        let provider_waited = worker.fs_storage.provider_waits() != waits0;
+        arm_wake(worker, sys, provider_waited);
     }
     StepReturn::Continue
+}
+
+/// After a storage action the device refused for lack of room, how long
+/// before it is asked again when nothing else steps the worker.
+const DEVICE_FULL_RETRY_MS: u64 = 1000;
+
+/// Storage work a step moves on, left now: recovery, a flush, a merge, a
+/// retired file to delete, the command log to recover, replay or settle,
+/// a batch's sync, an image chunk the store has not taken, a paused
+/// command, or the store.log import. A device left full waits on
+/// [`DEVICE_FULL_RETRY_MS`] instead.
+fn storage_owed(worker: &WorkerState) -> bool {
+    #[cfg(feature = "store_provider")]
+    // SAFETY: the provider's state is this worker's heap, set at
+    // construction while `provides`.
+    let importing = worker.prov.provides
+        && worker.prov.import_phase != IMPORT_NONE
+        && store_serving(worker)
+        && (worker.sweep_wrap == 0 || unsafe { (*worker.prov.state).report().registered });
+    #[cfg(not(feature = "store_provider"))]
+    let importing = false;
+    if importing || worker.held_active || worker.import_pending {
+        return true;
+    }
+    if worker.state_store != STATE_STORE_DISK {
+        return false;
+    }
+    match worker.disk_phase {
+        DISK_PHASE_RECOVERING => true,
+        DISK_PHASE_SERVING => {
+            let full = worker.disk_state.device_full();
+            worker.disk_flush_active
+                || (worker.disk_flush_wanted && !full)
+                || worker.disk_compact_active
+                || worker.disk_state.retire_count > 0
+                || worker.batch_open
+                || (worker.command_log != 0
+                    && (worker.clog_phase != CLOG_LIVE || worker.clog.pending()))
+        }
+        _ => false,
+    }
+}
+
+/// Arm the worker's next step before it returns `Continue`: the next pass
+/// while work is left that a step moves on (unless the device, answering
+/// it to wait, steps the worker itself once it moves), else the earliest
+/// deadline: a sweep, a history Compact, the retention claim, the GC floor
+/// asked again, a timestamp lease asked again, a command still waiting
+/// told to the router, a slow write's hold, a copy given up, a fence given
+/// up, the store provider's re-offers, the `[kvw]` lines and the counters.
+/// Inputs, and outputs that refused a write, step it without a window.
+unsafe fn arm_wake(worker: &mut WorkerState, sys: &SyscallTable, provider_waited: bool) {
+    let now = dev_millis(sys);
+    let mut w = Wake::new(now);
+    w.again_if(worker.again);
+    w.again_if(storage_owed(worker) && !provider_waited);
+    if !worker.propose_refused && worker.sweep_out >= 0 {
+        if let Some(at) = sweep_due_ms(worker, now) {
+            w.at(at);
+        }
+        if let Some(at) = compact_due_ms(worker, now) {
+            w.at(at);
+        }
+    }
+    if worker.compaction_floor_out >= 0 {
+        w.at(if worker.gc_claimed {
+            worker.gc_claim_ms.saturating_add(GC_CLAIM_INTERVAL_MS)
+        } else {
+            now
+        });
+    }
+    if let Some(at) = ts_request_due_ms(worker) {
+        w.at(at);
+    }
+    if worker.working_owed {
+        w.after(worker.working_said_ms, lwire::KV_WORKING_INTERVAL_MS);
+    }
+    if worker.slow_seen {
+        w.ahead(worker.slow_until_ms);
+    }
+    if let Some(job) = worker.capture {
+        let idle = if worker.state_store == STATE_STORE_DISK {
+            CAPTURE_IDLE_MS
+        } else {
+            CAPTURE_IDLE_MEMORY_MS
+        };
+        w.after(job.since_ms, idle + 1);
+    }
+    if waits_for_image(worker) {
+        w.after(worker.waiting_log_ms, WAITING_LOG_MS);
+    }
+    if worker.state_store == STATE_STORE_DISK {
+        if dev_telemetry_enabled(sys) {
+            w.after(worker.disk_observe_ms, DISK_OBSERVE_INTERVAL_MS);
+        }
+        // The disk heartbeat line is unconditional (see `disk_observe`).
+        w.after(worker.disk_heartbeat_ms, DISK_HEARTBEAT_LOG_MS);
+        if worker.disk_phase == DISK_PHASE_SERVING {
+            if worker.disk_fence_since_ms != NO_FENCE {
+                w.after(worker.disk_fence_since_ms, DISK_FENCE_STALL_MS);
+            } else if DiskStore::new(&mut worker.disk_state, &mut worker.fs_storage)
+                .any_fence_active()
+            {
+                w.after(now, DISK_FENCE_STALL_MS);
+            }
+            if worker.disk_flush_wanted && worker.disk_state.device_full() {
+                w.after(now, DEVICE_FULL_RETRY_MS);
+            }
+            let wanted = worker.gc_committed_floor;
+            if !worker.disk_flush_active
+                && !worker.disk_compact_active
+                && wanted > worker.disk_state.compaction_floor
+            {
+                if worker.floor_asked == wanted {
+                    w.after(worker.floor_asked_ms, FLOOR_ASK_MS);
+                } else if !provider_waited {
+                    w.again();
+                }
+            }
+        }
+    } else if let Some(at) = telemetry::counters_next_ms(sys, worker.counters_ms) {
+        w.at(at);
+    }
+    #[cfg(feature = "store_provider")]
+    if worker.prov.provides && !worker.prov.state.is_null() {
+        let pv = &*worker.prov.state;
+        if worker.prov.open || worker.prov.import_phase != IMPORT_NONE {
+            w.again_if(pv.step_owed(!worker.offer_refused));
+            if let Some(ms) = pv.due_in_ms() {
+                w.after(now, u64::from(ms));
+            }
+        }
+        if dev_telemetry_enabled(sys) {
+            w.after(worker.provider_hb_ms, PROVIDER_HB_MS);
+        }
+    }
+    w.arm(sys);
 }
 
 /// Ids 17-18: the EFFECTIVE `state_store` / `root_path` this instance
@@ -6183,7 +6485,7 @@ unsafe fn disk_maintenance(worker: &mut WorkerState) {
                 resume_expiry_service(worker);
                 worker.disk_degraded_steps = 0;
                 worker.disk_hard_faults = 0;
-                worker.disk_fence_steps = 0;
+                worker.disk_fence_since_ms = NO_FENCE;
                 if !worker.syscalls.is_null() {
                     let sys = &*worker.syscalls;
                     dev_log(sys, 2, b"[kvw] disk recover ok".as_ptr(), 21);
@@ -6292,7 +6594,7 @@ unsafe fn disk_maintenance(worker: &mut WorkerState) {
                         worker.disk_compact_active = false;
                         worker.disk_degraded_steps = 0;
                         worker.disk_hard_faults = 0;
-                        worker.disk_fence_steps = 0;
+                        worker.disk_fence_since_ms = NO_FENCE;
                     }
                     Ok(Progress::InProgress { cursor: c }) => {
                         // Real forward progress: the fence is doing its
@@ -6300,7 +6602,7 @@ unsafe fn disk_maintenance(worker: &mut WorkerState) {
                         worker.disk_compact_cursor = c;
                         worker.disk_degraded_steps = 0;
                         worker.disk_hard_faults = 0;
-                        worker.disk_fence_steps = 0;
+                        worker.disk_fence_since_ms = NO_FENCE;
                     }
                     // The device could not take the merge's storage action
                     // now (its block device is busy — the WAL's writes
@@ -6313,7 +6615,7 @@ unsafe fn disk_maintenance(worker: &mut WorkerState) {
                             && worker.disk_state.compaction_in_flight().is_some() =>
                     {
                         worker.disk_io_waits = worker.disk_io_waits.wrapping_add(1);
-                        worker.disk_fence_steps = 0;
+                        worker.disk_fence_since_ms = NO_FENCE;
                     }
                     // Busy (snapshot/install in flight): retry later.
                     //
@@ -6418,7 +6720,7 @@ unsafe fn disk_maintenance(worker: &mut WorkerState) {
                     // stall to the watchdog.
                     worker.disk_degraded_steps = 0;
                     worker.disk_hard_faults = 0;
-                    worker.disk_fence_steps = 0;
+                    worker.disk_fence_since_ms = NO_FENCE;
                     return; // one bounded storage action per step
                 }
                 if outcome == Err(StoreError::Backpressure) && worker.disk_state.flush_active() {
@@ -6452,7 +6754,7 @@ unsafe fn disk_maintenance(worker: &mut WorkerState) {
                         worker.disk_flush_wanted = false;
                         worker.disk_degraded_steps = 0;
                         worker.disk_hard_faults = 0;
-                        worker.disk_fence_steps = 0;
+                        worker.disk_fence_since_ms = NO_FENCE;
                         worker.disk_flush_completions =
                             worker.disk_flush_completions.wrapping_add(1);
                     }
@@ -6516,13 +6818,15 @@ fn degraded(worker: &mut WorkerState) {
 /// The committed GC floor as far as this store may enforce it now
 /// (`kv_store::reclaim_floor`: a live hold, or what a restart would read
 /// again, keeps it back), or `None` while that is no higher than the floor
-/// in force. Asked once per floor, then on a slow cadence: a hold can last.
+/// in force. Asked once per floor, then every [`FLOOR_ASK_MS`]: a hold can
+/// last.
 unsafe fn enforceable_floor(worker: &mut WorkerState) -> Option<u64> {
     let wanted = worker.gc_committed_floor;
     let in_force = worker.disk_state.compaction_floor;
+    let now = now_ms(worker);
     if wanted <= in_force
         || (worker.floor_asked == wanted
-            && worker.step_ctr.wrapping_sub(worker.floor_asked_step) < FLOOR_ASK_STEPS)
+            && now < worker.floor_asked_ms.saturating_add(FLOOR_ASK_MS))
     {
         return None;
     }
@@ -6532,7 +6836,7 @@ unsafe fn enforceable_floor(worker: &mut WorkerState) -> Option<u64> {
     // `None`: the device deferred the read of the holds. Next step.
     let floor = kv_store::reclaim_floor(&mut mat, wanted, now_ms)?;
     worker.floor_asked = wanted;
-    worker.floor_asked_step = worker.step_ctr;
+    worker.floor_asked_ms = now;
     (floor > in_force).then_some(floor)
 }
 
@@ -6583,7 +6887,7 @@ unsafe fn drain_retirements(worker: &mut WorkerState) {
 }
 
 /// Bounded-starvation watchdog: enforce that no exclusion fence holds
-/// off the write path for more than `DISK_FENCE_STALL_BUDGET` steps.
+/// off the write path for more than [`DISK_FENCE_STALL_MS`].
 ///
 /// See that constant for the reasoning. In short: a snapshot capture or
 /// an install refuses `apply` and `flush` with `Backpressure` (a transfer
@@ -6610,7 +6914,7 @@ unsafe fn drain_retirements(worker: &mut WorkerState) {
 ///
 /// The flush is not unwatched, though. Each successful `flush_step`
 /// resets `disk_degraded_steps` / `disk_hard_faults` /
-/// `disk_fence_steps` exactly as a compaction step does, so a flush
+/// `disk_fence_since_ms` exactly as a compaction step does, so a flush
 /// that stops making progress still shows up as degraded steps and
 /// still spends the hard-fault budget through the error arms below.
 unsafe fn disk_fence_watchdog(worker: &mut WorkerState) {
@@ -6623,18 +6927,25 @@ unsafe fn disk_fence_watchdog(worker: &mut WorkerState) {
         }
     };
     if held == 0 {
-        worker.disk_fence_steps = 0;
+        worker.disk_fence_since_ms = NO_FENCE;
         return;
     }
-    worker.disk_fence_steps = worker.disk_fence_steps.saturating_add(1);
-    if worker.disk_fence_steps < DISK_FENCE_STALL_BUDGET {
+    let now = now_ms(worker);
+    if worker.disk_fence_since_ms == NO_FENCE {
+        worker.disk_fence_since_ms = now;
+    }
+    if now
+        < worker
+            .disk_fence_since_ms
+            .saturating_add(DISK_FENCE_STALL_MS)
+    {
         return;
     }
     {
         let mut store = DiskStore::new(&mut worker.disk_state, &mut worker.fs_storage);
         store.abort_fences();
     }
-    worker.disk_fence_steps = 0;
+    worker.disk_fence_since_ms = NO_FENCE;
     worker.disk_fence_aborts = worker.disk_fence_aborts.wrapping_add(1);
     // An aborted install leaves the store EMPTY by REPLACE semantics.
     if held & 0b010 != 0 {
@@ -6650,8 +6961,8 @@ unsafe fn disk_fence_watchdog(worker: &mut WorkerState) {
         let mut buf = [0u8; 96];
         let mut n = write_prefix(&mut buf, 0, b"[kvw] disk FENCE ABORT held=");
         n = write_dec(&mut buf, n, u64::from(held));
-        n = write_prefix(&mut buf, n, b" (2=install 4=compact) steps=");
-        n = write_dec(&mut buf, n, u64::from(DISK_FENCE_STALL_BUDGET));
+        n = write_prefix(&mut buf, n, b" (2=install 4=compact) ms=");
+        n = write_dec(&mut buf, n, DISK_FENCE_STALL_MS);
         dev_log(&*worker.syscalls, DISK_LOG_LEVEL, buf.as_ptr(), n);
     }
 }
@@ -6797,8 +7108,13 @@ unsafe fn disk_observe(worker: &mut WorkerState) {
     let store = DiskStore::new(&mut worker.disk_state, &mut worker.fs_storage);
     let held = u8::from(store.install_active()) << 1 | u8::from(store.compact_active()) << 2;
     n = write_dec(&mut buf, n, u64::from(held));
-    n = write_prefix(&mut buf, n, b" fs=");
-    n = write_dec(&mut buf, n, u64::from(worker.disk_fence_steps));
+    n = write_prefix(&mut buf, n, b" fms=");
+    let fenced_ms = if worker.disk_fence_since_ms == NO_FENCE {
+        0
+    } else {
+        dev_millis(sys).saturating_sub(worker.disk_fence_since_ms)
+    };
+    n = write_dec(&mut buf, n, fenced_ms);
     n = write_prefix(&mut buf, n, b" fab=");
     n = write_dec(&mut buf, n, worker.disk_fence_aborts);
     // CUMULATIVE lookup/storage totals.
@@ -6996,12 +7312,18 @@ unsafe fn now_ms(worker: &WorkerState) -> u64 {
 }
 
 /// Steps between the lines that say the worker holds no state.
-const WAITING_LOG_STEPS: u64 = 5000;
+/// Milliseconds between `[kvw] holding no state` lines.
+const WAITING_LOG_MS: u64 = 5000;
+
+/// Whether the store holds nothing and waits for an image from a peer.
+fn waits_for_image(worker: &WorkerState) -> bool {
+    worker.need_image != 0 && !worker.importing
+}
 
 /// `[kvw] holding no state`, while a failed image has left the store empty
 /// and only another, from a peer, can fill it again.
 unsafe fn log_waiting(worker: &WorkerState) {
-    if worker.need_image == 0 || worker.importing {
+    if !waits_for_image(worker) {
         return;
     }
     let mut buf = [0u8; 160];
@@ -7057,10 +7379,13 @@ unsafe fn publish_retention_claim(worker: &mut WorkerState) {
     if worker.compaction_floor_out < 0 || worker.syscalls.is_null() {
         return;
     }
-    if !worker.step_ctr.is_multiple_of(GC_CLAIM_INTERVAL_STEPS) {
+    let sys = &*worker.syscalls;
+    let now = dev_millis(sys);
+    if worker.gc_claimed && now < worker.gc_claim_ms.saturating_add(GC_CLAIM_INTERVAL_MS) {
         return;
     }
-    let sys = &*worker.syscalls;
+    worker.gc_claimed = true;
+    worker.gc_claim_ms = now;
     let floor = match worker.gc_claim_mode {
         // Tighter claim: a restart applies the log from the position the
         // manifest was published at, so nothing below its revision is read
@@ -7151,20 +7476,19 @@ unsafe fn drain_epoch_events(worker: &mut WorkerState) {
     }
     let sys = &*sys_ptr;
     let mut buf = [0u8; ENVELOPE_HDR + 64];
-    let Some((kind, payload_len)) = read_envelope(
+    while let Some((kind, payload_len)) = read_envelope(
         &mut worker.epoch_events_inbox,
         sys,
         worker.epoch_events_in,
         &mut buf,
-    ) else {
-        return;
-    };
-    if kind != MSG_PLACEMENT_EPOCH_EVENT || payload_len < 7 {
-        return;
-    }
-    let new_epoch = u32::from_le_bytes([buf[2], buf[3], buf[4], buf[5]]);
-    if new_epoch > worker.cluster_epoch {
-        worker.cluster_epoch = new_epoch;
+    ) {
+        if kind != MSG_PLACEMENT_EPOCH_EVENT || payload_len < 7 {
+            continue;
+        }
+        let new_epoch = u32::from_le_bytes([buf[2], buf[3], buf[4], buf[5]]);
+        if new_epoch > worker.cluster_epoch {
+            worker.cluster_epoch = new_epoch;
+        }
     }
 }
 
@@ -7206,6 +7530,8 @@ unsafe fn drain_snapshot_ctl(worker: &mut WorkerState) {
         }
         wire_channels::discard_partitioned(sys, worker.snapshot_import_in, len);
     }
+    // The bound stopped it, not an empty channel: on in the next pass.
+    worker.again = true;
 }
 
 // ── Installing an image ───────────────────────────────────────────────
@@ -7344,7 +7670,7 @@ unsafe fn install_chunk(worker: &mut WorkerState) -> bool {
             Err(StoreError::Backpressure) => {
                 if worker.disk_state.io_wait {
                     // The device's pace, not a stalled fence.
-                    worker.disk_fence_steps = 0;
+                    worker.disk_fence_since_ms = NO_FENCE;
                 }
                 return false;
             }
@@ -7360,7 +7686,7 @@ unsafe fn install_chunk(worker: &mut WorkerState) -> bool {
     let first = worker.import_off == 0;
     worker.import_pending = false;
     worker.import_off += worker.import_len as u64;
-    worker.disk_fence_steps = 0;
+    worker.disk_fence_since_ms = NO_FENCE;
     let mut why = [0u8; 96];
     let n = match installed {
         Ok(Some(meta)) if last && meta.index == worker.import_index => {
@@ -7647,6 +7973,8 @@ unsafe fn capture_step(worker: &mut WorkerState) {
             (job.pos, job.len, job.ended) = (0, n, ended);
             worker.capture = Some(job);
             if n == 0 && !ended {
+                // A walk that produced nothing yet: on in the next pass.
+                worker.again = true;
                 return;
             }
         }
@@ -7674,6 +8002,8 @@ unsafe fn capture_step(worker: &mut WorkerState) {
         job.since_ms = now;
         worker.capture = Some(job);
     }
+    // The bound stopped it, the channel still taking: on in the next pass.
+    worker.again = true;
 }
 
 /// The next copy asked for, as a job not yet begun.

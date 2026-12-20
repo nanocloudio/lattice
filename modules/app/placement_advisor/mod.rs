@@ -74,6 +74,10 @@ use envelope::{read_envelope, Inbox, ENVELOPE_HDR};
 pub mod kv_call;
 use kv_call::{KvCall, Retry, BODY_AT};
 
+#[path = "../../../target/fluxor/clustor-common/wake.rs"]
+pub mod wake;
+use wake::Wake;
+
 use placement::{forecast_to_ceiling, recommend, Forecast, LoadPolicy, RangeLoad, Recommendation};
 
 use types::{KV_OP_SCAN, KV_RESULT_SCAN_CURSOR, PROTO_INTERNAL_JOB, REQ_SERIALIZABLE};
@@ -166,7 +170,8 @@ struct AdvisorState {
     m_surveys: u64,
     m_recommendations: u64,
     m_keys: u64,
-    step_ctr: u32,
+    /// `dev_millis` of the last counters emit.
+    counters_ms: u64,
 }
 
 impl AdvisorState {
@@ -196,7 +201,7 @@ impl AdvisorState {
         self.m_surveys = 0;
         self.m_recommendations = 0;
         self.m_keys = 0;
-        self.step_ctr = 0;
+        self.counters_ms = 0;
     }
 
     fn policy(&self) -> LoadPolicy {
@@ -506,17 +511,22 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
         a.boot_ms = now.max(1);
     }
 
+    let mut read = false;
+    let refused;
     unsafe {
         let sys = &*sys_ptr;
         if kv_call::pump(&mut a.call, sys, a.kv_out, now) {
             // Nobody answered: survey again at the next poll.
             a.state = S_IDLE;
         }
+        refused = a.call.write_refused(now);
         let mut env = [0u8; ENVELOPE_HDR + ANSWER_BUF];
-        if let Some((MSG_KV_RESPONSE, len)) = read_envelope(&mut a.kv_inbox, sys, a.kv_in, &mut env)
-        {
-            if let Some(answer) = a.call.answer(&env[..len], now) {
-                on_kv_response(a, answer.result, answer.body, now);
+        if let Some((mt, len)) = read_envelope(&mut a.kv_inbox, sys, a.kv_in, &mut env) {
+            read = true;
+            if mt == MSG_KV_RESPONSE {
+                if let Some(answer) = a.call.answer(&env[..len], now) {
+                    on_kv_response(a, answer.result, answer.body, now);
+                }
             }
         }
     }
@@ -528,11 +538,27 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
         let _ = send_count(a, now);
     }
 
-    a.step_ctr = a.step_ctr.wrapping_add(1);
-    if a.step_ctr.is_multiple_of(5000) {
-        unsafe {
-            telemetry::emit_counters(&*sys_ptr, &[a.m_surveys, a.m_recommendations, a.m_keys]);
+    unsafe {
+        let sys = &*sys_ptr;
+        if telemetry::counters_due(sys, now, &mut a.counters_ms) {
+            telemetry::emit_counters(sys, &[a.m_surveys, a.m_recommendations, a.m_keys]);
         }
+        // The next step: an answer left unread (one per step), the request's
+        // write (a page staged this step is written in the next) or retry,
+        // the next survey while idle, and the counters' window while
+        // telemetry is collected.
+        let mut w = Wake::new(now);
+        w.again_if(read);
+        if let Some(at) = a.call.due_ms(!refused) {
+            w.at(at);
+        }
+        if a.state == S_IDLE {
+            w.after(a.last_poll_ms, POLL_MS);
+        }
+        if let Some(at) = telemetry::counters_next_ms(sys, a.counters_ms) {
+            w.at(at);
+        }
+        w.arm(sys);
     }
     StepReturn::Continue
 }

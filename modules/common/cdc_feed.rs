@@ -239,6 +239,9 @@ pub const RETRY_MAX_MS: u64 = 5000;
 /// would not end it sooner.
 pub const SETTLE_AFTER_MS: u64 = 5000;
 
+/// How often a caught-up feed with no window open asks for a new one.
+pub const CAUGHT_UP_POLL_MS: u64 = 100;
+
 /// The largest request the pump sends: a feed page's two span bounds, its
 /// window, its cursor and its limit.
 const CALL_BUF: usize = BODY_AT + 2 * (2 + KEY_MAX) + 8 + 8 + 8 + 2 + 1;
@@ -1610,6 +1613,86 @@ impl FeedCore {
 
     // ── step ─────────────────────────────────────────────────────────
 
+    /// When [`Self::step`] next has work, on the `dev_millis` clock: at or
+    /// before `now_ms` when it can act in the next pass, else the earliest
+    /// deadline it waits for (a request's write or retry, a re-issue's
+    /// backoff, a read or checkpoint pace, the caught-up poll, the stall
+    /// grace, the resolved and claim cadences). `written` is false when the
+    /// shell's last write was refused: work that waits on that channel's
+    /// room is woken by its drain, not the clock. `None` once the feed has
+    /// stopped.
+    pub fn next_due_ms(&self, now_ms: u64, written: bool) -> Option<u64> {
+        if self.config_bad || self.state == ST_HALTED || self.state == ST_WEDGED {
+            return None;
+        }
+        let mut at = self
+            .last_claim_ms
+            .saturating_add(u64::from(self.claim_interval_ms));
+        if let Some(t) = self.call.due_ms(written) {
+            at = at.min(t);
+        }
+        if written && self.link_up && self.reissue_owed() {
+            at = at.min(self.retry_at_ms);
+        }
+        if self.phase == P_IDLE {
+            match self.state {
+                ST_CREATED => at = at.min(self.read_pace.at_ms),
+                ST_NEEDS_BACKFILL => at = at.min(now_ms),
+                ST_BACKFILL | ST_STREAMING | ST_STALLED => {
+                    let ck_owed = self.ck_revision > self.ck_durable_revision
+                        || self.ck_state != self.ck_durable_state;
+                    if self.drop_generation != 0 {
+                        at = at.min(self.ck_pace.at_ms);
+                    } else if ck_owed {
+                        let by = if self.acked_since_ck >= self.checkpoint_interval_events {
+                            now_ms
+                        } else {
+                            self.last_ck_ms
+                                .saturating_add(u64::from(self.checkpoint_interval_ms))
+                        };
+                        at = at.min(by.max(self.ck_pace.at_ms));
+                    }
+                    if self.link_up && !self.ring_full() && !self.reissue_owed() {
+                        if self.backfill_marker_owed {
+                            if written {
+                                at = at.min(now_ms);
+                            }
+                        } else if !self.read_pace.ready(now_ms) {
+                            at = at.min(self.read_pace.at_ms);
+                        } else if self.state == ST_BACKFILL
+                            || self.window_hi != 0
+                            || !self.caught_up
+                        {
+                            at = at.min(now_ms);
+                        } else {
+                            at = at.min(self.last_poll_ms.saturating_add(CAUGHT_UP_POLL_MS + 1));
+                        }
+                    } else if self.blocked_since_ms != 0
+                        && (self.state == ST_STREAMING || self.state == ST_BACKFILL)
+                    {
+                        at = at.min(
+                            self.blocked_since_ms
+                                .saturating_add(u64::from(self.stall_grace_ms)),
+                        );
+                    }
+                }
+                _ => {}
+            }
+        }
+        if self.state == ST_STREAMING
+            && self.caught_up
+            && self.ring_len() == 0
+            && self.link_up
+            && self.safe_frontier > self.last_resolved_sent
+        {
+            at = at.min(
+                self.last_resolved_ms
+                    .saturating_add(u64::from(self.resolved_interval_ms)),
+            );
+        }
+        Some(at)
+    }
+
     /// One scheduler step's worth of progress. The shell calls this
     /// after draining the sink's answers and the KV response into
     /// `on_response` / `on_kv_response`.
@@ -1690,7 +1773,9 @@ impl FeedCore {
                             // caught up, poll at a coarse cadence
                             // instead of every step.
                             if self.window_hi == 0 {
-                                if !self.caught_up || now_ms.wrapping_sub(self.last_poll_ms) > 100 {
+                                if !self.caught_up
+                                    || now_ms.wrapping_sub(self.last_poll_ms) > CAUGHT_UP_POLL_MS
+                                {
                                     self.last_poll_ms = now_ms;
                                     self.issue_open_window(now_ms);
                                 }
